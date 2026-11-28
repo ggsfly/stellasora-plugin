@@ -887,13 +887,15 @@ class GoldCorpusTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        gold_path = ROOT / ".zcode" / "what-research" / "20261125-offline-eval" / "gold.json"
+        if not (SNAPSHOT / "manifest.json").exists() or not gold_path.exists():
+            raise unittest.SkipTest("研究快照或黄金集不存在，跳过离线黄金集回归")
         cls.tmp = tempfile.TemporaryDirectory()
         articles, entries, report = what_offline.parse_snapshot(SNAPSHOT)
         assert report["parsed"] == 722 and not report["blocking"], report
         cls.db = Path(cls.tmp.name) / "corpus.sqlite3"
         cls.stats = what_db.build_from_articles(cls.db, articles, entries=entries)
         cls.conn = what_db.open_db(str(cls.db), readonly=True)
-        gold_path = ROOT / ".zcode" / "what-research" / "20261125-offline-eval" / "gold.json"
         cases = json.loads(gold_path.read_text(encoding="utf-8"))["cases"]
         cls.gold = {c["id"]: c for c in cases}
 
