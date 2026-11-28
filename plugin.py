@@ -2,7 +2,7 @@
 
 GameKee 中文源（一图流攻略原图直发）+ ssleaderboard 排行榜图片化：
   - stellasora_how  Tool  一图流攻略查询（六属性 24 角色小节，合并转发）
-  - stellasora_what Tool  GameKee 客观资料查询（默认关闭，本地库检索后合并转发）
+  - stellasora_what Tool  GameKee 客观资料查询（默认关闭，只返回有出处的文字证据）
   - /st_bb・/st_fe   Command  当期国服 Top100 图片榜单
   - /st_update      Command  强刷两榜 + 探查攻略源（操作员；what 开启时另起一路建库）
 
@@ -12,18 +12,16 @@ GameKee 中文源（一图流攻略原图直发）+ ssleaderboard 排行榜图�
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Optional, cast
+from typing import Any, Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tuple, cast
 import asyncio
 import base64
 import json
 import logging
-import os
-import re
-import threading
 import sys
+import threading
 import time
 
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
@@ -42,22 +40,27 @@ _ELEMENT_CN_LABELS = {"water": "水", "fire": "火", "light": "光", "dark": "�
 # 解析闸（tools/gamekee.parse_content_json 的图前位置闸）修好后新索引不再有这句。
 _ALBUM_HINT_TEXT = "左右滑动可以查看下一张图！！"
 
-# 工具 RPC 预算与插件内 LLM 调用预算（毫秒）。
-# 宿主默认工具超时 60s（component_timeout.DEFAULT_COMPONENT_RPC_TIMEOUT_MS），
-# 插件能力 RPC 默认超时 30s（runner rpc_client 默认值）——两者叠加会造成
-# 「慢模型下 LLM 先于工具超时」的静默降级（LLM 异常 → 回传原始资料而非成品）。
-# 故显式声明：工具预算由 @Tool(timeout_ms=...) 经 metadata 上报宿主，
-# 内部 LLM 预算须略小于工具预算，余量留给 LLM 之前的抓取/渲染（更早发生）。
-# timeout_ms 具名参数自 SDK 2.5.4 起支持；模型选择走 task_name（任务名）契约自
-# SDK 2.8.1 起，manifest 的 sdk.min_version 已钉死 2.8.1 保证两者可用。
+# 工具 RPC 预算（毫秒）。宿主默认工具超时 60s（component_timeout.DEFAULT_COMPONENT_RPC_TIMEOUT_MS），
+# 插件能力 RPC 默认超时 30s（runner rpc_client 默认值）——两者叠加会造成「慢模型下
+# LLM 先于工具超时」的静默降级（LLM 异常 → 回传原始资料而非成品），故经
+# @Tool(timeout_ms=...) 显式上报更长的工具预算。timeout_ms 具名参数与
+# platforms/visibility 的顶层作用域要求 sdk >= 2.23.0（manifest 的 sdk.min_version
+# 同步钉在 2.23.0）；llm.embed 的 task_name 契约同为该版本能力。
 _TOOL_RPC_TIMEOUT_MS = 90000
-_LLM_RPC_TIMEOUT_MS = 80000
 
-# 让插件可以导入 tools/ 下的模块
+# 让插件可以导入 tools/ 下的模块（what_* 模块按需在方法内导入：
+# what_embed 依赖可选的 numpy/faiss，加载期不引入可选的重量级依赖）
 _TOOLS_DIR = Path(__file__).resolve().parent / "tools"
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+from access import check_permission  # noqa: E402
+from bili_guides import (  # noqa: E402
+    BiliGuideError,
+    fetch_guide_images as bili_fetch_guide_images,
+    load_manifest as bili_load_manifest,
+    match_guides as bili_match_guides,
+)
 from gamekee import (  # noqa: E402
     GameKeeError,
     atomic_write as _atomic_write_gamekee,
@@ -76,14 +79,7 @@ from leaderboard import (  # noqa: E402
     render_text_board_nodes,
     resolve_current_board,
 )
-from leaderboard_render import build_board_pages, render_board_pages
-from bili_guides import (
-    BiliGuideError,
-    fetch_guide_images as bili_fetch_guide_images,
-    load_manifest as bili_load_manifest,
-    match_guides as bili_match_guides,
-)
-from access import check_permission  # noqa: E402
+from leaderboard_render import build_board_pages, render_board_pages  # noqa: E402
 
 logger = logging.getLogger("stellasora.plugin")
 
@@ -102,7 +98,7 @@ class GuideResult:
     - failure：该源出错（文案含原因，用于 all 模式标注与单源提示）。
     """
 
-    nodes: list[dict] = field(default_factory=list)
+    nodes: List[dict] = field(default_factory=list)
     image_count: int = 0
     code_pages: int = 0
     miss: bool = False
@@ -117,23 +113,19 @@ class GuideResult:
 # planner 工具剔除清单（Hook 前置过滤）：1.5.0 起本清单只含 how。
 # what 默认关闭，它是否暴露由 [what] enabled 决定，故不并入本清单——并入会让
 # 「授权聊天里 what 关闭时」和「未授权聊天里剔除全部插件工具」两种语义混成一个集合。
-_TOOL_NAMES = frozenset({"stellasora_how"})
+_TOOL_NAMES: FrozenSet[str] = frozenset({"stellasora_how"})
 _WHAT_TOOL = "stellasora_what"
-_PLUGIN_TOOL_NAMES = _TOOL_NAMES | {_WHAT_TOOL}
+_PLUGIN_TOOL_NAMES: FrozenSet[str] = _TOOL_NAMES | {_WHAT_TOOL}
 
-# QQ 用户可见短提示：固定短语，不写解释、错误码或套话（细节只进日志与工具回执）。
-_WORD_MISS = "没查到"
+# 资料库不可用时的短状态标签：只写进工具回执的 content 说明位，不发 QQ 消息。
 _WORD_READ_FAIL = "读取失败"
-_WORD_PARTIAL = "部分发出"
-_WORD_UNKNOWN = "送达不确定"
-_WORD_SEND_FAIL = "发送失败"
 _WORD_NO_LIBRARY = "请先执行 /st_update"
 _WORD_BUILDING = "建库中"
 
 
 def _what_reason_text(reasons: Any, *, limit: int = 3) -> str:
     """刷新失败原因（库侧逐条 dict：code/detail）→ 一行短文本，最多 limit 条。"""
-    parts: list[str] = []
+    parts: List[str] = []
     for item in list(reasons or [])[:limit]:
         if isinstance(item, dict):
             code = str(item.get("code") or "")
@@ -142,74 +134,6 @@ def _what_reason_text(reasons: Any, *, limit: int = 3) -> str:
         elif item:
             parts.append(str(item))
     return "；".join(p for p in parts if p)
-
-# 资料查询意图契约：只声明业务参数（query + intent）。会话字段（stream_id/platform/
-# group_id/user_id）由宿主注入，不出站在 schema 里让模型自己填。
-_WHAT_MODES = ("field", "article", "media", "catalog")
-_WHAT_SUBJECT_KINDS = ("traveler", "sigil", "npc", "monster", "term")
-_WHAT_SHAPES = ("single", "list", "whole_article")
-_WHAT_INTENT_PROPERTIES: dict[str, Any] = {
-    "mode": {
-        "type": "string",
-        "enum": list(_WHAT_MODES),
-        "description": "必填。field=客观字段值；article=按原文/标题检索文章；"
-        "media=立绘/卡池等媒体；catalog=列目录（只列事实，不冒充正文）",
-    },
-    "subject": {
-        "type": "object",
-        "description": "查询对象；名称只作查询线索，最终对象由库内别名与证据确定，"
-        "查不到就报未收录，不硬凑",
-        "properties": {
-            "name": {"type": "string", "description": "对象名或用户写法（可带俗称/括号版本名）"},
-            "kind": {
-                "type": "string",
-                "enum": list(_WHAT_SUBJECT_KINDS),
-                "description": "对象种类：traveler=旅人 / sigil=秘纹 / npc / monster / term=术语",
-            },
-        },
-        "required": ["name"],
-        "additionalProperties": False,
-    },
-    "shape": {
-        "type": "string",
-        "enum": list(_WHAT_SHAPES),
-        "description": "答复形态：single=单值；list=多项；whole_article=整篇（要正文与正文图时用）",
-    },
-    "fields": {
-        "type": "array",
-        "items": {"type": "string"},
-        "description": "mode=field 时的字段名：birthday/affiliation/weapon/salary/address/"
-        "experience/skill.talent/sigil.main_effect/sigil.sub_effect/stat.<指标>/"
-        "monster.weakness/age（age 无数据源，会明确答没有）",
-    },
-    "levels": {
-        "type": "array",
-        "items": {"type": "integer"},
-        "description": "面板字段的等级，只能用该页实际存在的等级（常见 1/10/…/90）；"
-        "传入不存在的等级会被告知可用等级，不杜撰数值",
-    },
-    "groups": {
-        "type": "array",
-        "items": {"type": "string"},
-        "description": "mode=media 时的媒体分组（只能用库里真实存在的分组名）",
-    },
-    "conditions": {
-        "type": "object",
-        "description": "描述题的同一效果内条件（如 attribute=水系 / trigger=获得护盾时 / "
-        "slot=主位）；不给 subject.name 时用它做同条检索",
-        "additionalProperties": {"type": "string"},
-    },
-    "query": {
-        "type": "string",
-        "description": "mode=article 的检索文本（原文子串）；不填则用 query 参数的问题原文",
-    },
-    "literal": {
-        "type": "string",
-        "description": "mode=article 需要逐字命中的原文片段（跨标点假命中会被原文复核剔除）",
-    },
-}
-
-
 
 class PluginSectionConfig(PluginConfigBase):
     """插件基础配置（Runner 强制要求 plugin.config_version）。"""
@@ -238,11 +162,11 @@ class AccessControlConfig(PluginConfigBase):
         default="off",
         description="鉴权模式：whitelist=仅白名单可用；blacklist=黑名单内禁用；off=不限制",
     )
-    whitelist: list[str] = Field(
+    whitelist: List[str] = Field(
         default_factory=list,
         description="白名单（群号或用户号，每行一个）",
     )
-    blacklist: list[str] = Field(
+    blacklist: List[str] = Field(
         default_factory=list,
         description="黑名单（群号或用户号，每行一个）",
     )
@@ -344,7 +268,7 @@ class OverridesConfig(PluginConfigBase):
     __ui_icon__ = "edit"
     __ui_order__ = 2
 
-    aliases: list[AliasEntry] = Field(
+    aliases: List[AliasEntry] = Field(
         default_factory=lambda: [
             AliasEntry(alias="春科", official="科洛妮丝（新春）"),
             AliasEntry(alias="土", official="地"),
@@ -382,78 +306,73 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     def __init__(self) -> None:
         super().__init__()
-        self._data_dir: Path | None = None
-        self._update_task: asyncio.Task[None] | None = None  # /st_update 后台任务（兼作在飞判定与强引用）
-        self._overrides_fp: tuple[tuple[str, str], ...] | None = None  # 别名配置指纹（跳过热重装）
-        self._session_identity_cache: dict[str, tuple[str, str]] = {}  # session_id → (group_id, user_id)
-        self._session_platform_cache: dict[str, str] = {}  # session_id → platform（P3 执行层校验源）
+        self._data_dir: Optional[Path] = None
+        self._update_task: Optional[asyncio.Task[None]] = None  # /st_update 后台任务（兼作在飞判定与强引用）
+        self._session_identity_cache: Dict[str, Tuple[str, str]] = {}  # session_id → (group_id, user_id)
+        self._session_platform_cache: Dict[str, str] = {}  # session_id → platform（P3 执行层校验源）
         # GameKee 探查状态（P2）：三个时间戳 + single-flight 批次 + 内存索引缓存
         self._gamekee_state: Dict[str, Any] = {}  # state.json 的内存镜像
         self._gamekee_index: Optional[Dict[str, Any]] = None  # 已发布索引（整批成功才更新）
         self._gamekee_batch: Optional[asyncio.Future] = None  # single-flight 在飞批次（并发入口共享）
         self._gamekee_executor_task: Optional[asyncio.Task] = None  # 批次执行体（独立于入口，取消入口不中断它）
-        self._gamekee_probe_task: asyncio.Task[None] | None = None  # 后台到期探查任务
-        self._gamekee_probe_waiter: asyncio.Future | None = None  # 启动延迟可被手动更新取消
+        self._gamekee_probe_task: Optional[asyncio.Task[None]] = None  # 后台到期探查任务
+        self._gamekee_probe_waiter: Optional[asyncio.Future] = None  # 启动延迟可被手动更新取消
         self._gamekee_waiter_phase: str = ""  # waiter 阶段标记（boot=可接管 / normal=保持排程）
         self._gamekee_commit_lock = threading.Lock()  # 提交与卸载互斥（晚写守卫，P2）
         self._gamekee_probe_generation = 0  # 卸载/重载代际标记：旧线程结果不得发布
         # 榜单渲染复用：key=(sid, 数据指纹) → 分页 PNG base64 列表。精确时间戳让
         # 同数据渲染出同图，TTL 内重复 /st_bb 直接复用上次结果。只留最近一次。
-        self._lb_render_cache: Optional[tuple[str, list[str]]] = None
+        self._lb_render_cache: Optional[Tuple[str, List[str]]] = None
         # 上一次生效的攻略来源：宿主先更新配置再调 on_config_update，
         # 旧值只能靠实例自己记，用于判断"是否需要启停 P2 任务"。
         self._last_how_source: str = ""
-        # 资料查询（1.5.3）：/st_update 资料同步独立一路，句柄与取消信号各自持有。
+        # 资料查询（1.6.0）：/st_update 资料同步独立一路，句柄与取消信号各自持有。
         # 首次 await 前登记（重复触发只看句柄，不启第二份）；取消信号是 threading.Event，
         # 因为刷新 worker 在 to_thread 里轮询它（asyncio.Event 不能跨线程 await）。
-        self._what_update_task: asyncio.Task[None] | None = None
+        self._what_update_task: Optional[asyncio.Task[None]] = None
         self._what_update_stop = threading.Event()
+        self._what_update_op_id: int = 0
+        self._what_retiring_futures: Set[asyncio.Future[Any]] = set()
         self._what_update_progress: Dict[str, Any] = {}  # worker 线程写入的最新进度（重复触发时回报）
-        self._what_probe_gate: asyncio.Event | None = None  # 短探查优先闸门：探查段结束才放行长批
-        self._what_component_state: bool | None = None  # 已同步的组件启用态（None=未知，需重试）
+        self._what_probe_gate: Optional[asyncio.Event] = None  # 短探查优先闸门：探查段结束才放行长批
+        self._what_component_state: Optional[bool] = None  # 已同步的组件启用态（None=未知，需重试）
 
     # ===== 生命周期 =====
 
-    def _apply_overrides_config(self, *, force: bool = False) -> None:
-        """别名配置指纹维护（1.5.0：别名由 match_guides 直接读 self.config）。
+    def _init_storage_sync(self, data_dir: Path) -> bool:
+        """同步初始化存储（只在 to_thread 内跑）：建目录 → 捡状态 → 捡索引快照。
 
-        保留指纹机制以兼容 on_config_update 触发路径；别名消费已改为查询时
-        从 config 实时构建（_resolve_guide_aliases），此处仅维护指纹字段。
+        返回本地是否已有 WHAT 已发布指针（供协程侧只打日志）。全部磁盘动作
+        （mkdir / 读 json）集中在此，事件循环上不做任何同步文件 I/O。
         """
-        try:
-            fingerprint = tuple(
-                (entry.alias, entry.official) for entry in self.config.overrides.aliases
-            )
-            if not force and self._overrides_fp is not None and fingerprint == self._overrides_fp:
-                return
-            self._overrides_fp = fingerprint
-        except Exception as exc:
-            self.ctx.logger.warning("应用 overrides 别名配置失败: %s", exc)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "leaderboard").mkdir(parents=True, exist_ok=True)
+        (data_dir / "what").mkdir(parents=True, exist_ok=True)
+        # GameKee 探查：读持久状态 → 内存捡索引快照（到期由 P2 任务延迟 60s 后台探查）
+        self._load_gamekee_state()
+        self._load_gamekee_index_snapshot()
+        return (data_dir / "what" / "current.json").exists()
 
     async def on_load(self) -> None:
         """插件加载：配置数据/缓存目录，按攻略来源决定是否启动 GameKee 后台探查。
 
-        持久数据（GameKee state/index、榜单缓存）写宿主分配的 ctx.paths.data_dir，
-        网络缓存与图片缓存写 ctx.paths.runtime_dir（非持久，可随时重建）。
+        持久数据（GameKee state/index、榜单缓存、WHAT 资料库）写宿主分配的
+        ctx.paths.data_dir，网络缓存与图片缓存写 ctx.paths.runtime_dir（非持久，
+        可随时重建）。全部磁盘初始化收拢在 `_init_storage_sync` 里经 to_thread 执行。
         """
         self._data_dir = Path(self.ctx.paths.data_dir)
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        self._lb_data_dir_ready()
-        # GameKee 探查：读持久状态 → 内存捡索引快照 → 到期则延迟 60s 后台探查
-        #（延迟避开宿主 reload 等待窗口；延迟期间收到手动 /st_update 即取消）
-        self._load_gamekee_state()
-        self._load_gamekee_index_snapshot()
+        what_ready = await asyncio.to_thread(self._init_storage_sync, self._data_dir)
         self._last_how_source = self.config.how.source
         self._ensure_probe_task_if_enabled()
         await self._sync_what_component()
-        self._log_what_library_state()
+        self._log_what_library_state(what_ready)
         self.ctx.logger.info("星塔旅人插件已加载，数据目录: %s", self._data_dir)
 
-    def _log_what_library_state(self) -> None:
+    def _log_what_library_state(self, what_ready: bool) -> None:
         """开启资料查询时只读地报一次本地已发布代是否存在（不建库、不访问网络）。"""
         if not self._what_enabled():
             return
-        if (self._what_root() / "current.json").exists():
+        if what_ready:
             self.ctx.logger.info("资料查询已开启，本地资料库指针存在: %s", self._what_root())
         else:
             self.ctx.logger.info(
@@ -461,7 +380,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 self._what_root(),
             )
 
-    # ===== 资料查询（1.5.3）：开关 / 组件状态 / 取消 =====
+    # ===== 资料查询（1.6.0）：开关 / 组件状态 / 取消 =====
 
     def _what_enabled(self) -> bool:
         """资料查询是否开启（默认关闭：零 schema 暴露、零网络、零后台任务）。"""
@@ -549,50 +468,73 @@ class StellaSoraPlugin(MaiBotPlugin):
             self._update_task.cancel()
             await asyncio.gather(self._update_task, return_exceptions=True)
         self._update_task = None
-        # 资料同步先置取消信号再取消任务：worker 在 to_thread 里轮询该信号，
-        # 取消协程不等同于中止线程，只有信号能阻止它继续抓取并提交新代。
+        # 资料同步先置取消信号再取消外层协程，再等待底层线程/收尾句柄收敛（防卸载后晚写）。
+        # 这里必须用 asyncio.wait（只等不取消）：wait_for 超时会把内层 pipeline_task 一并
+        # cancel 掉，被判 CancelledError 的流水线会在工作线程仍写盘时提前释放写租约。
         self._stop_what_update()
+        to_wait: List[asyncio.Future[Any]] = list(self._what_retiring_futures)
         if self._what_update_task and not self._what_update_task.done():
             self._what_update_task.cancel()
-            await asyncio.gather(self._what_update_task, return_exceptions=True)
+            to_wait.append(self._what_update_task)
+        pending = [f for f in to_wait if not f.done()]
+        if pending:
+            done_set, pending_set = await asyncio.wait(
+                pending, timeout=self._WHAT_UNLOAD_WAIT_SECONDS
+            )
+            for finished in done_set:
+                if finished.cancelled():
+                    continue
+                # 消费异常：pipeline_task 已有 _log_pipeline_outcome 记录，这里再取一次
+                # 只为确保解释器不会报 "Task exception was never retrieved"
+                finished.exception()
+            if pending_set:
+                self.ctx.logger.warning(
+                    "卸载等待资料同步线程收敛超时（取消信号已置位，后台任务将继续持租约"
+                    "直至工作线程退出并自动释放）"
+                )
         self._what_update_task = None
+        # 未收敛的句柄继续保留追踪（不取消、不提前释放租约），由工作线程退出后自行摘除
+        self._what_retiring_futures = {f for f in self._what_retiring_futures if not f.done()}
         self._what_probe_gate = None
         self._lb_render_cache = None
+        # 清缓存会关 sqlite 连接/释放 FAISS 句柄：放线程池，不占事件循环
+        await asyncio.to_thread(self._clear_what_runtime_caches)
         self.ctx.logger.info("星塔旅人插件已卸载")
+
+    def _clear_what_runtime_caches(self) -> None:
+        """清空已加载的 WHAT 运行时缓存（只碰 sys.modules 里已导入的模块，不触发新导入）。
+
+        - what_rag：按代只读缓存（jieba tokenizer / 别名索引 / fuzzy pool）与 connections 缓存；
+        - what_embed：有界 FAISS 索引缓存（卸载后旧代的索引不应继续占内存）。
+        """
+        rag_mod = sys.modules.get("what_rag")
+        if rag_mod is not None:
+            rag_mod.clear_runtime_caches()
+        embed_mod = sys.modules.get("what_embed")
+        if embed_mod is not None:
+            embed_mod.clear_faiss_cache()
 
     async def on_config_update(
         self, scope: str, config_data: dict, version: str
     ) -> None:
-        """配置热重载：黑白名单/GameKee 参数即时生效；攻略来源变化时管理调度任务。
-
-        宿主保存配置 → `plugin.config_updated` → 本方法被调；runner 侧
-        `_apply_plugin_config` **先于**本方法更新实例配置，故进来时
-        `self.config.how.source` 已是新值，"旧值"取自 `_last_how_source`。
-        插件各处 `self.config.x` 都是调用时现读，唯后台调度任务需要显式管理。
-
-        切换只动**调度任务**，不打断已发出的探查请求：调度任务里的探查调用经
-        `_run_probe_detached` shield 包裹，取消调度不会取消共享批次，已加入批次
-        的等待者（如并发的手动更新）照常拿到同一结果。to_thread 里已发出的同步
-        请求无法真正中止，这一点由单飞终态纪律自愈。
-        """
+        """配置热重载：黑白名单/GameKee 参数即时生效；攻略来源变化时管理调度任务。"""
         self.ctx.logger.info(
             "配置已更新: scope=%s version=%s（黑白名单与自定义覆盖即时生效）", scope, version
         )
-        self._apply_overrides_config()
-        # [what] 开关的组件同步必须走在下面 `how.source` 相同的提前 return 之前：
-        # 只改资料查询开关时 how 来源没变，提前 return 会把热切换整体吞掉。
-        await self._sync_what_component()
+        # 关闭开关必须在同步组件 RPC 之前先置位取消与收尾追踪，防止 RPC 期间再入或晚写
         if not self._what_enabled():
-            # 关闭即停：正在跑的资料同步立即收敛（信号由 worker 线程轮询），
-            # 否则关闭后仍可能抓完并切换指针，等于「关了还在后台做事」。
             self._stop_what_update()
             task = self._what_update_task
-            if task is not None and not task.done():
-                task.cancel()
-            self._what_update_task = None
+            if task is not None:
+                if not task.done():
+                    self._retire_what_future(task)
+                    task.cancel()
+                self._what_update_task = None
         elif self._what_update_task is None:
-            # 重新打开后取消信号必须复位，否则下一轮同步开工即自我取消。
+            # 重新打开后给下一轮准备新取消对象；仍在收尾的旧作业保留其原有独立 stop_event
             self._what_update_stop = threading.Event()
+        # [what] 开关的组件同步必须走在下面 `how.source` 相同的提前 return 之前
+        await self._sync_what_component()
 
         source = self.config.how.source
         previous_source = self._last_how_source
@@ -611,14 +553,17 @@ class StellaSoraPlugin(MaiBotPlugin):
             self._ensure_probe_task_if_enabled()
 
 
-    def _lb_data_dir_ready(self) -> Path:
+    def _lb_data_dir(self) -> Path:
         """榜单数据目录（data_dir/leaderboard，1.5.0 起活动榜单缓存；旧 offline/ssleaderboard 不再读写）。
 
-        瘦身缓存/meta/season 均落此目录；目录即建（首次查询时写入）。
+        纯路径拼接、零 I/O：目录的创建放在 `_init_storage_sync`（on_load 的 to_thread）
+        与写盘侧（leaderboard 模块自身按需建目录），查询路径不得在事件循环上 mkdir。
         """
-        d = Path(self.ctx.paths.data_dir) / "leaderboard"
-        d.mkdir(parents=True, exist_ok=True)
-        return d
+        return Path(self.ctx.paths.data_dir) / "leaderboard"
+
+    # 卸载时等待资料同步工作线程收敛的上限（秒）。超时只告警不取消：写租约必须由
+    # 工作线程自己在 finally 里释放，卸载方提前 cancel 会导致提前释放或泄漏。
+    _WHAT_UNLOAD_WAIT_SECONDS: float = 10.0
 
     # ===== GameKee 探查状态（P2：三时间戳 / 三入口共用 gate / 整批发布）=====
 
@@ -1035,7 +980,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             return index
         except asyncio.CancelledError:
             raise
-        except GameKeeProbeFailure as exc:
+        except GameKeeProbeFailure:
             # 失败终态补到批次（等待者拿同一异常，不重拉不误成功）
             raise
         except BaseException as exc:
@@ -1137,7 +1082,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         # 平台未知：保守拒绝
         return False
 
-    async def _resolve_session_identity(self, session_id: str) -> tuple[str, str] | None:
+    async def _resolve_session_identity(self, session_id: str) -> Optional[Tuple[str, str]]:
         """session_id → (group_id, user_id, platform)，供 Hook 复现授权判定。
 
         payload 只有 MD5 形态的 session_id（不可反解），经宿主 chat.get_all_streams
@@ -1178,8 +1123,8 @@ class StellaSoraPlugin(MaiBotPlugin):
         mode=HookMode.BLOCKING,
     )
     async def _filter_planner_tools(
-        self, tool_definitions: list | None = None, session_id: str = "", **kwargs
-    ) -> dict:
+        self, tool_definitions: Optional[List[Any]] = None, session_id: str = "", **kwargs: Any
+    ) -> Dict[str, Any]:
         """未授权/非平台聊天的 planner 工具清单前置拦截：剔除即零 token 暴露。
 
         P3 两层口径：**平台 + 黑白名单双判定**——仅当确认为 QQ 平台且通过名单
@@ -1199,7 +1144,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         if identity is None or not platform:
             return self._strip_tool_definitions(defs, kwargs, session_id)
         group_id, user_id = identity
-        if not str(platform).strip().lower() in self._SUPPORTED_PLATFORMS:
+        if str(platform).strip().lower() not in self._SUPPORTED_PLATFORMS:
             return self._strip_tool_definitions(defs, kwargs, session_id)
         if self._denied(group_id=group_id, user_id=user_id):
             return self._strip_tool_definitions(defs, kwargs, session_id)
@@ -1212,12 +1157,12 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     def _strip_tool_definitions(
         self,
-        defs: list,
-        kwargs: dict,
+        defs: List[dict],
+        kwargs: Dict[str, Any],
         session_id: str,
         *,
-        names: frozenset[str] | None = None,
-    ) -> dict:
+        names: Optional[FrozenSet[str]] = None,
+    ) -> Dict[str, Any]:
         """从工具定义清单剔除指定插件工具并回填 modified_kwargs（整体替换语义）。"""
         targets = names if names is not None else _PLUGIN_TOOL_NAMES
         kept = [
@@ -1238,7 +1183,10 @@ class StellaSoraPlugin(MaiBotPlugin):
         description="查询星塔旅人一图流攻略：返回角色或属性的开局/配队/纹章/秘纹攻略图"
                     "（GameKee 攻略组或 B站@铃儿的猫猫球，按配置的攻略来源选取，均授权转载）。"
                     "'XX攻略/XX怎么玩/风队怎么玩'调用本工具。"
-                    "角色客观资料（属性/技能/素材）不在本工具范围。",
+                    "角色客观资料（属性/技能/素材）不在本工具范围。"
+                    "分工：仅在要角色/属性一图流攻略、配队图、队伍码或裸问「XX怎么配队」时使用；"
+                    "严禁同一轮同时调用 stellasora_how 与 stellasora_what，"
+                    "若一句话同时涉及攻略配队与百科资料，优先只调用本工具。",
         parameters=[
             ToolParameterInfo(
                 name="query",
@@ -1255,7 +1203,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         visibility="visible",
         timeout_ms=_TOOL_RPC_TIMEOUT_MS,
     )
-    async def handle_how(self, query: str = "", **kwargs):
+    async def handle_how(self, query: str = "", **kwargs: Any) -> Dict[str, Any]:
         """一图流攻略查询：按 [how] source 分流到 GameKee / 猫猫球 / 双源。
 
         P3 两层鉴权：执行层在 _denied（黑白名单）之外先核平台——非 QQ 或
@@ -1316,11 +1264,11 @@ class StellaSoraPlugin(MaiBotPlugin):
         # 部分角色成立，纯多图相册取末张会丢前 N-1 张）。
         prefer_webp = bool(self.config.gamekee.prefer_webp)
         cache_dir = Path(self.ctx.paths.runtime_dir) / "cache" / "gamekee_images"
-        images: list[dict] = []
-        download_errors: list[str] = []
+        images: List[dict] = []
+        download_errors: List[str] = []
         for hit in hits:
             srcs = hit["image_urls"]
-            group: list[str] = []
+            group: List[str] = []
             for pos, src in enumerate(srcs, start=1):
                 try:
                     data = await asyncio.to_thread(
@@ -1408,15 +1356,15 @@ class StellaSoraPlugin(MaiBotPlugin):
             return GuideResult(miss=True)
 
         cache_root = self._bili_cache_root()
-        nodes: list[dict] = []
+        nodes: List[dict] = []
         image_total = 0
-        failures: list[str] = []
+        failures: List[str] = []
         for guide in hits:
             opus_id = str(guide["opus_id"])
             role = str(guide.get("role") or opus_id)
             try:
                 files = await asyncio.to_thread(bili_fetch_guide_images, opus_id, cache_root)
-                segments: list[dict] = []
+                segments: List[dict] = []
                 for path in files:
                     data = await asyncio.to_thread(path.read_bytes)
                     segments.append({
@@ -1449,19 +1397,19 @@ class StellaSoraPlugin(MaiBotPlugin):
     async def _send_guides(
         self,
         stream_id: str,
-        results: list[tuple[str, GuideResult]],
+        results: List[Tuple[str, GuideResult]],
         *,
         miss_text: str,
-    ) -> dict:
+    ) -> Dict[str, Any]:
         """公共发送体：合并各源节点 → forward → 统一处理异常/失败/摘要。
 
         `results` 为 (源显示名, GuideResult) 列表，顺序即节点顺序。任一源失败
         不终止其余源（发可用源并标注失败侧）；全无图才发一次提示。
         真实发送失败返回 success=False + error，让宿主把本轮记为失败。
         """
-        nodes: list[dict] = []
-        notes: list[str] = []
-        parts: list[str] = []
+        nodes: List[dict] = []
+        notes: List[str] = []
+        parts: List[str] = []
         for label, result in results:
             if result.ok:
                 nodes.extend(result.nodes)
@@ -1517,8 +1465,13 @@ class StellaSoraPlugin(MaiBotPlugin):
                 "content": "攻略图片发送失败（宿主返回未发送）",
             }
         total = sum(r.image_count for _, r in results)
-        summary = f"攻略图已直接发送到聊天（共 {total} 张：{'，'.join(parts)}）" if len(parts) > 1 \
-            else f"攻略图已直接发送到聊天（{total} 张{'及 ' + str(results[0][1].code_pages) + ' 页队伍码' if results[0][1].code_pages else ''}）"
+        first_codes = results[0][1].code_pages
+        code_suffix = f"及 {first_codes} 页队伍码" if first_codes else ""
+        summary = (
+            f"攻略图已直接发送到聊天（共 {total} 张：{'，'.join(parts)}）"
+            if len(parts) > 1
+            else f"攻略图已直接发送到聊天（{total} 张{code_suffix}）"
+        )
         return {
             "name": "stellasora_how",
             "success": True,
@@ -1529,7 +1482,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             "stop_after_execution": True,
         }
 
-    async def _how_bili(self, query: str, stream_id: str):
+    async def _how_bili(self, query: str, stream_id: str) -> Dict[str, Any]:
         """bili 单源：未收录与抓取失败分别提示，不隐式回退 GameKee。"""
         result = await self._collect_bili(query)
         if not result.ok:
@@ -1555,7 +1508,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             stream_id, [("猫猫球", result)], miss_text="猫猫球暂未收录"
         )
 
-    async def _how_all(self, query: str, stream_id: str):
+    async def _how_all(self, query: str, stream_id: str) -> Dict[str, Any]:
         """双源：两源独立收集，任一源失败发另一源并标注（GameKee 在前）。"""
         gk = await self._collect_gamekee(query)
         bili = await self._collect_bili(query)
@@ -1565,39 +1518,25 @@ class StellaSoraPlugin(MaiBotPlugin):
             miss_text="攻略库里暂时没有该角色/属性的图流攻略",
         )
 
-    # ===== Tool 组件：资料查询（1.5.3）=====
+    # ===== Tool 组件：资料查询（1.6.0）=====
 
     @Tool(
         _WHAT_TOOL,
         description=(
-            "查询星塔旅人 GameKee 客观资料：旅人生日/所属/武器/薪资/天赋/指定等级面板、"
-            "秘纹主位与辅位效果、NPC 基本资料、怪物已核实的弱点、日中术语、立绘与语音目录、"
-            "以及按标题或原文查找公告与攻略文章。只查客观资料，不给配队建议；"
-            "“怎么玩/配队/队伍码/一图流”用 stellasora_how。\n"
-            "本工具自行把结果合并转发到聊天：命中图文时同时发出全部最终合格候选与图，"
-            "全部合格内容发完才结束本轮；拿到成功结果后不要再调用 reply 复述，也不要再发同样的图。\n"
-            "intent 必须按用户真实要求填写：mode 为 field/article/media/catalog；"
-            "field 时给出 fields，面板类给出 levels（只用实际存在的等级）；"
-            "media 时给出 groups；要整篇正文与正文图时 shape=whole_article；"
-            "名称不确定就不要硬写，交由本工具判定未收录或列候选。"
+            "查询星塔旅人客观资料与百科（角色生日/声优/天赋、秘纹效果与卡池配套、"
+            "国服卡池与兑换码、目录合集、立绘页入口、B站播放链接与攻略文字解读）；"
+            "不包含队伍码、不直接发图片或合并转发，只返回有出处的文本证据由你用自然语言组织回复。"
+            "仅在用户明确询问或请求查找资料时调用；纯感叹、抱怨和日常闲聊不要调用。"
+            "严禁同一轮同时调用 stellasora_how 与 stellasora_what；"
+            "若问一图流攻略、队伍码或裸问「XX怎么配队」，优先只调用 stellasora_how。"
         ),
         parameters=[
             ToolParameterInfo(
                 name="query",
                 param_type=ToolParamType.STRING,
-                description="必填，非空。用户问题原文（保留其字段与等级说法）；"
-                "article 检索在 intent.query 未给出时用它做原文检索",
+                description="必填，非空。完整保留用户问题原文（含对象、数字/等级、形态与分组，"
+                "不要缩写成孤立实体名或擅改形态词）；纯感叹抱怨句不要调用本工具。",
                 required=True,
-            ),
-            ToolParameterInfo(
-                name="intent",
-                param_type=ToolParamType.OBJECT,
-                description="必填。结构化意图：mode/subject{name,kind}/shape/fields/levels/"
-                "groups/conditions（见计划 5.1）；日期条件尚未实现，不要传 date_window",
-                required=True,
-                properties=_WHAT_INTENT_PROPERTIES,
-                required_properties=["mode"],
-                additional_properties=False,
             ),
         ],
         platforms="qq",
@@ -1608,13 +1547,17 @@ class StellaSoraPlugin(MaiBotPlugin):
         enabled=False,
         timeout_ms=_TOOL_RPC_TIMEOUT_MS,
     )
-    async def handle_what(self, query: str = "", intent: Any = None, **kwargs):
-        """资料查询入口：执行层三层闸 → 只读已发布代 → 查询 → 交付层直发 → 五状态分流。
+    async def handle_what(self, query: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """资料查询入口：执行层三层闸 → 只读已发布代 → 查询 → 返回有出处的文本证据。
 
         执行层闸门与 how 同口径（平台 + 黑白名单），另加一层 [what] enabled：
         Hook 剔除是暴露层治理，直调工具不经 Hook，这里必须再判一次。
-        查询与交付准备在同一个 to_thread 内完成（sqlite 连接不跨线程、整次调用固定
-        同一已发布代），交付只拿到计划与图片取数回调，自己不读库。
+
+        预检与查询各自在 `to_thread` 内开关只读连接（sqlite 连接不跨线程：
+        预检线程开→关，查询线程重开），两次开库之间协程只做 embedding 与
+        参数搬运；`expected_generation` 跨 `await` 携带，查询线程用它校验代际，
+        查询期间切了代就丢弃旧代的 FAISS 命中并按 lexical_only 收口。
+        本工具不发消息、不发图、不停轮，回复由 planner 用自然语言组织。
         """
         if not self._what_enabled():
             return self._what_result(
@@ -1622,208 +1565,228 @@ class StellaSoraPlugin(MaiBotPlugin):
                 error="资料查询未启用（[what] enabled=false）",
             )
         if not await self._platform_allowed(**kwargs):
-            return {"name": _WHAT_TOOL, "content": "该平台暂不支持星塔旅人资料查询。"}
+            msg = "该平台暂不支持星塔旅人资料查询。"
+            return self._what_result(success=False, error=msg, content=msg)
         if self._denied(**kwargs):
-            return {"name": _WHAT_TOOL, "content": "当前聊天不在星塔旅人插件的允许范围内。"}
+            msg = "当前聊天不在星塔旅人插件的允许范围内。"
+            return self._what_result(success=False, error=msg, content=msg)
 
-        query = (query or "").strip()
+        query = query.strip()
         if not query:
             return self._what_result(
                 success=False,
-                error='缺少必填参数 query：请传入非空问题原文，例如 {"query":"优叶生日",'
-                '"intent":{"mode":"field","subject":{"name":"优叶","kind":"traveler"},'
-                '"fields":["birthday"]}}。仅在参数已补齐时重试，请勿再次发送空参数。',
+                error='缺少必填参数 query：请传入非空问题原文，例如 {"query":"优叶90级攻击"}。'
+                "仅在参数已补齐时重试，请勿再次发送空参数。",
             )
-        stream_id = self._resolve_stream_id(kwargs)
-        if not stream_id:
-            return self._what_result(success=False, error="缺少发送目标（stream_id）。")
 
-        normalized, intent_error = self._what_intent(intent, query)
-        if intent_error or normalized is None:
-            return self._what_result(success=False, error=intent_error or "intent 不成立")
-
-        self.ctx.logger.info(
-            "what 查询: mode=%s query=%s group=%s user=%s",
-            normalized.get("mode"), query[:40], kwargs.get("group_id", ""), kwargs.get("user_id", ""),
-        )
+        # Q8 防误调保险：纯感叹/抱怨既无询问标点也无请求词，直接零库读取收口。
+        if self._is_non_request_exclamation(query):
+            return self._what_result(
+                success=True,
+                content="状态：no_request｜说明：用户只是在感叹或抱怨，没有提出资料查询请求。"
+                "请勿输出任何星塔旅人资料，也无需回复。",
+            )
 
         try:
-            result, plan, generation = await asyncio.to_thread(self._what_prepare_sync, normalized)
+            # 1. 确定性预检与硬护栏（纯感叹/未来卡池/榜单/CDK/专题/结构事实）：
+            #    命中即直接返回，绝不在调用远程 llm.embed 之前无条件消耗向量接口，
+            #    也不会被 embed 异常吞掉硬闸。同一次开库内一并取回代元信息。
+            pre_report, generation, pre_content, gen_meta = await asyncio.to_thread(
+                self._what_preflight_sync, query
+            )
+            if pre_report is not None:
+                return self._what_result(success=True, content=pre_content)
+
+            # 2. 确需进入开放语义检索：按代元信息决定向量化，缺失即显式降级 lexical_only
+            dense_candidates: List[Tuple[int, float]] = []
+            vec_mode_override: Optional[str] = None
+            vec_degraded_override: Optional[str] = None
+            expected_generation: Optional[str] = gen_meta["generation"]
+            if gen_meta["faiss_path"] is not None and self.ctx.llm.embed is not None:
+                import what_embed
+
+                dense_candidates, vec_mode_override, vec_degraded_override = (
+                    await what_embed.search_faiss_for_query(
+                        query=query,
+                        faiss_path=gen_meta["faiss_path"],
+                        fingerprint_raw=gen_meta["embed_fingerprint"],
+                        embed_fn=self.ctx.llm.embed,
+                    )
+                )
+            elif gen_meta["mode"] == "hybrid" and self.ctx.llm.embed is None:
+                vec_mode_override = "lexical_only"
+                vec_degraded_override = "embed_unavailable"
+
+            content_text = await asyncio.to_thread(
+                self._what_query_sync,
+                query,
+                dense_candidates=dense_candidates or None,
+                expected_generation=expected_generation,
+                search_mode_override=vec_mode_override,
+                degraded_reason_override=vec_degraded_override,
+            )
         except Exception as exc:
             word, detail = self._what_classify_error(exc)
-            self.ctx.logger.exception("what 查询/准备失败: %s", detail)
-            if word:
-                await self._what_notice(word, stream_id)
-            return self._what_result(success=False, error=detail, content=word)
-
-        if result.status == "invalid_intent":
-            # 意图不成立是 planner 侧参数问题（不能换字段猜答案），只回 planner 不打扰群
-            return self._what_result(success=False, error=f"intent 不成立：{result.message}")
-
-        stale_note = ""
-        if generation.is_stale(int(self.config.what.stale_warn_hours)):
-            stale_note = f"（资料可能过时：截至 {generation.last_verified}）"
-
-        try:
-            import what_delivery  # 运行时加载：tools/ 模块 import 期不得读库或触网
-
-            report = await what_delivery.deliver_what(
-                stream_id=stream_id,
-                send_forward=self.ctx.send.forward,
-                plan=plan,
-                load_image=self._what_load_image,
-                host_version=os.environ.get("MAIBOT_HOST_VERSION", ""),
-                logger=self.ctx.logger,
-            )
-        except Exception as exc:
-            self.ctx.logger.exception("what 交付层异常: %s", exc)
-            await self._what_notice(_WORD_UNKNOWN, stream_id)
+            self.ctx.logger.exception("what 查询失败: %s", detail)
             return self._what_result(
-                success=False,
-                error=f"资料交付异常（未重发）: {type(exc).__name__}: {exc}",
-                content=_WORD_UNKNOWN,
+                success=False, error=detail, content=f"状态：unavailable｜说明：{word}"
             )
+        return self._what_result(success=True, content=content_text)
 
-        return await self._what_report(report, result, generation, stream_id, stale_note)
-
-    def _what_result(
-        self, *, success: bool, content: str = "", error: str = "", stop: bool = False
-    ) -> dict:
-        """工具回执（宿主只认 success/content/error/stop_after_execution 四个公开字段）。"""
-        payload: dict[str, Any] = {"name": _WHAT_TOOL, "success": success, "content": content}
+    def _what_result(self, *, success: bool, content: str = "", error: str = "") -> Dict[str, Any]:
+        """工具回执（宿主只认 success/content/error；本工具从不设置停轮标记）。"""
+        payload: Dict[str, Any] = {"name": _WHAT_TOOL, "success": success, "content": content}
         if error:
             payload["error"] = error
-        if stop:
-            payload["stop_after_execution"] = True
         return payload
 
     @staticmethod
-    def _send_confirmed(sent: Any) -> bool:
-        """发送回执是否「明确成功」：只认真 bool True 或 SDK 字典里的显式 True。
+    def _is_non_request_exclamation(query: str) -> bool:
+        """纯感叹/抱怨判定（Q8 防误调保险）：转发至 what_rag 的共享实现。
 
-        旧实现把非 bool 一律当成功；宿主/SDK 在发送失败或超时时可能回 None、
-        空字典或 {"success": False}，那样会让「没查到」提示在未确认的情况下
-        被当成已发出并停轮（假成功）。字典只认 sent/success 的明确 True，
-        其余（None、空字典、失败字典、异常对象）一律视为未确认。
+        保留类方法名以维持对外的调用契约（与 what_rag.is_non_request_exclamation
+        同一判据：问叹标点或任一请求词即视为「在问」，拿不准就交给正常查询流程）。
         """
-        if isinstance(sent, bool):
-            return sent
-        if isinstance(sent, dict):
-            for key in ("sent", "success"):
-                if key in sent:
-                    return sent.get(key) is True
-        return False
+        import what_rag
 
-    async def _what_notice(self, text: str, stream_id: str) -> bool:
-        """向原会话发一条短提示；返回是否确实发出（发送失败只告警，不改判定）。"""
-        if not stream_id:
-            return False
-        try:
-            sent = await self.ctx.send.text(text, stream_id)
-        except Exception as exc:
-            self.ctx.logger.warning("资料提示发送异常: stream=%s err=%s", stream_id, exc)
-            return False
-        confirmed = self._send_confirmed(sent)
-        if not confirmed:
-            self.ctx.logger.warning(
-                "资料提示发送未确认: stream=%s text=%s outcome=%r", stream_id, text, sent
-            )
-        return confirmed
+        return what_rag.is_non_request_exclamation(query)
 
-    def _what_intent(self, raw: Any, query: str) -> tuple[Optional[Dict[str, Any]], str]:
-        """校验并归一 planner 传入的结构化意图；返回 (intent, 错误文案)。
+    def _what_preflight_sync(
+        self, query: str
+    ) -> Tuple[Optional[Any], Any, str, Dict[str, Any]]:
+        """同步预检（只在 to_thread 内跑）：一次开库完成硬护栏 + 代元信息提取。
 
-        纪律：不猜意图、不替换字段、不凭用户字符串解析 URL；未实现的日期条件
-        明确拒绝而不是无声忽略（否则 planner 以为按日期筛过）。
+        返回 `(pre_report, generation, content, gen_meta)`：
+        - `pre_report` 非 None = 硬护栏已给出答案，`content` 已清洗，调用方直接回执；
+        - `pre_report` 为 None = 需要开放语义检索，`gen_meta` 是同一代提取的
+          `generation/schema_version/faiss_path/embed_fingerprint/mode/degraded_reason`
+          字典（直接属性访问，零异常吞没）。
+
+        v1 代由 `open_current()` 统一拒绝（抛 WhatLibraryUnavailable，
+        reason=schema_upgrade），此处不重复判 schema 版本，也不保留 v1 查询分支。
         """
-        if raw is None or raw == "":
-            return None, (
-                "缺少必填参数 intent：请按 mode/subject{name,kind}/shape/fields/levels/"
-                "groups/conditions 传入结构化意图（计划 5.1）。"
-            )
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except json.JSONDecodeError:
-                return None, "intent 必须是 JSON 对象，收到无法解析的字符串。"
-        if not isinstance(raw, dict):
-            return None, "intent 必须是对象。"
-
-        intent: Dict[str, Any] = dict(raw)
-        mode = str(intent.get("mode") or "").strip()
-        if mode not in _WHAT_MODES:
-            return None, f"intent.mode 必须是 {'/'.join(_WHAT_MODES)}，收到 {mode!r}。"
-
-        date_window = intent.get("date_window")
-        if date_window not in (None, "", {}, []):
-            return None, (
-                "intent.date_window 暂不支持：资料库尚无事件有效期列，"
-                "按日期筛选会得到错误结论，请去掉该字段或改用 article 检索。"
-            )
-
-        subject = intent.get("subject")
-        if subject is not None and not isinstance(subject, dict):
-            return None, "intent.subject 必须是对象 {name,kind}。"
-        shape = intent.get("shape")
-        if shape not in (None, "") and shape not in _WHAT_SHAPES:
-            return None, f"intent.shape 只能是 {'/'.join(_WHAT_SHAPES)}，收到 {shape!r}。"
-        for key in ("fields", "levels", "groups"):
-            value = intent.get(key)
-            if value is not None and not isinstance(value, (list, tuple)):
-                return None, f"intent.{key} 必须是数组。"
-        conditions = intent.get("conditions")
-        if conditions is not None and not isinstance(conditions, dict):
-            return None, "intent.conditions 必须是对象（条件名→条件值）。"
-
-        if mode == "article" and not any(
-            intent.get(key) for key in ("query", "query_text", "text", "literal")
-        ):
-            # article 只有「按主体列出条目」和「按原文检索」两条路：没给检索文本时
-            # 用 query 参数的问题原文做检索；有主体时保持 planner 原意（列条目）。
-            subject_name = ""
-            if isinstance(subject, dict):
-                subject_name = str(subject.get("name") or "").strip()
-            if not subject_name:
-                intent["query"] = query
-        return intent, ""
-
-    def _what_image_cache_dir(self) -> Path:
-        """资料图字节缓存（runtime_dir/cache/what_images，非持久可随时重建）。"""
-        return Path(self.ctx.paths.runtime_dir) / "cache" / "what_images"
-
-    def _what_load_image(self, url: str) -> bytes:
-        """交付层取图回调（同步体，由交付层在线程里调用）：沿用 GameKee 图片下载的
-        主机白名单、魔数校验与 webp 参数，不新增下载通道。"""
-        return gamekee_download_image(
-            url, self._what_image_cache_dir(), bool(self.config.gamekee.prefer_webp)
-        )
-
-    def _what_prepare_sync(
-        self, intent: Dict[str, Any]
-    ) -> tuple[Any, Any, Any]:
-        """同步准备体（只在 to_thread 内跑）：开库 → 查询 → 交付准备 → 关库。
-
-        三者必须同线程同代：sqlite 连接默认 check_same_thread，且「整次调用固定一个
-        已发布代」的取证纪律要求 alias/fact/FTS 与交付准备读到同一份库。
-        """
-        import what_delivery
         import what_library
         import what_query
 
         library = what_library.WhatLibrary(self._what_root())
+        user_aliases = {
+            entry.alias: entry.official
+            for entry in self.config.overrides.aliases
+            if entry.alias and entry.official
+        }
         with library.open_current() as (conn, generation):
-            result = what_query.run_query(conn, intent)
-            plan = what_delivery.prepare_delivery(conn, result, intent)
-        return result, plan, generation
+            stale_note = self._what_stale_note(generation)
+            pre_report, need_vec = what_query.needs_semantic_search(
+                conn,
+                query,
+                user_aliases=user_aliases,
+                source_verified=generation.source_verified,
+                last_verified=self._what_format_time(
+                    generation.last_verified or generation.built_at
+                ),
+                stale_note=stale_note,
+            )
+            if not need_vec and pre_report is not None:
+                return (
+                    pre_report,
+                    generation,
+                    self._sanitize_what_content(pre_report.content),
+                    {},
+                )
+            gen_meta: Dict[str, Any] = {
+                "generation": generation.name,
+                "schema_version": generation.schema_version,
+                "faiss_path": generation.faiss_path,
+                "embed_fingerprint": generation.embed_fingerprint,
+                "mode": generation.mode,
+                "degraded_reason": generation.degraded_reason,
+            }
+            return None, generation, "", gen_meta
+
+    def _what_stale_note(self, generation: Any) -> str:
+        """资料时效提示（只提示，不触发任何自动更新）。"""
+        stale_hours = float(self.config.what.stale_warn_hours)
+        if stale_hours > 0 and generation.is_stale(stale_hours):
+            return f"资料距今已超过 {int(stale_hours)} 小时，可请操作员 /st_update"
+        return ""
+
+    def _what_query_sync(
+        self,
+        query: str,
+        *,
+        dense_candidates: Optional[Sequence[Tuple[int, float]]] = None,
+        expected_generation: Optional[str] = None,
+        search_mode_override: Optional[str] = None,
+        degraded_reason_override: Optional[str] = None,
+    ) -> str:
+        """同步查询体（只在 to_thread 内跑）：开库 → 同代校验 → 查询 → 清洗 → 关库。
+
+        跨 await 代际校验：预检拿到 `expected_generation` 后可能已经切代，
+        此时丢弃旧代的 FAISS chunk_id（避免张冠李戴），显式标为
+        `generation_switched` 的 lexical_only 并如实报告降级原因。
+        """
+        import what_library
+        import what_query
+
+        library = what_library.WhatLibrary(self._what_root())
+        user_aliases = {
+            entry.alias: entry.official
+            for entry in self.config.overrides.aliases
+            if entry.alias and entry.official
+        }
+        with library.open_current() as (conn, generation):
+            if expected_generation is not None and generation.name != expected_generation:
+                eff_dense: Optional[Sequence[Tuple[int, float]]] = None
+                eff_mode = "lexical_only"
+                eff_degraded: Optional[str] = (
+                    f"generation_switched:{expected_generation}->{generation.name}"
+                )
+            else:
+                eff_dense = dense_candidates
+                eff_mode = search_mode_override or generation.mode
+                eff_degraded = (
+                    degraded_reason_override
+                    if search_mode_override
+                    else generation.degraded_reason
+                )
+            report = what_query.query_text(
+                conn,
+                query,
+                user_aliases=user_aliases,
+                source_verified=generation.source_verified,
+                dense_candidates=eff_dense,
+                search_mode=eff_mode,
+                degraded_reason=eff_degraded,
+                last_verified=self._what_format_time(
+                    generation.last_verified or generation.built_at
+                ),
+                stale_note=self._what_stale_note(generation),
+            )
+            return self._sanitize_what_content(report.content)
+
+    @staticmethod
+    def _what_format_time(stamp: Optional[str]) -> str:
+        """ISO 时间戳 → 展示用「YYYY-MM-DD HH:MM」（不可解析时原样透出）。"""
+        if not stamp:
+            return ""
+        try:
+            return datetime.fromisoformat(stamp).strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            return stamp
+
+    def _retire_what_future(self, fut: asyncio.Future[Any]) -> None:
+        """追踪仍在退出中的协程或底层线程 Future，直至实际完成才移除。"""
+        if fut.done():
+            return
+        self._what_retiring_futures.add(fut)
+        fut.add_done_callback(lambda done_f: self._what_retiring_futures.discard(done_f))
+
+    def _what_retiring_busy(self) -> bool:
+        self._what_retiring_futures = {f for f in self._what_retiring_futures if not f.done()}
+        return bool(self._what_retiring_futures)
 
     def _what_update_active(self) -> bool:
-        """资料同步是否真的在飞（「建库中」判定的唯一依据）。
-
-        只认两个运行时事实：任务句柄存在且未结束，且没有已置位的取消信号
-        （关闭开关/卸载会置位并清空句柄）。不看磁盘是否残留 staging：失败或
-        取消留下的 staging 文件会长期存在，把它当建库中会让提示永远卡在建库中。
-        首次同步在飞、尚未创建 staging 的窗口，正是这条判定要覆盖的情形。
-        """
+        """资料同步是否真的在飞（「建库中」判定的唯一依据）。"""
         task = self._what_update_task
         if task is None or task.done():
             return False
@@ -1832,8 +1795,8 @@ class StellaSoraPlugin(MaiBotPlugin):
             return False
         return True
 
-    def _what_classify_error(self, exc: BaseException) -> tuple[str, str]:
-        """库异常 → (QQ 短提示, planner-facing error)。
+    def _what_classify_error(self, exc: BaseException) -> Tuple[str, str]:
+        """库异常 → (短状态标签, planner-facing error)。
 
         未建库（pending）与库损坏（corrupt）必须分流：前者不是故障，后者才是读取失败；
         「未收录」绝不能从这两类故障里冒充出来。
@@ -1853,113 +1816,38 @@ class StellaSoraPlugin(MaiBotPlugin):
                 word = _WORD_BUILDING if self._what_update_active() else _WORD_NO_LIBRARY
             else:
                 word = _WORD_READ_FAIL
-            # reason/detail 只进工具回执做诊断，不进 QQ 短语、也不据它改写判定
+            # reason/detail 只进工具回执做诊断，不改写判定
             return word, f"资料库不可用（{exc.reason}）: {exc.detail}"
         if isinstance(exc, what_library.WhatLibraryError):
             return _WORD_READ_FAIL, str(exc)
         return _WORD_READ_FAIL, f"{type(exc).__name__}: {exc}"
 
-    async def _what_send_fail_result(self, report: Any, stream_id: str, *, default_error: str) -> dict:
-        """明确发送失败的统一收尾：直发「发送失败」，回执 success=False 且不停轮。
+    @staticmethod
+    def _contains_team_code(text: Any) -> bool:
+        """单行/字段是否夹带编成码：转发至 what_rag 的共享实现（含 URL 参数解码）。"""
+        import what_rag
 
-        提示本身是否送达不改变「这次没发成」的判定——不假成功、也不把缺省错误
-        改写成用户短语；提示没发出去时只在 error 里补一句，留给 planner 决定补话。
+        return what_rag.contains_team_code(text)
+
+    @staticmethod
+    def _url_contains_team_code(url: str) -> bool:
+        """URL 的 query 参数（保留原始 `+` 并 unquote）与 path 各段是否携带 36 位编成码。"""
+        import what_rag
+
+        return what_rag.url_contains_team_code(url)
+
+    @classmethod
+    def _sanitize_what_content(cls, text: Any) -> str:
+        """逐行清洗整段检索输出：转发至 what_rag.sanitize_content_text。
+
+        共享实现按行丢弃带编成码（含 URL 参数/段解码后）或「队伍码：」的行，
+        同时放行普通合法长路径与「不提供队伍码，请改用 stellasora_how」引导句。
         """
-        error = str(getattr(report, "error", "") or default_error)
-        delivered = await self._what_notice(_WORD_SEND_FAIL, stream_id)
-        if not delivered:
-            error = f"{error}（发送失败提示未送达）"
-        return self._what_result(success=False, error=error, content=_WORD_SEND_FAIL)
+        import what_rag
 
-    async def _what_report(
-        self, report: Any, result: Any, generation: Any, stream_id: str, stale_note: str
-    ) -> dict:
-        """交付结果 → 五状态回执（success / stop_after_execution / QQ 短提示）。
+        return what_rag.sanitize_content_text(text)
 
-        成功交付与「没查到且提示确实发出」才停轮；部分不设停轮；送达未知绝不重发。
-        交付层的发送结论只认 `report.success` 与图片计数：媒体一张都没发出去时
-        交付层给的是 `nothing + success=False + images_failed>0`（不是 failed），
-        这条必须按「发送失败」收尾——既不能转成「没查到」长句，也不能停轮。
-        """
-        status = str(getattr(report, "status", "") or "")
-        packs = int(getattr(report, "packs_sent", 0) or 0)
-        images = int(getattr(report, "images_sent", 0) or 0)
-        failed_images = int(getattr(report, "images_failed", 0) or 0)
-        # 兼容旧替身：没有 success 字段的回执视为「未声明发送问题」，只有显式 False
-        # 或图片明确失败才按发送失败处理。
-        send_problem = getattr(report, "success", True) is False or failed_images > 0
-        as_of = f"资料截至 {generation.last_verified}" if generation.last_verified else ""
-
-        if status == "sent":
-            summary = f"资料已直接转发到聊天（{packs} 包 / {images} 张图）。"
-            if as_of:
-                summary += f"{as_of}。"
-            if stale_note:
-                summary += stale_note
-            return self._what_result(
-                success=True,
-                content=f"{summary}用户已经可以看到完整答案，你不需要也不应该再调用 reply 工具，"
-                "也不必重新查询或重试，本轮无需再回复。",
-                stop=True,
-            )
-
-        if status == "nothing":
-            if send_problem:
-                # 媒体全挂：交付层按「合法结论」形态回 nothing，但 success=False 且
-                # images_failed>0 —— 这不是「没查到」，不能发长句、更不能停轮。
-                return await self._what_send_fail_result(
-                    report, stream_id, default_error="资料未能发送"
-                )
-            phrase = _WORD_MISS if result.status == "not_found" else str(
-                getattr(report, "user_text", "") or result.message or _WORD_MISS
-            )
-            delivered = await self._what_notice(phrase, stream_id)
-            if not delivered:
-                return self._what_result(
-                    success=False,
-                    error="提示发送失败（未送达，未重发）",
-                    content=phrase,
-                )
-            return self._what_result(
-                success=True,
-                content=f"已向聊天发送提示（{phrase}）。用户已经看到结论，本轮无需再回复。",
-                stop=True,
-            )
-
-        if status == "partial":
-            await self._what_notice(_WORD_PARTIAL, stream_id)
-            reasons = getattr(report, "skipped_reasons", None) or []
-            detail = f"；未发原因: {'; '.join(str(r) for r in reasons[:3])}" if reasons else ""
-            return self._what_result(
-                success=True,
-                content=f"部分已发（{packs} 包 / {images} 张图，{failed_images} 张明确未发{detail}）。"
-                "尚未发完的内容由你决定是否补话，本轮不自动停。",
-            )
-
-        if status == "unknown":
-            await self._what_notice(_WORD_UNKNOWN, stream_id)
-            return self._what_result(
-                success=False,
-                error=str(getattr(report, "error", "") or "交付层返回送达未知"),
-                content=f"{_WORD_UNKNOWN}：已发出部分未确认，不要重发或重试查询。",
-            )
-
-        # failed：发送前就明确失败（未命中已在 nothing 分支）。交付层的 user_text 在这里
-        # 可能把「计划无效」写成「读取失败」，与真实原因不符，故不当作用户短语。
-        # 图片明确一张都没发出去（images_failed>0）时与 nothing 分支同口径：WHAT 直发
-        # 「发送失败」，回执 success=False、不停轮。images_failed=0 的失败（计划无效等
-        # 非交付尝试失败）保持只回 planner，不打扰群。
-        if failed_images > 0:
-            return await self._what_send_fail_result(
-                report, stream_id, default_error="资料交付失败"
-            )
-        return self._what_result(
-            success=False,
-            error=str(getattr(report, "error", "") or "资料交付失败"),
-            content="",
-        )
-
-    def _team_code_node(self, index: Dict[str, Any], element: str) -> Optional[dict]:
+    def _team_code_node(self, index: Dict[str, Any], element: str) -> Optional[Dict[str, Any]]:
         """取某属性页的队伍码合并转发文本节点；页无码（如未开攻略）返回 None。"""
         codes = (index.get("pages") or {}).get(element, {}).get("team_codes") or []
         if not codes:
@@ -1975,11 +1863,12 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     @Command(
         "st_update",
-        description="触发星塔旅人数据更新（操作员）：强刷当期两榜数据 + 探查 GameKee 攻略源更新，后台执行完成后报告各榜结果（1.5.0 起不再 reload 插件，数据即时生效）",
+        description="触发星塔旅人数据更新（操作员）：强刷当期两榜数据 + 探查 GameKee 攻略源更新，"
+        "后台执行完成后报告各榜结果（1.5.0 起不再 reload 插件，数据即时生效）",
         pattern=r"^/st_update",
         permission="operator",
     )
-    async def handle_update(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+    async def handle_update(self, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
         """/st_update 入口：鉴权 → 按路登记在飞闸门 → 后台执行。
 
         闸门登记**先于** await 发送进度消息（旧实现登记在 await 之后，连发两调用
@@ -1997,9 +1886,15 @@ class StellaSoraPlugin(MaiBotPlugin):
 
         routes_busy = self._update_task is not None and not self._update_task.done()
         what_busy = self._what_update_task is not None and not self._what_update_task.done()
+        what_retiring = self._what_retiring_busy()
         what_wanted = self._what_enabled()
-        if routes_busy and (what_busy or not what_wanted):
-            return False, "已有更新任务进行中，请稍候。", 1
+        if routes_busy and (what_busy or what_retiring or not what_wanted):
+            msg = (
+                "旧资料同步正在收尾，请稍候。"
+                if (what_retiring and not what_busy)
+                else "已有更新任务进行中，请稍候。"
+            )
+            return False, msg, 1
 
         effective_stream_id = stream_id or self._resolve_stream_id(kwargs)
         started_routes = False
@@ -2009,7 +1904,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             self._what_probe_gate = asyncio.Event()
             self._update_task = asyncio.create_task(self._run_full_update(effective_stream_id))
             started_routes = True
-        if what_wanted and not what_busy:
+        if what_wanted and not what_busy and not what_retiring:
             gate = self._what_probe_gate
             if gate is None:
                 # 三路不在飞（上一次已跑完）：没有探查可等，长批直接放行
@@ -2017,19 +1912,23 @@ class StellaSoraPlugin(MaiBotPlugin):
                 gate.set()
                 self._what_probe_gate = gate
             if self._what_update_stop.is_set():
-                # 上一轮被关闭/卸载取消过：新任务必须有全新的取消信号
+                # 上一轮被关闭/卸载取消过：为新作业分配独立 stop_event（不碰旧作业句柄）
                 self._what_update_stop = threading.Event()
+            self._what_update_op_id += 1
+            op_id = self._what_update_op_id
+            job_stop = self._what_update_stop
             self._what_update_task = asyncio.create_task(
-                self._run_what_update(effective_stream_id, gate)
+                self._run_what_update(effective_stream_id, gate, op_id=op_id, stop_event=job_stop)
             )
             started_what = True
 
         if routes_busy:
-            note = (
-                f"已有更新任务进行中；已开始资料库同步（{self._what_progress_text()}）。"
-                if started_what
-                else "已有更新任务进行中，请稍候。"
-            )
+            if what_retiring and what_wanted and not started_what:
+                note = "已有更新任务进行中；旧资料同步正在收尾，请稍后再试。"
+            elif started_what:
+                note = f"已有更新任务进行中；已开始资料库同步（{self._what_progress_text()}）。"
+            else:
+                note = "已有更新任务进行中，请稍候。"
         elif started_what:
             note = "正在后台更新星塔旅人数据（强刷两榜 + 探查攻略源）；资料库在后台同步。"
         elif what_busy:
@@ -2037,10 +1936,17 @@ class StellaSoraPlugin(MaiBotPlugin):
                 "正在后台更新星塔旅人数据（强刷两榜 + 探查攻略源）；"
                 f"资料库同步进行中（{self._what_progress_text()}）。"
             )
+        elif what_retiring and what_wanted:
+            note = "正在后台更新星塔旅人数据（强刷两榜 + 探查攻略源）；旧资料同步正在收尾，请稍候。"
         else:
             note = "正在后台更新星塔旅人数据（强刷两榜 + 探查攻略源）..."
         await self._send_update_msg(note, effective_stream_id)
-        summary = "已启动星塔旅人数据更新" if started_routes else "已启动资料库同步"
+        if started_routes:
+            summary = "已启动星塔旅人数据更新"
+        elif started_what:
+            summary = "已启动资料库同步"
+        else:
+            summary = "旧资料同步正在收尾"
         return True, summary, 2
 
     def _what_progress_text(self) -> str:
@@ -2056,46 +1962,150 @@ class StellaSoraPlugin(MaiBotPlugin):
             return f"{stage_cn} {done}/{total}"
         return stage_cn
 
-    async def _run_what_update(self, stream_id: str, gate: asyncio.Event) -> None:
-        """资料同步后台体：等短探查闸门 → 线程内刷新 → 单独终报（不等原三路）。"""
-        stop_event = self._what_update_stop
+    async def _run_what_update(
+        self,
+        stream_id: str,
+        gate: asyncio.Event,
+        *,
+        op_id: int = 0,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
+        """资料同步后台体：Stage A（抓库备库）→ Stage B（异步宿主 embedding/FAISS）→ Stage C（commit_lock 一次切代）。
+
+        整个 A→B→C 跨越期间持有单写租约（`acquire_write_lease` →
+        `prepare_staging_with_lease` → `build_faiss_for_staging` →
+        `commit_prepared_with_lease` → `release_write_lease`），校验不通过即
+        原样返回库侧结果、旧指针不动。
+
+        取消纪律：流水线任务用 `asyncio.shield` 等待——外层 `cancel()` 只中断本次
+        等待，绝不把 `CancelledError` 注入正在 `to_thread` 里 acquire/prepare/commit
+        的流水线任务（否则 `finally` 会在工作线程仍在写盘时提前释放租约）。被取消后
+        由 `_retire_what_future` 继续追踪到工作线程真正退出、租约真正释放为止。
+        """
+        job_stop = stop_event if stop_event is not None else self._what_update_stop
         self._what_update_progress.clear()
         try:
             await gate.wait()
-            if stop_event.is_set():
-                self.ctx.logger.info("资料同步未开工即被取消（开关关闭/卸载）")
+            if job_stop.is_set():
+                self.ctx.logger.info("资料同步未开工即被取消（op_id=%s）", op_id)
                 return
-            report = await asyncio.to_thread(self._what_update_sync, stop_event)
+            pipeline_task = asyncio.ensure_future(self._run_what_update_pipeline(job_stop))
+            self._retire_what_future(pipeline_task)
+            pipeline_task.add_done_callback(self._log_pipeline_outcome)
+            report = await asyncio.shield(pipeline_task)
         except asyncio.CancelledError:
-            # 取消只是让协程退出；worker 线程靠取消信号收敛，不在这里重写状态
-            self.ctx.logger.info("资料同步任务被取消（worker 依取消信号收敛）")
+            self.ctx.logger.info("资料同步任务被取消（op_id=%s，等待底层工作线程收敛）", op_id)
             raise
         except Exception as exc:
             self.ctx.logger.exception("资料同步异常: %s", exc)
-            # QQ 只报「更新失败 + 旧库状态」这一层；异常类型与栈留在日志与回执里
             await self._send_update_msg(
                 "资料库同步失败（更新失败）；错误详情见日志。", stream_id
             )
             return
-        self.ctx.logger.info("资料同步结果: %s", getattr(report, "status", "?"))
-        if str(getattr(report, "status", "")) != "published":
+        self.ctx.logger.info("资料同步结果: %s", report.status)
+        if report.status != "published":
             self.ctx.logger.warning(
                 "资料同步未发布: stage=%s done=%s/%s code=%s error=%s reasons=%s",
-                getattr(report, "stage", ""), getattr(report, "done", 0), getattr(report, "total", 0),
-                getattr(report, "error_code", ""), getattr(report, "error", ""),
-                _what_reason_text(getattr(report, "reasons", None) or []),
+                report.stage, report.done, report.total,
+                report.error_code, report.error,
+                _what_reason_text(report.reasons),
             )
         await self._send_update_msg(self._what_update_report_text(report), stream_id)
 
-    def _what_update_sync(self, stop_event: threading.Event) -> Any:
-        """刷新同步体（只在 to_thread 内跑）：库模块自己单写备库并原子切指针。"""
+    def _log_pipeline_outcome(self, task: asyncio.Future[Any]) -> None:
+        """流水线任务收尾回调：消费异常避免 "Task exception was never retrieved"。
+
+        外层被取消后，shield 的内层任务会在后台继续跑到终态；此时若它抛的是
+        非 CancelledError 异常，没有任何协程会去 await 它，必须在这里取一次
+        exception() 并记日志（工作线程已退出，租约已在 finally 释放）。
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self.ctx.logger.error(
+                "资料同步流水线在后台终结（外层已取消）: %s: %s", type(exc).__name__, exc
+            )
+
+    async def _run_what_update_pipeline(self, stop_event: threading.Event) -> Any:
+        """标准刷新流水线（租约唯一路径，无任何兼容分支）。
+
+        取消语义：进入前、acquire 之后、prepare 之后三处都检查 `stop_event`，
+        命中即返回 cancelled 结果且**不启动后续阶段**；租约只在
+        `acquired` 为真时由 `finally` 释放——因此无论 acquire/prepare/commit
+        的哪一段被取消，都不会提前释放租约，也不会泄漏。
+        """
         import what_library
 
+        if stop_event.is_set():
+            return what_library.RefreshResult(
+                status=what_library.STATUS_CANCELLED,
+                stage="cancel",
+                error="已取消，未发布新代",
+                error_code="cancelled",
+            )
+
         library = what_library.WhatLibrary(self._what_root())
-        return library.refresh(
-            should_stop=stop_event.is_set,
-            progress=self._what_progress_sink,
-        )
+        acquired = False
+        try:
+            acquired = await asyncio.to_thread(library.acquire_write_lease)
+            if not acquired:
+                return what_library.RefreshResult(
+                    status=what_library.STATUS_FAILED,
+                    stage="lock",
+                    error="已有刷新在进行",
+                    error_code="refresh_in_progress",
+                )
+            if stop_event.is_set():
+                return what_library.RefreshResult(
+                    status=what_library.STATUS_CANCELLED,
+                    stage="cancel",
+                    error="已取消，未发布新代",
+                    error_code="cancelled",
+                )
+
+            prep, early = await asyncio.to_thread(
+                library.prepare_staging_with_lease,
+                should_stop=stop_event.is_set,
+                progress=self._what_progress_sink,
+            )
+            if prep is None:
+                return early
+            if stop_event.is_set():
+                # 阶段 A 已产出 staging，但取消已置位：不进入 Stage B（不消耗 embedding）
+                return what_library.RefreshResult(
+                    status=what_library.STATUS_CANCELLED,
+                    stage="cancel",
+                    error="已取消，未发布新代",
+                    error_code="cancelled",
+                )
+
+            import what_embed
+
+            vec_out = await what_embed.build_faiss_for_staging(
+                root=self._what_root(),
+                staging_dir=prep.staging_db.parent,
+                rag_items=prep.rag_items,
+                embed_fn=self.ctx.llm.embed,
+                stop_event=stop_event,
+            )
+            fp_dict = vec_out.fingerprint.as_dict() if vec_out.fingerprint else {}
+            return await asyncio.to_thread(
+                library.commit_prepared_with_lease,
+                prep,
+                should_stop=stop_event.is_set,
+                progress=self._what_progress_sink,
+                faiss_staging_path=vec_out.faiss_staging_path,
+                mode=vec_out.mode,
+                degraded_reason=vec_out.degraded_reason,
+                embed_fingerprint=fp_dict,
+                embed_reused=vec_out.reused,
+                embed_computed=vec_out.computed,
+                embed_failed=vec_out.failed,
+            )
+        finally:
+            if acquired:
+                library.release_write_lease()
 
     def _what_progress_sink(self, payload: Dict[str, Any]) -> None:
         """worker 线程的进度回调：只留最新一份（不得在此 await 或做 IO）。"""
@@ -2109,16 +2119,19 @@ class StellaSoraPlugin(MaiBotPlugin):
         错误码与逐条原因不进 QQ（技术细节留日志）：群里的读者只需要知道
         「更新失败、旧库还在、截至何时」这三件事。
         """
-        status = str(getattr(report, "status", "") or "failed")
-        stage = str(getattr(report, "stage", "") or "")
-        done, total = getattr(report, "done", None), getattr(report, "total", None)
+        status = str(report.status or "failed")
+        stage = str(report.stage or "")
+        done, total = report.done, report.total
         stage_cn = {
             "tree": "目录", "list": "清单", "detail": "详情", "build": "建库",
             "verify": "校验", "publish": "发布", "cancel": "收尾",
         }.get(stage, stage or "未知阶段")
-        position = f"已完成 {done}/{total}" if isinstance(done, int) and isinstance(total, int) else f"停在{stage_cn}阶段"
-        old_ready = bool(getattr(report, "old_generation_ready", False))
-        previous_verified = getattr(report, "previous_last_verified", None)
+        if isinstance(done, int) and isinstance(total, int):
+            position = f"已完成 {done}/{total}"
+        else:
+            position = f"停在{stage_cn}阶段"
+        old_ready = bool(report.old_generation_ready)
+        previous_verified = report.previous_last_verified
         fallback = (
             "旧库仍为上次发布版本" if old_ready else "首次建库尚未完成"
         ) + (f"（资料截至 {previous_verified}）" if previous_verified else "")
@@ -2126,19 +2139,17 @@ class StellaSoraPlugin(MaiBotPlugin):
         if status == "published":
             lines = [
                 "资料库同步完成：",
-                f"· 新增 {getattr(report, 'added', 0)} / 重抓 {getattr(report, 'refetched', 0)}"
-                f" / 复用 {getattr(report, 'reused', 0)} / 移除 {getattr(report, 'removed', 0)}",
+                f"· 新增 {report.added} / 重抓 {report.refetched}"
+                f" / 复用 {report.reused} / 移除 {report.removed}",
             ]
-            if getattr(report, "generation", None):
+            if report.generation:
                 lines.append(f"· 发布代：{report.generation}")
-            if getattr(report, "last_verified", None):
+            if report.last_verified:
                 lines.append(f"· 资料截至 {report.last_verified}")
             return "\n".join(lines)
         if status == "cancelled":
             return f"资料库同步已取消（{position}）；{fallback}"
         return f"资料库同步失败（{stage_cn}阶段，{position}）；{fallback}"
-
-
 
     async def _send_update_msg(self, text: str, stream_id: str) -> None:
         """向触发流发送更新进度消息；失败仅告警（进度丢失不影响更新本身）。"""
@@ -2168,7 +2179,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         探查接管后台排程：手动触发时先 _reset_probe_waiter 让后台任务让路，
         完成后按结果重置计时（失败不重置——last_verified 只表示成功校验）。
         """
-        lb_dir = self._lb_data_dir_ready()
+        lb_dir = self._lb_data_dir()
 
         # 1. GameKee 探查（仅接管"启动延迟"中的后台任务；正常等待不动）
         probe_summary = "探查失败"
@@ -2238,7 +2249,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         description="查询星塔旅人当期联合讨伐（Boss Blitz）排行榜国服 Top100，触发时按当期赛季指针拉取最新",
         pattern=r"^/st_bb(?:\s+(?P<args>.+))?$",
     )
-    async def handle_lb_bb(self, args: str = "", stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+    async def handle_lb_bb(self, args: str = "", stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
         """查询当期联合讨伐排行榜国服 Top100（所有人可用，受黑白名单约束）。"""
         return await self._handle_lb_board("bb", stream_id=stream_id, **kwargs)
 
@@ -2247,11 +2258,11 @@ class StellaSoraPlugin(MaiBotPlugin):
         description="查询星塔旅人当期终焉绝响（Finale Echoing）排行榜国服 Top100，触发时按当期赛季指针拉取最新",
         pattern=r"^/st_fe(?:\s+(?P<args>.+))?$",
     )
-    async def handle_lb_fe(self, args: str = "", stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+    async def handle_lb_fe(self, args: str = "", stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
         """查询当期终焉绝响排行榜国服 Top100（所有人可用，受黑白名单约束）。"""
         return await self._handle_lb_board("fe", stream_id=stream_id, **kwargs)
 
-    async def _handle_lb_board(self, mode: str, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+    async def _handle_lb_board(self, mode: str, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
         """排行榜双命令共用体：鉴权+平台 → 拉数据 → 按 render_images 开关分流输出。
 
         kwargs 必须从命令 handler 透传（宿主注入的 group_id/user_id 为 _denied
@@ -2271,7 +2282,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         render_images = bool(self.config.leaderboard.render_images)
         # 榜单代理只作用于 ssleaderboard 上游（空串=强制直连，不读环境变量）
         board_proxy = self.config.leaderboard.proxy
-        lb_dir = self._lb_data_dir_ready()
+        lb_dir = self._lb_data_dir()
         try:
             # 1. 指针 + 数据（同步网络/磁盘重活进线程池；异常消息即用户可见文案）
             prefix, sid = await asyncio.to_thread(
