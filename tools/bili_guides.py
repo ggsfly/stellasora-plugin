@@ -37,8 +37,8 @@ import logging
 import re
 import threading
 import time
-
 from net_common import (
+    GUIDE_FORM_WORDS as _GUIDE_FORM_WORDS,
     HttpBytesError as _HttpBytesError,
     atomic_write as _atomic_write,
     read_http_bytes as _read_http_bytes,
@@ -176,14 +176,16 @@ def match_guides(
     manifest: Dict[str, Any],
     query: str,
     aliases: Optional[Dict[str, str]] = None,
-) -> Tuple[List[dict], str]:
+) -> Tuple[List[Dict[str, Any]], str]:
     """按用户问题匹配清单内的攻略条目。
 
     返回 (命中的 guide 列表, miss_reason)。匹配口径与 GameKee 源保持一致：
     1. 别名归一（config alias→official，再叠清单 role_aliases 的 B 站译名映射）；
     2. 角色命中优先于属性：清单 role 出现在问句中，或问句角色词与 role 互
-       为前缀（"科洛妮丝" ↔ "科洛妮丝新春"）；分篇条目按 `·分篇` 后缀处理——
-       问句点名某篇只发该篇，未点名发该角色全部条目；
+       为前缀（"科洛妮丝" ↔ "科洛妮丝新春"）；分篇按 `·分篇` 后缀处理——
+       问句点名某篇时，条目自身必须带 `·` 分篇标记且分篇名被点名（无 `·` 的
+       整篇条目不算该分篇，如「春科直伤篇」不命中「科洛妮丝(新春)」）；未点名
+       分篇时发该角色全部条目；
     3. 属性泛查（"水系攻略"/"风队"）→ 该属性在清单内已收录的全部条目。
 
     `generic: true` 的条目不参与任何匹配（如"角色分位榜"这类泛用图，不属于
@@ -221,7 +223,7 @@ def match_guides(
     form_words = known_parts | set(_FORM_WORDS)
     part_named = {w for w in form_words if w in q_norm}
 
-    hits: List[dict] = []
+    hits: List[Dict[str, Any]] = []
     for guide in candidates:
         role = str(guide["role"])
         base = role.split("·", 1)[0]
@@ -238,9 +240,11 @@ def match_guides(
         )
         if not matched:
             continue
-        if "·" in role:
-            part = role.split("·", 1)[1]
-            if part_named and part not in part_named:
+        # 点名了分篇/形态：只收自身带 `·` 分篇标记且分篇名被点名的条目。
+        # 无分篇标记的整篇条目（如「科洛妮丝(新春)」）覆盖的是该角色全部形态，
+        # 不能当成用户点名的某一篇（否则「春科直伤篇」会误发整篇攻略）。
+        if part_named:
+            if "·" not in role or role.split("·", 1)[1] not in part_named:
                 continue
         hits.append(guide)
     if hits:
@@ -260,22 +264,22 @@ def match_guides(
     return [], "no_match"
 
 
-def _order_default_within_role(guides: List[dict]) -> List[dict]:
+def _order_default_within_role(guides: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """同角色多条目时 default=true 的排前；不同角色之间保持命中顺序。
 
     只对**同一 role** 的连续组内排序——全局按 default 排会把不同角色的顺序也
     打乱（如属性泛查里把千都世的推荐条提到艾蕾前面）。
     """
-    out: List[dict] = []
+    out: List[Dict[str, Any]] = []
     for role in dict.fromkeys(str(g.get("role") or "") for g in guides):
         group = [g for g in guides if str(g.get("role") or "") == role]
         out.extend(sorted(group, key=lambda g: 0 if g.get("default") else 1))
     return out
 
 
-def _uniq_guides(guides: List[dict]) -> List[dict]:
+def _uniq_guides(guides: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen = set()
-    out: List[dict] = []
+    out: List[Dict[str, Any]] = []
     for guide in guides:
         key = str(guide.get("opus_id"))
         if key in seen:
@@ -289,7 +293,7 @@ _ELEMENT_CNS = {"water": "水", "fire": "火", "light": "光", "dark": "暗", "w
 
 # 常见分篇/流派形态词：问句点名这些词而清单无对应条目时判为 form_not_found，
 # 不降级发基础形态（例：清单只收录「科洛妮丝(新春)」，问「科洛妮丝直伤篇」不该发新春篇）
-_FORM_WORDS = ("印记篇", "直伤篇", "技伤篇", "流派1", "流派2", "省流版", "小作文版")
+_FORM_WORDS = _GUIDE_FORM_WORDS
 
 
 def _match_element(q: str) -> List[str]:
@@ -464,7 +468,7 @@ def _staging_dir(cache_root: Path, opus_id: str) -> Path:
     return Path(cache_root) / f"{opus_id}{_STAGING_SUFFIX}"
 
 
-def _read_meta(opus_dir: Path) -> Optional[dict]:
+def _read_meta(opus_dir: Path) -> Optional[Dict[str, Any]]:
     meta_path = opus_dir / _META_NAME
     if not meta_path.is_file():
         return None
@@ -486,7 +490,7 @@ def _is_webp_file(path: Path) -> bool:
     return len(head) == 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
 
 
-def _cached_files(opus_dir: Path, meta: dict) -> Optional[List[Path]]:
+def _cached_files(opus_dir: Path, meta: Dict[str, Any]) -> Optional[List[Path]]:
     """按 meta 校验缓存完整性：类型、张数、文件存在且为 WebP。
 
     任一项不符即返回 None（触发重建）。文件级别不够可信：目录可能被半途写坏，

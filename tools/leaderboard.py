@@ -59,7 +59,7 @@ def board_fingerprint(cn_data: Dict[str, Any]) -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
-def load_top(leaderboard_dir: Path, sid: str) -> Tuple[Optional[dict], float]:
+def load_top(leaderboard_dir: Path, sid: str) -> Tuple[Optional[Dict[str, Any]], float]:
     """读取 {sid}_top.json 瘦身缓存，返回 (data, 距上次拉取的秒数)。
 
     无文件 / 结构损坏 / 时间戳缺失一律返回 (None, inf)——由调用方决定重拉。
@@ -82,7 +82,7 @@ def load_top(leaderboard_dir: Path, sid: str) -> Tuple[Optional[dict], float]:
     return data, (time.time() - ts) if ts > 0 else float("inf")
 
 
-def extract_board_top(raw: Any) -> Optional[dict]:
+def extract_board_top(raw: Any) -> Optional[Dict[str, Any]]:
     """从赛季原始 JSON 提取玩家榜瘦身结构。
 
     只保留渲染所需字段（各服 total / last_refresh / top 的 rank/id/name/score），
@@ -95,7 +95,7 @@ def extract_board_top(raw: Any) -> Optional[dict]:
     if not isinstance(region, dict):
         return None
 
-    slim_regions: Dict[str, dict] = {}
+    slim_regions: Dict[str, Dict[str, Any]] = {}
     for rk, rd in region.items():
         if not isinstance(rd, dict):
             continue
@@ -119,7 +119,7 @@ def extract_board_top(raw: Any) -> Optional[dict]:
     return {"regions": slim_regions} if slim_regions else None
 
 
-def fetch_json_from_url(url: str, proxy_url: Optional[str] = None, retries: int = 1) -> Optional[dict]:
+def fetch_json_from_url(url: str, proxy_url: Optional[str] = None, retries: int = 1) -> Optional[Dict[str, Any]]:
     """抓取 JSON 数据并解析为 dict（带 1 次重试）。
 
     proxy_url 直接透传给 `build_opener`（唯一解析点）：""=强制直连且不读环境变量，
@@ -144,7 +144,7 @@ def fetch_json_from_url(url: str, proxy_url: Optional[str] = None, retries: int 
     return None
 
 
-def read_persisted_dataset(file_path: Path, name: str) -> Optional[dict]:
+def read_persisted_dataset(file_path: Path, name: str) -> Optional[Dict[str, Any]]:
     """读取 ssleaderboard 离线持久化 JSON 数据集（meta/season），带 mtime 模块级缓存。
 
     语义同旧 fetcher_stelladb._read_offline_dataset（仅榜单使用；外层包装
@@ -184,10 +184,10 @@ def read_persisted_dataset(file_path: Path, name: str) -> Optional[dict]:
 
 
 # 模块级数据集缓存：(文件绝对路径, 数据集名称) -> (mtime, parsed_dict)
-_dataset_cache: Dict[Tuple[Path, str], Tuple[float, dict]] = {}
+_dataset_cache: Dict[Tuple[Path, str], Tuple[float, Dict[str, Any]]] = {}
 
 
-def _persist_dataset(file_path: Path, url: str, name: str, data: dict) -> None:
+def _persist_dataset(file_path: Path, url: str, name: str, data: Dict[str, Any]) -> None:
     """数据集原子落盘（外层包装含 url/name/timestamp），并刷新 mtime 缓存。"""
     payload = {
         "url": url,
@@ -207,7 +207,7 @@ def fetch_leaderboard_meta(
     leaderboard_dir: Path,
     proxy_url: Optional[str] = None,
     force_update: bool = False,
-) -> Optional[dict]:
+) -> Optional[Dict[str, Any]]:
     """获取 ssleaderboard 元数据，本地优先（语义同旧 fetcher，路径换新目录）。"""
     offline_file = leaderboard_dir / "meta.json"
     if not force_update:
@@ -228,7 +228,7 @@ def fetch_leaderboard_season(
     leaderboard_dir: Path,
     proxy_url: Optional[str] = None,
     force_update: bool = False,
-) -> Optional[dict]:
+) -> Optional[Dict[str, Any]]:
     """获取 ssleaderboard 赛季数据，本地优先（语义同旧 fetcher，路径换新目录）。"""
     offline_file = leaderboard_dir / "season.json"
     if not force_update:
@@ -250,7 +250,7 @@ def fetch_leaderboard_board(
     season_id: str,
     proxy_url: Optional[str] = None,
     force_update: bool = False,
-) -> Tuple[Optional[dict], str]:
+) -> Tuple[Optional[Dict[str, Any]], str]:
     """获取当期赛季玩家榜瘦身数据，返回 (data, status)。
 
     上游 {sid}.json 为 20MB 级单体文件（95% 体积是 Potentials/Notes 明细），

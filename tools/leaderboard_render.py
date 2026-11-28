@@ -14,7 +14,7 @@ CDN webp 参数是 GameKee 攻略图的下载侧能力，与宿主渲染无关�
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 import html
 
 # 每页承载的排名条数（与旧文本转发节点 _LB_FORWARD_CHUNK 语义一致）

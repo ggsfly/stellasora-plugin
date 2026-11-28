@@ -27,7 +27,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-import base64
 import hashlib
 import json
 import logging
@@ -36,8 +35,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-
 from net_common import (
+    GUIDE_FORM_WORDS as _GUIDE_FORM_WORDS,
     HttpBytesError as _HttpBytesError,
     atomic_write as _atomic_write,
     build_opener as _build_opener,
@@ -152,7 +151,7 @@ def fetch_element_page(
     element: str,
     proxy_url: Optional[str] = None,
     timeout: int = 30,
-) -> Tuple[int, str, list]:
+) -> Tuple[int, str, List[Any]]:
     """拉取单属性页并解析 content_json，返回 (updated_at, 标题, 节点数组)。
 
     结构/鉴权异常抛 GameKeeError（含文章 id 与错误类型），不做静默降级——
@@ -176,7 +175,7 @@ def fetch_element_page(
     return updated_at, title, nodes
 
 
-def _node_text(node: dict) -> str:
+def _node_text(node: Dict[str, Any]) -> str:
     """提取节点全部文本（children[].text 拼接）。"""
     if not isinstance(node, dict):
         return ""
@@ -208,7 +207,7 @@ def normalize_character_name(raw_title: str) -> str:
     return core
 
 
-def _image_srcs_from_node(node: dict) -> List[str]:
+def _image_srcs_from_node(node: Dict[str, Any]) -> List[str]:
     """从单个节点提取图片 src 列表（paragraph 内嵌 image 或 image-album.data）。"""
     srcs: List[str] = []
     ntype = node.get("type")
@@ -226,9 +225,9 @@ def _image_srcs_from_node(node: dict) -> List[str]:
 
 
 def parse_content_json(
-    nodes: list,
+    nodes: List[Any],
     element: str,
-) -> Tuple[List[dict], List[dict]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """解析 content_json 节点数组 → (角色小节列表, 队伍码列表)。
 
     角色小节每项 {"name", "note", "image_urls"}：
@@ -246,9 +245,9 @@ def parse_content_json(
     （A-Za-z0-9+/；AAAA 只是已见前缀不是格式约束），否则抛 GameKeeError
     （结构漂移即整批失败，保留旧快照——与 build_index 同纪律）。
     """
-    entries: List[dict] = []
-    team_codes: List[dict] = []
-    current: Optional[dict] = None
+    entries: List[Dict[str, Any]] = []
+    team_codes: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
     in_team_code_zone = False
     pending_code_title: Optional[str] = None
     for node in nodes:
@@ -324,7 +323,7 @@ def build_index(
     fetch_element_page。任一页失败抛 GameKeeError（整批失败，
     由调用方保留旧快照——计划 P2 整批校验纪律）。
     """
-    index_characters: List[dict] = []
+    index_characters: List[Dict[str, Any]] = []
     page_meta: Dict[str, Any] = {}
     for element, page_id in ELEMENT_PAGES.items():
         if pages is not None:
@@ -377,16 +376,23 @@ def probe_updates(
             changed = True
     return {"pages": result, "changed": changed}
 
+
+# 常见分篇/流派形态词（与 bili_guides._FORM_WORDS 同一口径，单一事实源在 net_common）：
+# 问句点名这些词而索引无对应条目时判 form_not_found，不降级发基础形态或属性泛查
+_FORM_WORDS = _GUIDE_FORM_WORDS
+
+
 def match_guides(
     index: Dict[str, Any],
     query: str,
     aliases: Optional[Dict[str, str]] = None,
-) -> Tuple[List[dict], str]:
+) -> Tuple[List[Dict[str, Any]], str]:
     """按用户问题匹配攻略小节。
 
     返回 (命中小节列表, miss_reason)。匹配优先级：
     1. 别名/角色名整词命中（规范化括号统一全角）——角色优先于属性；
-    2. 分篇后缀命中（"直伤篇"等，附属于角色名一起匹配）；
+    2. 分篇后缀命中（"直伤篇"等，附属于角色名一起匹配）：问句点名分篇时，
+       小节自身必须带 `·` 分篇标记且分篇名被点名，无 `·` 的整篇小节不算该分篇；
     3. 属性泛查（"水系攻略/风队"）→ 该属性全部小节；
     未命中返回 ([], reason)。
     """
@@ -395,7 +401,7 @@ def match_guides(
         return [], "empty_query"
     q_norm = q.replace("(", "（").replace(")", "）")
 
-    characters: List[dict] = index.get("characters") or []
+    characters: List[Dict[str, Any]] = index.get("characters") or []
     alias_map: Dict[str, str] = {k: v for k, v in (aliases or {}).items() if k and v}
 
     # 问句侧别名归一：问句中出现的别名替换为官方名（config 语义 alias→official），
@@ -405,11 +411,12 @@ def match_guides(
             q_norm = q_norm.replace(alias, official)
 
     # 1. 角色命中：官方名（含分篇 base）出现在归一化问句中；角色优先于属性。
-    # 分篇规则：问句点名某分篇（如"直伤篇"）→ 只发该篇；未点名 → 该角色全部分篇。
+    # 分篇规则：问句点名某分篇（如"直伤篇"）→ 只发该篇（小节自身必须带 `·` 分篇
+    # 标记，无标记的整篇小节不算该分篇）；未点名 → 该角色全部分篇。
     # base 匹配取互为前缀口径："科洛妮丝攻略"（短）也能命中 base="科洛妮丝新春"（长）——
     # 问句角色词与索引名互为前缀即同一角色的不同叫法跨度（新春前后缀、版本括号）。
-    hits: List[dict] = []
-    named_parts = {entry["name"].split("·", 1)[1] for entry in characters if "·" in entry["name"]}
+    hits: List[Dict[str, Any]] = []
+    named_parts = {entry["name"].split("·", 1)[1] for entry in characters if "·" in entry["name"]} | set(_FORM_WORDS)
     named_in_query = {p for p in named_parts if p and p in q_norm}
     # 问句角色词 = 去掉泛查后缀词的剩余主干（"科洛妮丝攻略"→"科洛妮丝"）
     core = re.sub(r"(攻略|怎么玩|玩法|一图流|推荐|配队|指南)", "", q_norm).strip("　 ")
@@ -421,8 +428,9 @@ def match_guides(
         if not matched:
             continue
         part = entry["name"].split("·", 1)
-        if len(part) == 1 or not named_in_query or part[1] in named_in_query:
-            hits.append(entry)
+        if named_in_query and (len(part) == 1 or part[1] not in named_in_query):
+            continue
+        hits.append(entry)
     if hits:
         # 去重保序（同名多小节各自保留）
         seen = set()
@@ -433,6 +441,11 @@ def match_guides(
                 seen.add(key)
                 uniq.append(e)
         return uniq, ""
+
+    # 问句点名了某个分篇/形态，但索引里没有该形态：不降级到基础形态，也不落入
+    # 属性泛查（「艾蕾直伤篇」在只收录整篇「艾蕾」时泛查水系会答非所问）。
+    if named_in_query:
+        return [], "form_not_found"
 
     # 2. 属性泛查：问句含「属性词 + 队/系/属性」或属性名+攻略
     element_hits = _match_element(q_norm)

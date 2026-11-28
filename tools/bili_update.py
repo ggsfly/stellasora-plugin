@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import argparse
 import json
 import sys
@@ -160,7 +160,7 @@ def save_checkpoint(state: Dict[str, Any]) -> None:
 
 
 def scan(
-    known_opus_ids: set,
+    known_opus_ids: Set[str],
     anchor: str,
     max_pages: int,
     full: bool,
@@ -173,7 +173,7 @@ def scan(
     """
     candidates: List[Dict[str, Any]] = []
     newest: Optional[Dict[str, Any]] = None
-    seen_ids: set = set()
+    seen_ids: Set[str] = set()
     hit_anchor = False
     boundary_confirmed = False
     offset = ""

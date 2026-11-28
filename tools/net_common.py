@@ -1,6 +1,7 @@
+from __future__ import annotations
+
 from pathlib import Path
-from typing import Iterable, Optional
-import json
+from typing import Any, Dict, Iterable, Optional
 import os
 import time
 import urllib.error
@@ -8,6 +9,10 @@ import urllib.parse
 import urllib.request
 
 _PLUGIN_ID = "ggsfly.stellasora-plugin"
+
+# 常见分篇/流派形态词（GameKee 一图流与 B 站一图流同一口径）：问句点名这些词而
+# 数据源无对应条目时判 form_not_found，不降级发基础形态或属性泛查
+GUIDE_FORM_WORDS = ("印记篇", "直伤篇", "技伤篇", "流派1", "流派2", "省流版", "小作文版")
 
 # 宿主分配目录
 # （见 host_data_dir / host_runtime_dir 注释）
@@ -88,7 +93,7 @@ def read_http_bytes(
     url: str,
     *,
     allowed_hosts: Iterable[str],
-    headers: Optional[dict] = None,
+    headers: Optional[Dict[str, Any]] = None,
     proxy_url: Optional[str] = None,
     timeout: int = 30,
     max_bytes: int,

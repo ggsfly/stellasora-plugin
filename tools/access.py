@@ -8,11 +8,13 @@ user_id，mode=off 全放行。
 
 from __future__ import annotations
 
+from typing import List
+
 
 def check_permission(
     mode: str,
-    whitelist: list[str],
-    blacklist: list[str],
+    whitelist: List[str],
+    blacklist: List[str],
     *,
     group_id: str = "",
     user_id: str = "",
