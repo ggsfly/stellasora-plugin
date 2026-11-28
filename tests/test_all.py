@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 import asyncio
 import io
 import json
@@ -30,10 +32,8 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import unittest
 import unittest.mock
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT.parents[1] / "data" / "plugins" / "ggsfly.stellasora-plugin"
@@ -42,13 +42,13 @@ NAMES_PATH = DATA_DIR / "names.json"
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
-import leaderboard as lbmod  # noqa: E402
-import leaderboard_render as lbrender  # noqa: E402
-import gamekee as gkmod  # noqa: E402
-import bili_guides as bgmod  # noqa: E402
-import net_common as ncmod  # noqa: E402
 from maibot_sdk.context import PluginContext, PluginPaths  # noqa: E402
 
+import bili_guides as bgmod  # noqa: E402
+import gamekee as gkmod  # noqa: E402
+import leaderboard as lbmod  # noqa: E402
+import leaderboard_render as lbrender  # noqa: E402
+import net_common as ncmod  # noqa: E402
 import plugin as plug  # noqa: E402
 
 failures: list = []
@@ -85,13 +85,16 @@ def hard_fail(msg: str) -> None:
 # ===== 共享 Mock 脚手架（原分属 4 个文件，合并后唯一定义） =====
 
 class MockLLM:
-    """模拟 ctx.llm.generate：可注入固定回答/软失败/硬异常。"""
+    """模拟 ctx.llm：generate 可注入固定回答/软失败/硬异常；embed 对齐宿主真实形态。"""
 
     def __init__(self, answer="mock LLM 攻略成品", fail=False, hard_fail=False):
         self.answer = answer
         self.fail = fail
         self.hard_fail = hard_fail
         self.calls = []
+        # 真实 PluginContext.llm 恒有 embed 属性（未配置时为 None）；
+        # plugin 侧直接 `self.ctx.llm.embed` 访问，替身必须同样具备该属性。
+        self.embed: Any = None
 
     async def generate(self, prompt, **kwargs):
         self.calls.append({"prompt": prompt, **kwargs})
@@ -738,6 +741,15 @@ def run_section_b() -> None:
           h == [] and reason == "form_not_found", f"{len(h)}/{reason}")
     h, _ = hits_of("科洛妮丝攻略")
     check("B13b 未点名形态仍命中基础条目", len(h) == 1 and h[0]["role"] == "科洛妮丝(新春)", str(h))
+    # 点名分篇时，无 `·` 分篇标记的整篇条目（科洛妮丝(新春)）不得当成该分篇泄漏出去。
+    # 别名归一到整篇名（config 默认 春科→科洛妮丝（新春））是最容易踩中的路径。
+    h, reason = hits_of("春科直伤篇")
+    check("B13c 点名分篇不命中无 `·` 后缀的整篇条目（裸问句）",
+          h == [] and reason == "form_not_found", f"{[g['role'] for g in h]}/{reason}")
+    h, reason = hits_of("春科直伤篇", aliases={"春科": "科洛妮丝（新春）"})
+    check("B13d 点名分篇经别名归一后仍不泄漏整篇条目（form_not_found）",
+          h == [] and reason == "form_not_found",
+          f"{[g['role'] for g in h]}/{reason}")
 
     # === B14 default 排序只在同角色内生效（不打乱跨角色顺序）===
     h, _ = hits_of("水系攻略")
@@ -875,7 +887,6 @@ async def run_direct_send() -> None:
     p._plugin_config_instance.overrides.aliases = [plug.AliasEntry(alias="春科", official="科洛妮丝新春")]
     n_before = len(send.forwarded)
     await p.handle_how(query="春科攻略", group_id="g1", stream_id="stream_g4", **qq_kwargs)
-    names4 = [_node_text_of(send.forwarded[n_before][1])]
     check("G4 别名命中全部分篇（2节点）", len(send.forwarded[n_before][1]) == 2,
           f"nodes={len(send.forwarded[n_before][1])}")
     n_before = len(send.forwarded)
@@ -1141,7 +1152,7 @@ async def run_direct_send() -> None:
     # G14 bili 未收录：明确提示"猫猫球暂未收录"，不回退 GameKee
     n_sent, n_fwd = len(send.sent), len(send.forwarded)
     bili_calls.clear()
-    r14 = await p.handle_how(query="不存在的角色XYZ", group_id="g1", stream_id="stream_g14", **qq_kwargs)
+    await p.handle_how(query="不存在的角色XYZ", group_id="g1", stream_id="stream_g14", **qq_kwargs)
     check("G14 bili 未收录明确提示（不隐式回退 GameKee）",
           len(send.sent) == n_sent + 1 and "猫猫球暂未收录" in send.sent[-1][1]
           and len(send.forwarded) == n_fwd
@@ -1151,7 +1162,7 @@ async def run_direct_send() -> None:
     # G15 bili 抓取失败：与"未收录"区分（提示加载失败，不冒充没收录）
     bili_ok[0] = False
     n_sent = len(send.sent)
-    r15 = await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g15", **qq_kwargs)
+    await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g15", **qq_kwargs)
     check("G15 bili 抓取失败区分于未收录（明确加载失败，不冒充没收录）",
           len(send.sent) == n_sent + 1 and "加载失败" in send.sent[-1][1]
           and "暂未收录" not in send.sent[-1][1],
@@ -1176,7 +1187,7 @@ async def run_direct_send() -> None:
     # G17 all 单源失败：另一源照发并简短标注失败侧
     bili_ok[0] = False
     n_before = len(send.forwarded)
-    r17 = await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g17", **qq_kwargs)
+    await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g17", **qq_kwargs)
     g17_nodes = send.forwarded[n_before][1]
     g17_text = _node_text_of(g17_nodes)
     check("G17 all 猫猫球失败仍发 GameKee 并标注失败侧",
@@ -1202,7 +1213,7 @@ async def run_direct_send() -> None:
     p._gamekee_index_path().unlink(missing_ok=True)
     p._gamekee_state_path().unlink(missing_ok=True)
     n_before = len(send.forwarded)
-    r18 = await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g18", **qq_kwargs)
+    await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g18", **qq_kwargs)
     g18_nodes = send.forwarded[n_before][1] if len(send.forwarded) > n_before else []
     g18_text = _node_text_of(g18_nodes)
     check("G18 all GameKee 失败仍发猫猫球并标注 GameKee 侧",
@@ -1212,7 +1223,7 @@ async def run_direct_send() -> None:
     # G19 all 双源都无：只发一次汇总提示
     bili_ok[0] = False
     n_sent, n_fwd = len(send.sent), len(send.forwarded)
-    r19 = await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g19", **qq_kwargs)
+    await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g19", **qq_kwargs)
     check("G19 all 双源皆不可用只发一次汇总提示",
           len(send.sent) == n_sent + 1 and len(send.forwarded) == n_fwd
           and "攻略库里暂时没有" in send.sent[-1][1],
@@ -1271,7 +1282,7 @@ async def run_direct_send() -> None:
     plug.bili_fetch_guide_images = boom_bili
     try:
         n_before = len(send.forwarded)
-        r22 = await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g22", **qq_kwargs)
+        await p.handle_how(query="艾蕾攻略", group_id="g1", stream_id="stream_g22", **qq_kwargs)
         g22_text = _node_text_of(send.forwarded[n_before][1])
         check("G22 猫猫球异常时 GameKee 结果照发并标注失败侧",
               "GameKee" in g22_text and "猫猫球源不可用" in g22_text,
@@ -1422,12 +1433,6 @@ def run_tool_query_desc() -> None:
 
 
 # ===== 节 K：手动更新指令（st_update） =====
-
-# -*- coding: utf-8 -*-
-# K 节 1.5.0 重写内容（供替换脚本读取）
-import asyncio
-import threading
-import time
 
 
 async def run_manual_update() -> None:
@@ -2200,22 +2205,36 @@ async def run_section_s() -> None:
             plug.resolve_current_board = orig_resolve2
             p.config.leaderboard.proxy = ""
 
-        # S14 跨午夜仍复用：同一份缓存（age 不变 → 时间文本不变）不因日期翻转而重渲染
-        # 用一个此前的用例没用过的时间文本，确保首轮是"未命中"而非撞上旧缓存
+        # S14 跨午夜仍复用：同一份缓存（age 抵消时钟推进 → 抓取时刻 fetched_at 不变）
+        # 不因日期翻转而重渲染。此处恢复**真实** format_fetch_time，并用可控时钟
+        # 真跑一遍「23:59:30 → 次日 00:05:30」，验证 11-21 23:59 在跨午夜后仍稳定。
+        # 榜单解析固定为本地 stub：S14 绝不触网（网络波动会让 first/second 计数假失败）。
         p._lb_render_cache = None
-        plug.resolve_current_board = orig_resolve
+        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None: ("bb", "bb13")
+        plug.format_fetch_time = orig_fetch_time
+        t0 = datetime(2026, 11, 21, 23, 59, 30).timestamp()   # 本地 23:59:30
+        t1 = datetime(2026, 11, 22, 0, 5, 30).timestamp()     # 本地次日 00:05:30
+        clock = [t0]
+        # age = clock - t0 ⇒ fetched_at = clock - age = t0 恒定，时间文本恒为 11-21 23:59
         plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
-            slim["regions"]["cn"], "【联合讨伐 S13】", 0.0)
+            slim["regions"]["cn"], "【联合讨伐 S13】", clock[0] - t0)
+        orig_time_time = plug.time.time
         calls_before = len(render.calls)
-        time_text[0] = "11-21 23:59"
-        await p.handle_lb_bb(stream_id="stream_s14a", group_id="id_ok", user_id="u1", platform="qq")
-        calls_after_first = len(render.calls)
-        # 抓取时刻未变（缓存未失效）→ 时间文本照旧 → 命中复用
-        await p.handle_lb_bb(stream_id="stream_s14b", group_id="id_ok", user_id="u1", platform="qq")
-        check("S14 跨午夜仍复用（抓取时刻未变则不重渲染）",
+        try:
+            with unittest.mock.patch.object(plug.time, "time", side_effect=lambda: clock[0]):
+                await p.handle_lb_bb(
+                    stream_id="stream_s14a", group_id="id_ok", user_id="u1", platform="qq")
+                calls_after_first = len(render.calls)
+                # 时钟推进到次日 00:05:30：缓存数据未变（age 同步变化，fetched_at 仍是 t0）
+                clock[0] = t1
+                await p.handle_lb_bb(
+                    stream_id="stream_s14b", group_id="id_ok", user_id="u1", platform="qq")
+        finally:
+            plug.time.time = orig_time_time
+        check("S14 跨午夜沿用同一抓取时刻仍复用（不因日期翻转重渲染）",
               calls_after_first == calls_before + 1 and len(render.calls) == calls_after_first,
-              f"first={calls_after_first - calls_before} second={len(render.calls) - calls_after_first}")
-        time_text[0] = "09:00"  # 复原给后续用例
+              f"first={calls_after_first - calls_before} second={len(render.calls) - calls_after_first} "
+              f"time_text={orig_fetch_time(t0)!r}")
         p.config.leaderboard.render_images = True
     finally:
         plug.resolve_current_board = orig_resolve
@@ -2500,6 +2519,11 @@ def run_section_u() -> None:
     check("U9 分篇点名只发该篇", len(h4) == 1 and h4[0]["name"] == "科洛妮丝新春·直伤篇", f"{len(h4)}")
     h5, r5 = gkmod.match_guides(index, "土印记队", aliases=aliases)
     check("U10 别名→属性泛查", len(h5) == 2 and all(e["element"] == "earth" for e in h5), f"{len(h5)}/{r5}")
+    # 点名分篇但索引里该角色只有整篇小节（艾蕾无 `·` 分篇）：form_not_found，
+    # 既不回落整篇「艾蕾」，也不落入水系泛查
+    h8, r8 = gkmod.match_guides(index, "艾蕾直伤篇", aliases=aliases)
+    check("U10b 点名分篇但无 `·` 分篇小节时 form_not_found（不回落基础图/水系泛查）",
+          h8 == [] and r8 == "form_not_found", f"{[e['name'] for e in h8]}/{r8}")
     h6, r6 = gkmod.match_guides(index, "不存在的角色XYZ", aliases=aliases)
     check("U11 未收录明确 no_match", h6 == [] and r6 == "no_match", f"{r6}")
     h7, r7 = gkmod.match_guides(index, "", aliases=aliases)
@@ -2576,7 +2600,6 @@ async def run_section_v() -> None:
 
     fake = _VFakeIndex()
     orig_build = plug.gamekee_build_index
-    orig_probe = plug.gamekee_probe_updates
     fake.install(plug)
     try:
         # V2 探查成功：三时间戳 + 索引发布 + state 落盘

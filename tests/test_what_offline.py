@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stellasora_what 离线闭环回归（1.5.3 离线部分）。
+"""stellasora_what 离线闭环回归（1.6.0 离线部分）。
 
 只测离线解析/建库/查询，不联网、不导入宿主模块、不发送任何消息。
 
@@ -17,13 +17,13 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-import sqlite3
+from typing import Any, Dict, List
+from unittest import mock
+import json
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -56,11 +56,11 @@ def image_node(url: str, **extra) -> dict:
     return node
 
 
-def illustrated(block_type: str, data: dict) -> dict:
+def illustrated(block_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "illustrated-book", "data": [{"type": block_type, "data": data}]}
 
 
-def fight_info(levels: list) -> dict:
+def fight_info(levels: List[int]) -> Dict[str, Any]:
     return illustrated(
         "fight-info",
         {
@@ -80,7 +80,7 @@ def fight_info(levels: list) -> dict:
     )
 
 
-def skill_info(title: str, entries: list) -> dict:
+def skill_info(title: str, entries: List[Any]) -> Dict[str, Any]:
     return illustrated(
         "skill-info",
         {
@@ -98,7 +98,7 @@ def skill_info(title: str, entries: list) -> dict:
     )
 
 
-def profile_block(attrs: list, *, title="基础信息") -> dict:
+def profile_block(attrs: List[Any], *, title="基础信息") -> Dict[str, Any]:
     return illustrated(
         "character-profile",
         {

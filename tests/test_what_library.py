@@ -21,15 +21,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Tuple
+from unittest import mock
 import email.utils
 import json
 import math
-from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
-from unittest import mock
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,7 +60,7 @@ def image_node(url: str) -> dict:
     return {"type": "image", "src": url, "children": [{"text": ""}]}
 
 
-def illustrated(block_type: str, data: dict) -> dict:
+def illustrated(block_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "illustrated-book", "data": [{"type": block_type, "data": data}]}
 
 
@@ -258,7 +260,7 @@ def http_date(moment: datetime) -> str:
     return email.utils.format_datetime(moment).replace("+0000", "GMT")
 
 
-def json_response(payload: dict) -> what_library.FetchResponse:
+def json_response(payload: Dict[str, Any]) -> what_library.FetchResponse:
     return what_library.FetchResponse(
         status=200,
         body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -282,9 +284,47 @@ class FakeGameKee:
         if path == what_library.LIST_PATH:
             page_no = int((query.get("page_no") or ["1"])[0])
             return f"page:{page_no}"
+        if path == what_library.HOME_INDEX_PATH:
+            return "home"
+        if path == what_library.INDEX_V2_PATH:
+            return "index_v2"
+        if path == what_library.CDK_LIST_PATH:
+            sid = (query.get("server_id") or ["132"])[0]
+            page_no = int((query.get("page_no") or ["1"])[0])
+            return f"cdk:{sid}:{page_no}"
         if path.startswith("/v1/content/detail/"):
             return f"detail:{path.rsplit('/', 1)[-1]}"
         return f"other:{path}"
+
+    def home_payload(self) -> dict:
+        return {"code": 0, "msg": "成功", "data": []}
+
+    def index_v2_payload(self) -> dict:
+        return {
+            "code": 0,
+            "msg": "成功",
+            "data": [
+                {
+                    "module": {"id": 0, "type": 19, "name": "区服"},
+                    "list": [{"id": 132, "name": "国服"}, {"id": 133, "name": "国际服"}],
+                },
+                {
+                    "module": {"id": 16575, "type": 6, "name": "公告"},
+                    "list": {"132": [], "133": []},
+                },
+            ],
+        }
+
+    def cdk_payload(self, sid: str) -> dict:
+        rows = (
+            [
+                {"id": 835, "code": "LEAFIA", "content": "星之砂*100", "end_at": 1796313600, "created_at": 1794560001, "type": 0},
+                {"id": 746, "code": "1stanniv", "content": "星之砂*100", "end_at": 0, "created_at": 1792501399, "type": 0},
+            ]
+            if sid == "132"
+            else []
+        )
+        return {"code": 0, "msg": "", "data": rows, "meta": {"pagination": {"page_no": 1, "limit": 50, "page_total": 1, "total": len(rows)}}}
 
     def fetch(self, url, *, max_bytes, timeout):
         parsed = urllib.parse.urlparse(url)
@@ -308,6 +348,13 @@ class FakeGameKee:
 
         if key == "tree":
             return json_response(self.game.tree_payload())
+        if key == "home":
+            return json_response(self.home_payload())
+        if key == "index_v2":
+            return json_response(self.index_v2_payload())
+        if key.startswith("cdk:"):
+            parts = key.split(":")
+            return json_response(self.cdk_payload(parts[1]))
         if key.startswith("page:"):
             return json_response(self.game.page_payload(int(key.split(":", 1)[1])))
         if key.startswith("detail:"):
@@ -514,47 +561,57 @@ class FirstBuildTests(LibraryTestCase):
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
         self.assertTrue(report.first_build)
         self.assertFalse(report.old_generation_ready)
-        self.assertEqual(report.listed, 3)
-        self.assertEqual(report.articles, 3)
+        self.assertEqual(report.listed, 4)
+        self.assertEqual(report.articles, 4)
         self.assertEqual(
             (report.added, report.refetched, report.reused, report.removed, report.verified),
-            (3, 0, 0, 0, 0),
+            (4, 0, 0, 0, 0),
         )
         self.assertEqual(report.media_only, 1)
         self.assertEqual(report.partial_parse, 0)
 
         pointer = self.pointer()
         self.assertEqual(pointer["generation"], report.generation)
-        self.assertEqual(pointer["articles"], 3)
+        self.assertEqual(pointer["articles"], 4)
         self.assertEqual(pointer["coverage"]["list_pages"], 1)
         self.assertEqual(pointer["coverage"]["list_total"], 5)
         self.assertEqual(pointer["coverage"]["excluded_type"], 1)
-        self.assertEqual(pointer["coverage"]["target_count"], 3)
-        self.assertEqual(pointer["coverage"]["excluded_how_owned"], 1)
+        self.assertEqual(pointer["coverage"]["target_count"], 4)
+        self.assertEqual(pointer["coverage"]["excluded_how_owned"], 0)
 
         with library.open_current() as (conn, generation):
             self.assertEqual(generation.name, report.generation)
-            self.assertEqual(
-                generation.as_meta(),
-                {
-                    "generation": report.generation,
-                    "built_at": pointer["built_at"],
-                    "last_verified": pointer["last_verified"],
-                    "article_count": 3,
-                },
-            )
+            self.assertEqual(generation.as_meta()["article_count"], 4)
+            self.assertEqual(generation.as_meta()["mode"], "lexical_only")
             result = self.query_attack(conn)
             self.assertEqual(result.status, "ok")
             self.assertEqual([candidate.value for candidate in result.candidates], ["7484"])
             self.assertEqual(result.candidates[0].qualifier, "level:90")
         self.assertEqual(self.generations(), [f"{report.generation}.sqlite3"])
 
-    def test_excluded_rows_never_fetched(self):
+    def test_how_owned_text_is_included_without_team_code(self):
+        # how_owned 6 页攻略正文现在纳入 what，且投影层剥离队伍码区
+        self.game.set_nodes(
+            HOW_OWNED,
+            [
+                rich_paragraph({"text": "水系推荐思路：优先提升主控输出。"}),
+                {"type": "header1", "children": [{"text": "队伍码："}]},
+                {"type": "header2", "children": [{"text": "水系编队："}]},
+                rich_paragraph({"text": "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG"}),
+            ],
+        )
         library = self.make()
         report = library.refresh()
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
-        self.assertEqual(sorted(self.server.detail_ids()), [1001, 1002, 1003])
-        self.assertNotIn(HOW_OWNED, self.server.detail_ids())
+        self.assertIn(HOW_OWNED, self.server.detail_ids())
+        with library.open_current() as (conn, _gen):
+            rows = conn.execute(
+                "SELECT body FROM rag_chunk WHERE content_id=?", (HOW_OWNED,)
+            ).fetchall()
+            joined = "\n".join(r["body"] for r in rows)
+            self.assertIn("水系推荐思路", joined)
+            self.assertNotIn("队伍码", joined)
+            self.assertNotIn("AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG", joined)
 
     def test_refresh_state_records_attempt(self):
         library = self.make()
@@ -584,14 +641,14 @@ class IncrementalTests(LibraryTestCase):
         self.assertEqual(second.status, what_library.STATUS_PUBLISHED)
         self.assertEqual(
             (second.added, second.refetched, second.reused, second.removed, second.verified),
-            (1, 1, 1, 1, 0),
+            (1, 1, 2, 1, 0),
         )
-        self.assertEqual(second.articles, 3)
+        self.assertEqual(second.articles, 4)
         self.assertEqual(sorted(self.server.detail_ids()), [1002, 1005])
 
         # 新代与旧代并存，旧代仍可读
         self.assertEqual(len(self.generations()), 2)
-        self.assertEqual(self.article_count(self.root / f"{first.generation}.sqlite3"), 3)
+        self.assertEqual(self.article_count(self.root / f"{first.generation}.sqlite3"), 4)
 
         with library.open_current() as (conn, generation):
             self.assertEqual(generation.name, second.generation)
@@ -608,12 +665,12 @@ class IncrementalTests(LibraryTestCase):
         self.assertEqual(second.status, what_library.STATUS_PUBLISHED)
         self.assertEqual(
             (second.added, second.refetched, second.reused),
-            (0, 0, 3),
+            (0, 0, 4),
         )
         self.assertEqual(second.removed, 0)
         self.assertEqual(second.previous_generation, first.generation)
         self.assertEqual(second.previous_last_verified, first.last_verified)
-        self.assertEqual(second.listed, 3)
+        self.assertEqual(second.listed, 4)
         self.assertNotEqual(second.last_verified, first.last_verified)
         self.assertEqual(self.server.detail_ids(), [])  # 0 抽验时零详情请求
         self.assertEqual(len(self.generations()), 2)
@@ -624,18 +681,18 @@ class IncrementalTests(LibraryTestCase):
         self.server.calls.clear()
         report = library.refresh(full=True)
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
-        self.assertEqual((report.added, report.refetched, report.reused), (0, 3, 0))
-        self.assertEqual(sorted(self.server.detail_ids()), [1001, 1002, 1003])
+        self.assertEqual((report.added, report.refetched, report.reused), (0, 4, 0))
+        self.assertEqual(sorted(self.server.detail_ids()), [1001, 1002, 1003, HOW_OWNED])
 
     def test_sampling_rotates_across_refreshes(self):
-        library = self.make(verify_ratio=0.34)  # 3 篇 → 每轮抽 1 篇
+        library = self.make(verify_ratio=0.25)  # 4 篇 → 每轮抽 1 篇
         library.refresh()
         self.server.calls.clear()
         self.assertEqual(self.server.detail_ids(), [])  # 首建全是新增，不抽验
 
         second = library.refresh()
         self.assertEqual(second.verified, 1)
-        self.assertEqual(second.reused, 2)
+        self.assertEqual(second.reused, 3)
         self.assertEqual(self.server.detail_ids(), [1001])
 
         self.server.calls.clear()
@@ -648,7 +705,7 @@ class IncrementalTests(LibraryTestCase):
 
     def test_equal_stamp_hash_mismatch_promotes_whole_batch(self):
         """计划 §2.4：抽验发现等戳异文 → 同批把其余等戳条目抓齐再发布。"""
-        library = self.make(verify_ratio=0.34)
+        library = self.make(verify_ratio=0.25)
         library.refresh()
         # 时间戳不变但正文变了（模拟上游静默改稿）
         self.game.set_nodes(1001, [profile_block([("生日", "3月6日")])])
@@ -657,11 +714,11 @@ class IncrementalTests(LibraryTestCase):
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
         self.assertEqual(report.verified, 0)
         self.assertEqual(report.reused, 0)     # 没有「悄悄复用旧正文」的篇
-        self.assertEqual(report.refetched, 3)  # 1 篇异文 + 2 篇被同批抓齐
-        self.assertEqual(self.server.detail_ids(), [1001, 1002, 1003])
+        self.assertEqual(report.refetched, 4)  # 1 篇异文 + 3 篇被同批抓齐
+        self.assertEqual(self.server.detail_ids(), [1001, 1002, 1003, HOW_OWNED])
         reason = next(r for r in report.reasons if r["code"] == "equal_stamp_hash_mismatch")
         self.assertEqual(reason["content_id"], 1001)
-        self.assertEqual(reason["promoted"], [1002, 1003])
+        self.assertEqual(reason["promoted"], [1002, 1003, HOW_OWNED])
         with library.open_current() as (conn, _generation):
             birthday = what_query.run_query(
                 conn,
@@ -714,7 +771,7 @@ class IncrementalTests(LibraryTestCase):
         self.server.calls.clear()
         report = library.refresh()
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
-        self.assertEqual(report.reused, 2)
+        self.assertEqual(report.reused, 3)
         self.assertEqual(report.refetched, 1)
         self.assertIn(1001, self.server.detail_ids())
         self.assertIn("reuse_failed", [reason["code"] for reason in report.reasons])
@@ -817,10 +874,10 @@ class UpstreamFailureTests(LibraryTestCase):
         self.assertGreaterEqual((allowance - datetime.fromisoformat(report.last_attempt_at)).total_seconds(), 100)
         self.assertEqual(report.failed, 1)
         self.assertEqual(report.done, 0)
-        self.assertEqual(report.total, 3)
+        self.assertEqual(report.total, 4)
         self.assertFalse(self.root.joinpath(what_library.POINTER_NAME).exists())
-        # 429 不重试、不加压：sleep 里只有正常间隔
-        self.assertEqual(self.sleeper.calls, [0.12, 0.12])
+        # 429 不重试、不加压：sleep 里只有前置请求与首篇前的正常间隔
+        self.assertEqual(self.sleeper.calls, [0.12] * 6)
 
     def test_429_without_retry_after_uses_cooldown_baseline(self):
         library = self.make()
@@ -860,9 +917,12 @@ class UpstreamFailureTests(LibraryTestCase):
         }
         report = library.refresh()
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
-        self.assertEqual(report.articles, 3)
+        self.assertEqual(report.articles, 4)
         # 每次尝试都先走正常间隔，重试再额外 4s、12s（不因为重试跳过节奏）
-        self.assertEqual(self.sleeper.calls, [0.12, 0.12, 4.0, 0.12, 12.0, 0.12, 0.12, 0.12])
+        self.assertEqual(
+            self.sleeper.calls,
+            [*([0.12] * 6), 4.0, 0.12, 12.0, 0.12, 0.12, 0.12, 0.12],
+        )
 
     def test_detail_id_mismatch_aborts(self):
         library = self.make()
@@ -963,13 +1023,13 @@ class ParseGateTests(LibraryTestCase):
         report = library.refresh()
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
         self.assertEqual(report.media_only, 1)     # 纯图页合法，不因闸门被拒
-        self.assertEqual(report.articles, 3)
+        self.assertEqual(report.articles, 4)
         with library.open_current() as (conn, _generation):
             rows = conn.execute(
                 "SELECT availability FROM article ORDER BY content_id"
             ).fetchall()
         self.assertEqual(
-            [row[0] for row in rows], ["ok", "ok", "media_only"]
+            [row[0] for row in rows], ["ok", "ok", "media_only", "ok"]
         )
 
 
@@ -1046,7 +1106,7 @@ class CooldownTests(LibraryTestCase):
         fixed.now = datetime.fromisoformat(first.next_allowed_at)   # 正到点
         again = library.refresh()
         self.assertEqual(again.status, what_library.STATUS_PUBLISHED)
-        self.assertEqual(sorted(self.server.detail_ids()), [1001, 1002, 1003])
+        self.assertEqual(sorted(self.server.detail_ids()), [1001, 1002, 1003, HOW_OWNED])
         self.assertIsNone(self._state().get("next_allowed_at"))   # 发布成功后清冷却
 
     def test_illegal_retry_after_falls_back_to_default_cooldown(self):
@@ -1179,7 +1239,7 @@ class CooldownTests(LibraryTestCase):
         fixed.now = deadline
         again = library.refresh()
         self.assertEqual(again.status, what_library.STATUS_PUBLISHED)
-        self.assertEqual(sorted(self.server.detail_ids()), [1001, 1002, 1003])
+        self.assertEqual(sorted(self.server.detail_ids()), [1001, 1002, 1003, HOW_OWNED])
         self.assertIsNone(self._state().get("next_allowed_at"))
 
     def test_past_http_date_allows_immediate_retry(self):
@@ -1221,7 +1281,7 @@ class PublishGateTests(LibraryTestCase):
             self.server.after_call = None
 
             self.assertEqual(seen["name"], first.generation)
-            self.assertEqual(seen["rows"], 3)
+            self.assertEqual(seen["rows"], 4)
             self.assertEqual(second.status, what_library.STATUS_PUBLISHED)
             self.assertEqual(second.previous_generation, first.generation)
 
@@ -1339,9 +1399,8 @@ class OutboundTests(LibraryTestCase):
         self.assertEqual(len(self.sleeper.calls), len(self.server.calls) - 1)
         self.assertTrue(all(sleep == 0.12 for sleep in self.sleeper.calls))
         order = [call["key"] for call in self.server.calls]
-        self.assertEqual(order[0], "tree")
-        self.assertEqual(order[1], "page:1")
-        self.assertTrue(all(key.startswith("detail:") for key in order[2:]))
+        self.assertEqual(order[:4], ["tree", "page:1", "home", "index_v2"])
+        self.assertTrue(all(key.startswith(("cdk:", "detail:")) for key in order[4:]))
 
     def test_dynamic_page_count_not_hardcoded(self):
         self.game.page_size = 2  # 5 行 → 3 页（不硬编码 8 页）
@@ -1360,7 +1419,7 @@ class OutboundTests(LibraryTestCase):
         self.assertEqual(report.failed, 1)
         self.assertEqual(report.done, 2)
 
-    def test_only_three_documented_endpoints_used(self):
+    def test_only_documented_endpoints_used(self):
         library = self.make()
         report = library.refresh()
         self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
@@ -1370,14 +1429,28 @@ class OutboundTests(LibraryTestCase):
             {
                 what_library.TREE_PATH,
                 what_library.LIST_PATH,
+                what_library.HOME_INDEX_PATH,
+                what_library.INDEX_V2_PATH,
+                what_library.CDK_LIST_PATH,
                 "/v1/content/detail/1001",
                 "/v1/content/detail/1002",
                 "/v1/content/detail/1003",
+                f"/v1/content/detail/{HOW_OWNED}",
             },
         )
+        # 绝不调用 /v1/wiki/entry（与树同源）和 B 站 API
+        self.assertNotIn("/v1/wiki/entry", paths)
+        self.assertTrue(all("bilibili" not in c["url"] for c in self.server.calls))
         page_call = next(call for call in self.server.calls if call["key"] == "page:1")
         self.assertEqual(page_call["url"], "https://www.gamekee.com/v1/content/pageList?page_no=1&limit=100")
         self.assertEqual(what_library.API_HEADERS["game-alias"], "stellasora")
+
+    def test_home_or_index_v2_failure_aborts_without_publish(self):
+        library = self.make()
+        self.server.overrides["index_v2"] = what_library.FetchResponse(status=500)
+        report = library.refresh()
+        self.assertEqual(report.status, what_library.STATUS_FAILED)
+        self.assertFalse(self.root.joinpath(what_library.POINTER_NAME).exists())
 
     def test_url_whitelist_rules(self):
         self.assertTrue(what_library._url_allowed("https://www.gamekee.com/v1/entry/treesByPidV1"))
@@ -1410,6 +1483,282 @@ class GenerationInfoTests(LibraryTestCase):
         self.assertEqual(report.last_verified, first.last_verified)
         self.assertEqual(self.pointer()["last_verified"], first.last_verified)
         self.assertEqual(self.server.detail_ids(), [])
+
+
+# ---------------------------------------------------------------- v1 升级迁移与回退
+
+
+class MigrationAndRollbackTests(LibraryTestCase):
+    def _write_v1_generation(self, library: what_library.WhatLibrary) -> Tuple[Path, bytes]:
+        """构造真实的 user_version=1 旧库（含 raw_gzip，但不含 v2 新列/rag 表）。"""
+        import what_parse
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        db_name = "kb-20261125T000000Z.sqlite3"
+        db_path = self.root / db_name
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(
+            """
+            PRAGMA journal_mode = DELETE;
+            PRAGMA user_version = 1;
+            CREATE TABLE article(
+              content_id INTEGER PRIMARY KEY,
+              title TEXT NOT NULL,
+              summary TEXT,
+              list_entry_id INTEGER,
+              type INTEGER,
+              tree_path TEXT,
+              list_updated_at INTEGER,
+              detail_updated_at INTEGER,
+              word_count INTEGER,
+              image_num INTEGER,
+              availability TEXT NOT NULL,
+              raw_sha256 TEXT NOT NULL,
+              raw_gzip BLOB
+            );
+            """
+        )
+        arts = [
+            (1001, "优叶", "/旅人图鉴/优叶", TRAVELER_NODES),
+            (1002, "泡沫", "/秘纹图鉴/泡沫", SIGIL_NODES),
+            (1003, "加载漫画", "/攻略区/加载漫画", MEDIA_ONLY_NODES),
+            (HOW_OWNED, "水系阵容推荐", None, [rich_paragraph({"text": "水系推荐思路"})]),
+        ]
+        for cid, name, tpath, nodes in arts:
+            d = self.game.detail_payload(cid)["data"]
+            d["content_json"] = json.dumps(nodes, ensure_ascii=False)
+            art = what_parse.parse_detail(d, tree_path=tpath)
+            conn.execute(
+                "INSERT INTO article VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    cid, name, "", d["entry_id"], 4, tpath, d["updated_at"],
+                    d["updated_at"], 10, 0, art.status, art.raw_sha256, art.raw_gzip,
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+        ptr = {
+            "schema": "what-library-1",
+            "generation": "kb-20261125T000000Z",
+            "db_file": db_name,
+            "built_at": "2026-11-25T00:00:00+00:00",
+            "last_verified": "2026-11-25T00:00:00+00:00",
+            "articles": 4,
+            "listed": 4,
+            "coverage": {},
+        }
+        ptr_bytes = json.dumps(ptr, ensure_ascii=False, indent=1).encode("utf-8")
+        (self.root / what_library.POINTER_NAME).write_bytes(ptr_bytes)
+        return db_path, ptr_bytes
+
+    def test_v1_open_is_schema_upgrade_not_corrupt_and_failure_preserves_v1(self):
+        library = self.make()
+        v1_db, v1_ptr_bytes = self._write_v1_generation(library)
+        v1_db_bytes = v1_db.read_bytes()
+
+        # 1) 在线 open_current 遇到完好 v1：明确报 schema_upgrade（pending），绝不报 corrupt
+        with self.assertRaises(what_library.WhatLibraryUnavailable) as raised:
+            with library.open_current():
+                pass
+        self.assertEqual(raised.exception.kind, "pending")
+        self.assertEqual(raised.exception.reason, "schema_upgrade")
+
+        # 2) 首次 v2 更新中途失败：v1 指针与 v1 库逐字节保持不变
+        self.server.overrides["index_v2"] = what_library.FetchResponse(status=503)
+        fail_report = library.refresh()
+        self.assertEqual(fail_report.status, what_library.STATUS_FAILED)
+        self.assertEqual((self.root / what_library.POINTER_NAME).read_bytes(), v1_ptr_bytes)
+        self.assertEqual(v1_db.read_bytes(), v1_db_bytes)
+
+        # 3) 重试成功：复用 v1 的 4 篇 raw_gzip（detail 请求 0 次），备份 v1 指针，发布 v2
+        self.server.overrides.pop("index_v2")
+        self.server.calls.clear()
+        ok_report = library.refresh()
+        self.assertEqual(ok_report.status, what_library.STATUS_PUBLISHED)
+        self.assertEqual(ok_report.reused, 4)
+        self.assertEqual(self.server.detail_ids(), [])
+        self.assertTrue((self.root / what_library.V1_BACKUP_POINTER_NAME).exists())
+        self.assertEqual((self.root / what_library.V1_BACKUP_POINTER_NAME).read_bytes(), v1_ptr_bytes)
+
+        with library.open_current() as (conn, gen):
+            self.assertEqual(gen.schema_version, what_db.SCHEMA_VERSION)
+            self.assertEqual(self.query_attack(conn).candidates[0].value, "7484")
+
+        # 4) 回退到 v1：逐字节恢复 v1 指针与 v1 库
+        restored = library.restore_v1_backup()
+        self.assertEqual(restored.name, "kb-20261125T000000Z")
+        self.assertEqual((self.root / what_library.POINTER_NAME).read_bytes(), v1_ptr_bytes)
+        self.assertEqual(v1_db.read_bytes(), v1_db_bytes)
+
+
+# ---------------------------------------------------------------- 取消—提交互斥（Barrier 竞态）
+
+
+class CommitMutexBarrierTests(LibraryTestCase):
+    def test_cancel_wins_inside_commit_lock(self):
+        library = self.make()
+        first = library.refresh()
+        token = what_library.RefreshCancel()
+        entered = threading.Event()
+        release = threading.Event()
+
+        real_deliver = library._deliver_generation
+
+        def hook_deliver(staging_path):
+            res = real_deliver(staging_path)
+            entered.set()
+            release.wait(5)
+            return res
+
+        with mock.patch.object(library, "_deliver_generation", side_effect=hook_deliver):
+            out = {}
+            self.game.add(1005, "琥珀", section="旅人图鉴", nodes=AMBAR_NODES)
+
+            def run():
+                out["report"] = library.refresh(cancel=token)
+
+            t = threading.Thread(target=run)
+            t.start()
+            self.assertTrue(entered.wait(5))
+            # 交付完成后、进 commit_lock 前置取消
+            token.cancel()
+            release.set()
+            t.join(5)
+
+        self.assertEqual(out["report"].status, what_library.STATUS_CANCELLED)
+        self.assertEqual(self.pointer()["generation"], first.generation)
+
+    def test_commit_wins_before_cancel_and_post_notify_error_stays_published(self):
+        library = self.make()
+        first = library.refresh()
+        token = what_library.RefreshCancel()
+        after_replace = threading.Event()
+        real_replace = what_library.os.replace
+
+        def hook_replace(src, dst):
+            real_replace(src, dst)
+            if Path(dst).name == what_library.POINTER_NAME:
+                # 刚完成原子替换后，即使取消或状态回调失败，也必须报告已发布
+                token.cancel()
+                after_replace.set()
+
+        def failing_emit(ev):
+            if ev.get("stage") == "publish":
+                raise RuntimeError("emit boom after publish")
+
+        with mock.patch.object(what_library.os, "replace", side_effect=hook_replace):
+            self.game.add(1005, "琥珀", section="旅人图鉴", nodes=AMBAR_NODES)
+            report = library.refresh(cancel=token, progress=failing_emit)
+
+        self.assertTrue(after_replace.is_set())
+        self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
+        self.assertNotEqual(self.pointer()["generation"], first.generation)
+        self.assertIn("post_publish_emit_warn", [r["code"] for r in report.reasons])
+
+    def test_os_replace_failure_keeps_old_pointer(self):
+        library = self.make()
+        first = library.refresh()
+        with mock.patch.object(what_library.os, "replace", side_effect=OSError("rename locked")):
+            self.game.add(1005, "琥珀", section="旅人图鉴", nodes=AMBAR_NODES)
+            report = library.refresh()
+        self.assertEqual(report.status, what_library.STATUS_FAILED)
+        self.assertEqual(report.error_code, "publish_failed")
+        self.assertEqual(self.pointer()["generation"], first.generation)
+
+
+# ---------------------------------------------------------------- 扩采发现与防误删反例
+
+
+class DiscoveryAndRetentionTests(LibraryTestCase):
+    def test_out_of_budget_discovered_article_is_retained_not_deleted(self):
+        # 1001 正文引用站内 2001；第一轮 discovery_budget=1 抓到 2001
+        self.game.set_nodes(
+            1001,
+            [
+                rich_paragraph({"type": "link", "url": "https://www.gamekee.com/stellasora/2001.html", "children": [{"text": "延伸页面1"}]}),
+            ],
+        )
+        # 把 2001 和 2002 放进 detail override（不在 pageList 清单里！）
+        d2001 = {
+            "code": 0, "msg": "成功",
+            "data": {"id": 2001, "content_id": 2001, "type": 4, "title": "站内发现1", "summary": "", "entry_id": 92001, "image_num": 0, "word_count": 10, "updated_at": 1, "content_json": json.dumps([rich_paragraph({"text": "发现页2001正文"})], ensure_ascii=False)},
+        }
+        d2002 = {
+            "code": 0, "msg": "成功",
+            "data": {"id": 2002, "content_id": 2002, "type": 4, "title": "站内发现2", "summary": "", "entry_id": 92002, "image_num": 0, "word_count": 10, "updated_at": 1, "content_json": json.dumps([rich_paragraph({"text": "发现页2002正文"})], ensure_ascii=False)},
+        }
+        self.server.overrides["detail:2001"] = json_response(d2001)
+        self.server.overrides["detail:2002"] = json_response(d2002)
+
+        lib = self.make(discovery_budget=1)
+        r1 = lib.refresh()
+        self.assertEqual(r1.status, what_library.STATUS_PUBLISHED)
+        self.assertEqual(r1.discovered, 1)
+
+        # 第二轮：1001 改成优先引用 2000（排序在 2001 之前），把 2001 挤出 budget=1！
+        d2000 = {
+            "code": 0, "msg": "成功",
+            "data": {"id": 2000, "content_id": 2000, "type": 4, "title": "站内发现0", "summary": "", "entry_id": 92000, "image_num": 0, "word_count": 10, "updated_at": 1, "content_json": json.dumps([rich_paragraph({"text": "发现页2000正文"})], ensure_ascii=False)},
+        }
+        self.server.overrides["detail:2000"] = json_response(d2000)
+        self.game.touch(1001, 1795999999)
+        self.game.set_nodes(
+            1001,
+            [
+                rich_paragraph({"type": "link", "url": "https://www.gamekee.com/stellasora/2000.html", "children": [{"text": "新发现0"}]}),
+                rich_paragraph({"type": "link", "url": "https://www.gamekee.com/stellasora/2001.html", "children": [{"text": "旧发现1"}]}),
+            ],
+        )
+        r2 = lib.refresh()
+        self.assertEqual(r2.status, what_library.STATUS_PUBLISHED)
+        self.assertEqual(r2.removed, 0)  # 2001 不得因发现预算为 1 被判定删除
+        self.assertEqual(r2.retained_discovered, 1)
+        with lib.open_current() as (conn, _gen):
+            row = conn.execute("SELECT discovery_source FROM article WHERE content_id=2001").fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["discovery_source"], "link_discovered_retained")
+
+    def test_705622_zero_word_count_guide_and_type17_isolation(self):
+        # 705622 word_count=0 但有长正文，必须入主检索池；type=17 社区水贴入 article 但隔离出 rag_doc
+        self.game.add(
+            705622,
+            "新手星塔速成班入门到养老手册1.1",
+            section=None,
+            in_tree=False,
+            nodes=[rich_paragraph({"text": "新手入坑开荒优先看这篇速成班指南，" + "长攻略正文" * 120})],
+        )
+        self.game.add(
+            705736,
+            "入坑国际服好点还是国服",
+            section=None,
+            in_tree=False,
+            type=17,
+            nodes=[rich_paragraph({"text": "萌新问个问题入坑国际服好点还是国服"})],
+        )
+        # 强制 705622 的 word_count=0
+        orig_detail_payload = self.game.detail_payload
+
+        def patched_detail(cid):
+            p = orig_detail_payload(cid)
+            if p and cid == 705622:
+                p["data"]["word_count"] = 0
+            return p
+
+        self.game.detail_payload = patched_detail
+        lib = self.make()
+        report = lib.refresh()
+        self.assertEqual(report.status, what_library.STATUS_PUBLISHED)
+        with lib.open_current() as (conn, _gen):
+            r_guide = conn.execute("SELECT doc_role FROM article WHERE content_id=705622").fetchone()
+            self.assertEqual(r_guide["doc_role"], "guide_article")
+            rag_guide = conn.execute("SELECT COUNT(*) FROM rag_doc WHERE content_id=705622").fetchone()[0]
+            self.assertEqual(rag_guide, 1)
+
+            r_q = conn.execute("SELECT doc_role FROM article WHERE content_id=705736").fetchone()
+            self.assertEqual(r_q["doc_role"], "community_post")
+            rag_q = conn.execute("SELECT COUNT(*) FROM rag_doc WHERE content_id=705736").fetchone()[0]
+            self.assertEqual(rag_q, 0)  # 水贴隔离出 rag_doc
 
 
 if __name__ == "__main__":

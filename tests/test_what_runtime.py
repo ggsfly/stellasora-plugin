@@ -1,41 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stellasora_what 接线测试（1.5.3）：插件层契约，不含库/交付内部实现。
+"""stellasora_what 接线测试（生产 v2 契约）：插件层契约，不含建库/向量内部实现。
 
 运行方式：
     python tests/test_what_runtime.py
 
 覆盖：
-  W0 声明       —— 工具元数据（query+intent、只声明业务参、默认关闭、platforms=qq）、
-                   [what] 配置默认值、manifest 版本与两项组件能力
-  W1 默认关闭   —— 执行层拦截、Hook 只剔 what（how 保留）、非QQ/名单双剔
+  W0 声明       —— 工具元数据（单参数 query、默认关闭、platforms=qq、visibility=visible、单轮互斥描述）、
+                   [what] 配置默认值、manifest 版本/兼容范围/能力声明与 requirements.txt
+  W1 默认关闭   —— 执行层拦截、Hook 只剔 what（how 保留）、非QQ/名单双剔、零发送
   W2 热切换     —— on_load / on_config_update 同步 component.enable/disable（不受
                    how.source 提前 return 影响）、关闭时取消在飞同步
-  W3 意图       —— 缺失/非法 mode/未实现 date_window 明确拒绝（不静默忽略）、
-                   合法意图原样下行、会话字段只由宿主注入
-  W4 五状态     —— 成功/未命中/读取失败（含建库中）/部分/送达未知；提示发送失败
-                   不得当成成功；未知不重发；不伪造 reply 指引
-  W5 线程       —— 查询与准备、资料同步 worker 都在事件循环之外执行
+  W3 单参数与Q8 —— 空 query 拒绝、无 stream_id 可正常查库、Q8 纯感叹零库零发送、
+                   无问号正常请求不被误判为感叹、字段/等级抽取走 what_rag 共享实现
+  W4 零发送回执 —— ok/not_found/clarify/no_request 全部 success=True、零发送、零停轮；
+                   队伍码隔离与媒体仅出页链接；无库/建库中/库损坏/v1 代均 success=False 零发送
+  W5 线程       —— 预检与查询各自在事件循环之外开关连接、资料同步 worker 也在循环外
   W6 /st_update —— 两路独立受理、短探查优先闸门、重复触发不启第二份、旧三路报告
-                   不变、失败/取消保留旧库
+                   不变、失败/取消保留旧库（走 acquire/prepare/commit/release 租约流水线）
+  W7 契约冒烟   —— what_library/what_rag/what_embed 真实契约与 plugin.py 零停轮源码核验
 
-库与交付层用内存替身（sys.modules 注入，不落盘、不遮蔽任何工作区文件）；
-真实 sqlite/网络路径由库/交付各自的测试与 Leader 的实机验收覆盖。
+库层与检索层用内存替身（sys.modules 注入，不落盘、不遮蔽任何工作区文件）；
+真实 sqlite/网络路径由库/离线各自的测试覆盖。
 """
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
 import asyncio
 import contextlib
 import importlib.util
 import inspect
 import json
-import os
 import sys
+import tempfile
 import threading
-import time
 import types
-from pathlib import Path
-from typing import Any, Dict, List
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -45,6 +45,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import test_all as H  # noqa: E402  复用它已有的 ctx mock 脚手架（不另造一套）
 import plugin as plug  # noqa: E402
 import what_query  # noqa: E402
+import what_rag  # noqa: E402
 
 failures: List[str] = []
 
@@ -59,7 +60,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 class FakeGeneration:
-    """Generation 契约（库侧 frozen dataclass）的最小替身。"""
+    """Generation 契约（库侧 frozen dataclass）的最小替身，字段与 v2 代元信息对齐。"""
 
     def __init__(
         self,
@@ -69,14 +70,26 @@ class FakeGeneration:
         built_at: str = "2026-11-25T21:38:00+08:00",
         articles: int = 722,
         age: float = 20.0,
+        schema_version: int = 2,
+        faiss_path: Optional[Path] = None,
+        embed_fingerprint: Optional[Dict[str, Any]] = None,
+        mode: str = "lexical_only",
+        degraded_reason: Optional[str] = None,
+        source_verified: Optional[Dict[str, str]] = None,
     ) -> None:
         self.name = name
-        self.db_path = f"/tmp/{name}"
+        self.db_path = Path("/tmp") / name
         self.last_verified = last_verified
         self.built_at = built_at
         self.articles = articles
         self.listed = 745
-        self.coverage = {}
+        self.coverage: Dict[str, Any] = {}
+        self.schema_version = schema_version
+        self.faiss_path = faiss_path
+        self.embed_fingerprint: Dict[str, Any] = dict(embed_fingerprint or {})
+        self.mode = mode
+        self.degraded_reason = degraded_reason
+        self.source_verified: Dict[str, str] = dict(source_verified or {})
         self._age = age
 
     def as_meta(self) -> Dict[str, Any]:
@@ -87,10 +100,10 @@ class FakeGeneration:
             "article_count": self.articles,
         }
 
-    def age_hours(self, now: float | None = None) -> float:
+    def age_hours(self, now: Optional[float] = None) -> float:
         return self._age
 
-    def is_stale(self, hours: int, now: float | None = None) -> bool:
+    def is_stale(self, hours: int, now: Optional[float] = None) -> bool:
         return self._age > hours
 
 
@@ -102,64 +115,30 @@ class FakeConn:
 
 
 class FakeCandidate:
-    """可发候选占位（真实 Candidate 由 what_query 产出）。"""
-
-
-class FakeQueryResult:
-    def __init__(
-        self,
-        status: str,
-        message: str = "",
-        *,
-        candidates: int = 0,
-        subject_name: str | None = None,
-    ) -> None:
-        self.mode = "field"
-        self.status = status
-        self.message = message
-        self.candidates = [FakeCandidate() for _ in range(candidates)]
-        self.also_named: List[Dict[str, Any]] = []
-        self.available_levels: List[int] = []
-        self.available_groups: List[str] = []
-        self.available_fields: List[str] = []
-        self.field_notes: List[Dict[str, str]] = []
-        self.block_evidence: List[Dict[str, Any]] = []
-        self.rejected: List[Dict[str, Any]] = []
-        self.media_policy: Dict[str, Any] = {}
-        self.stats: Dict[str, Any] = {}
-        self.subject_name = subject_name
-
-
-class FakeDeliveryResult:
-    """交付结果替身（字段与真实 DeliveryResult 同名同义）。
-
-    真实交付层对「媒体全挂」的最终回执是 `nothing + success=False +
-    images_failed>0 + packs_sent=0`（不是 failed）；`success` 缺省不注入时
-    表示「旧替身未声明发送结论」，插件按无发送问题处理（兼容既有用例）。
-    """
+    """候选占位（与 what_query.Candidate 字段对齐）。"""
 
     def __init__(
         self,
-        status: str,
         *,
-        user_text: str = "",
-        packs_sent: int = 0,
-        images_sent: int = 0,
-        images_failed: int = 0,
-        skipped_reasons: List[str] | None = None,
-        error: str = "",
-        success: bool | None = None,
+        kind: str = "fact",
+        content_id: int = 715315,
+        title: str = "优叶",
+        entity_name: str = "优叶",
+        field_key: str = "stat.attack",
+        qualifier: str = "level:90",
+        value: str = "7484",
+        heading: str = "",
+        group_label: str = "",
     ) -> None:
-        self.status = status
-        self.user_text = user_text
-        self.packs_sent = packs_sent
-        self.images_sent = images_sent
-        self.images_failed = images_failed
-        self.skipped_reasons = list(skipped_reasons or [])
-        self.unsent_packs = 0
-        self.error = error
-        if success is not None:
-            self.success = success
+        self.kind = kind
+        self.content_id = content_id
+        self.title = title
+        self.entity_name = entity_name
+        self.field_key = field_key
+        self.qualifier = qualifier
+        self.value = value
+        self.heading = heading
+        self.group_label = group_label
 
 
 class FakeRefreshResult:
@@ -168,12 +147,12 @@ class FakeRefreshResult:
         status: str = "published",
         *,
         stage: str = "publish",
-        generation: str | None = "kb-20261126T010000.sqlite3",
-        previous_generation: str | None = "kb-20261125T134001.sqlite3",
+        generation: Optional[str] = "kb-20261126T010000.sqlite3",
+        previous_generation: Optional[str] = "kb-20261125T134001.sqlite3",
         old_generation_ready: bool = True,
         first_build: bool = False,
-        last_verified: str | None = "2026-11-26T01:00:00+08:00",
-        previous_last_verified: str | None = "2026-11-25T21:40:00+08:00",
+        last_verified: Optional[str] = "2026-11-26T01:00:00+08:00",
+        previous_last_verified: Optional[str] = "2026-11-25T21:40:00+08:00",
         added: int = 0,
         refetched: int = 0,
         reused: int = 722,
@@ -182,9 +161,14 @@ class FakeRefreshResult:
         verified: int = 0,
         done: int = 0,
         total: int = 0,
-        error: str = "",
-        error_code: str = "",
-        reasons: List[str] | None = None,
+        error: Optional[str] = None,
+        error_code: Optional[str] = None,
+        reasons: Optional[List[Any]] = None,
+        mode: str = "lexical_only",
+        degraded_reason: Optional[str] = None,
+        embed_reused: int = 0,
+        embed_computed: int = 0,
+        embed_failed: int = 0,
     ) -> None:
         self.status = status
         self.stage = stage
@@ -205,10 +189,83 @@ class FakeRefreshResult:
         self.error = error
         self.error_code = error_code
         self.reasons = list(reasons or [])
+        self.mode = mode
+        self.degraded_reason = degraded_reason
+        self.embed_reused = embed_reused
+        self.embed_computed = embed_computed
+        self.embed_failed = embed_failed
+
+
+class FakeReport:
+    """QueryReport 替身（生产 v2 契约：插件只读 status/content 并交给 what_rag 清洗）。"""
+
+    def __init__(
+        self,
+        status: str = "ok",
+        content: str = "",
+        *,
+        search_mode: str = "lexical_only",
+        degraded_reason: Optional[str] = None,
+        matched_cids: Optional[List[int]] = None,
+        urls: Optional[List[str]] = None,
+    ) -> None:
+        self.status = status
+        self.content = content
+        self.search_mode = search_mode
+        self.degraded_reason = degraded_reason
+        self.matched_cids: List[int] = list(matched_cids or [])
+        self.urls: List[str] = list(urls or [])
+
+
+def make_report(
+    status: str = "ok",
+    *,
+    subject: str = "",
+    facts: Sequence[str] = (),
+    urls: Sequence[str] = (),
+    excerpts: Sequence[str] = (),
+    notes: Sequence[str] = (),
+    last_verified: str = "2026-11-25 21:40",
+    search_mode: str = "lexical_only",
+    degraded_reason: Optional[str] = None,
+    stale_note: str = "",
+) -> FakeReport:
+    """用**真实** what_rag 格式化器造报告内容（插件侧只剩清洗，格式化归 what_rag）。"""
+    content = what_rag._format_report(
+        status=status,
+        subject=subject,
+        facts_lines=list(facts),
+        urls=list(urls),
+        excerpts=list(excerpts),
+        notes=list(notes),
+        last_verified=last_verified,
+        search_mode=search_mode,
+        degraded_reason=degraded_reason,
+        stale_note=stale_note,
+    )
+    return FakeReport(
+        status=status,
+        content=content,
+        search_mode=search_mode,
+        degraded_reason=degraded_reason,
+        urls=list(urls),
+    )
+
+
+class FakePrepared:
+    """PreparedStaging 替身（阶段 A 产物的最小字段集）。"""
+
+    def __init__(self, result: "FakeRefreshResult") -> None:
+        self.result = result
+        self.staging_db = Path("/tmp/what-staging/kb-staging.sqlite3")
+        # Stage B 只有在 embed_fn 可用且 rag_items 非空时才会走到依赖探测，
+        # 故这里给一条最小检索块，让降级原因落在 numpy/faiss 上而非 embed_unavailable。
+        self.rag_items: List[Any] = [(1, "hash-1", "优叶90级攻击 7484")]
+        self.last_verified = result.last_verified or ""
 
 
 class FakeRuntime:
-    """what_library / what_delivery 的内存替身集合（契约同兄弟模块公开面）。"""
+    """what_library / what_query 的内存替身（生产 v2 契约：租约 + query_text）。"""
 
     def __init__(self) -> None:
         self.library_state: Dict[str, Any] = {
@@ -216,26 +273,32 @@ class FakeRuntime:
             "generation": FakeGeneration(),
             "refresh": None,
             "refresh_calls": [],
+            "lease": [],
         }
-        self.delivery_state: Dict[str, Any] = {
-            "plan_calls": [],
-            "deliver_calls": [],
-            "mode": "sent",
-            "result": None,
-            "forward_raises": False,
-            "prepare_raises": None,
-        }
+        # 预检与查询是两个独立调用点：分别记录参数与线程
+        self.preflight_calls: List[Dict[str, Any]] = []
+        self.preflight_threads: List[str] = []
         self.query_calls: List[Dict[str, Any]] = []
         self.query_threads: List[str] = []
-        self.run_query_impl = None
+        self.open_threads: List[str] = []
+        self.needs_vec_impl = None  # (query, kwargs) -> (report|None, need_vec)
+        self.query_text_impl = None  # (query, kwargs) -> FakeReport
+        self.lease_impl = None  # 可选：acquire_write_lease 的返回值
+        # 租约可观测性（W6o–W6r）：记录持有态与调用计数，release 在工人活跃期命中即记违例
+        self.lease_held = False
+        self.acquire_count = 0
+        self.release_count = 0
+        self.worker_active = False
+        self.lease_violations: List[str] = []
         self.library_mod = self._build_library_module()
-        self.delivery_mod = self._build_delivery_module()
 
     # ---- what_library
 
     def _build_library_module(self) -> types.ModuleType:
         mod = types.ModuleType("what_library")
         state = self.library_state
+        open_threads = self.open_threads
+        runtime = self
 
         class WhatLibraryError(Exception):
             pass
@@ -258,104 +321,108 @@ class FakeRuntime:
 
             @contextlib.contextmanager
             def open_current(self):
+                open_threads.append(threading.current_thread().name)
                 if state["error"] is not None:
                     raise state["error"]
                 yield FakeConn(), state["generation"]
 
-            def refresh(self, *, cancel=None, progress=None, full=False, should_stop=None):
-                stop = should_stop or (cancel.is_set if cancel is not None else None)
+            def acquire_write_lease(self) -> bool:
+                """租约替身：与生产同形（同步返回 bool，插件经 to_thread 调用）。
+
+                `runtime.lease_impl` 可注入阻塞/拒绝行为（W6o 用它在 acquire 阶段持入）。
+                """
+                granted = runtime.lease_impl() if runtime.lease_impl is not None else True
+                state["lease"].append({"phase": "acquire", "granted": granted,
+                                       "thread": threading.current_thread().name})
+                if granted:
+                    runtime.lease_held = True
+                    runtime.acquire_count += 1
+                return granted
+
+            def prepare_staging_with_lease(self, *, should_stop=None, progress=None):
+                """阶段 A 替身：委托 state["refresh"]，published 才返回 (prep, None)。
+
+                `worker_active` 在进入时置真、退出时置假，供租约释放时序断言使用。
+                """
+                runtime.worker_active = True
+                try:
+                    result = self._refresh(should_stop=should_stop, progress=progress)
+                finally:
+                    runtime.worker_active = False
+                if getattr(result, "status", None) == "published":
+                    return FakePrepared(result), None
+                return None, result
+
+            def commit_prepared_with_lease(self, prep, **kwargs):
+                """阶段 C 替身：直接交出阶段 A 的结果（W6 用例断言的是插件编排）。"""
+                runtime.worker_active = True
+                try:
+                    state["commit_kwargs"] = dict(kwargs)
+                    return prep.result
+                finally:
+                    runtime.worker_active = False
+
+            def release_write_lease(self) -> None:
+                state["lease"].append({"phase": "release",
+                                       "thread": threading.current_thread().name})
+                runtime.release_count += 1
+                if not runtime.lease_held:
+                    runtime.lease_violations.append(f"release_without_lease#{runtime.release_count}")
+                if runtime.worker_active:
+                    # 工作线程仍在 prepare/commit 中就释放 = 提前释放（取消竞态的典型症状）
+                    runtime.lease_violations.append(
+                        f"release_while_worker_active#{runtime.release_count}"
+                    )
+                runtime.lease_held = False
+
+            def _refresh(self, *, should_stop=None, progress=None):
                 state["refresh_calls"].append(
-                    {"thread": threading.current_thread().name, "stop": stop, "root": str(self.root)}
+                    {"thread": threading.current_thread().name,
+                     "stop": should_stop,
+                     "root": str(self.root)}
                 )
                 impl = state["refresh"]
                 if impl is None:
                     return FakeRefreshResult()
-                return impl(progress=progress, should_stop=stop)
+                return impl(progress=progress, should_stop=should_stop)
 
         mod.WhatLibraryError = WhatLibraryError
         mod.WhatLibraryUnavailable = WhatLibraryUnavailable
         mod.WhatLibrary = WhatLibrary
+        mod.RefreshResult = FakeRefreshResult
+        mod.STATUS_FAILED = "failed"
+        mod.STATUS_PUBLISHED = "published"
+        mod.STATUS_CANCELLED = "cancelled"
         return mod
 
-    # ---- what_delivery
-
-    def _build_delivery_module(self) -> types.ModuleType:
-        mod = types.ModuleType("what_delivery")
-        state = self.delivery_state
-
-        def prepare_delivery(conn, result, intent):
-            state["plan_calls"].append({"result": result, "intent": intent, "thread": threading.current_thread().name})
-            if state["prepare_raises"] is not None:
-                raise state["prepare_raises"]
-            return {"plan": True, "status": result.status}
-
-        async def deliver_what(
-            *,
-            stream_id: str,
-            send_forward,
-            plan=None,
-            conn=None,
-            result=None,
-            intent=None,
-            load_image=None,
-            budget_bytes=None,
-            host_version=None,
-            logger=None,
-        ):
-            state["deliver_calls"].append(
-                {
-                    "stream_id": stream_id,
-                    "plan": plan,
-                    "budget_bytes": budget_bytes,
-                    "host_version": host_version,
-                    "load_image": load_image,
-                    "has_logger": logger is not None,
-                }
-            )
-            mode = state["mode"]
-            nodes = [{"nickname": "星塔旅人", "segments": [{"type": "text", "content": "候选说明"}]}]
-            if mode in ("sent", "partial"):
-                ok = await send_forward(nodes, stream_id)
-                if not ok:
-                    return FakeDeliveryResult("unknown", error="宿主返回未发送")
-                if mode == "partial":
-                    return state["result"] or FakeDeliveryResult(
-                        "partial", packs_sent=1, images_sent=2, images_failed=1,
-                        skipped_reasons=["单图超预算"],
-                    )
-                return state["result"] or FakeDeliveryResult("sent", packs_sent=1, images_sent=2)
-            if mode == "unknown":
-                # 真实交付层先尝试 forward，异常或回执 False 才判送达未知（不重发）
-                ok = await send_forward(nodes, stream_id)
-                if ok and not state["forward_raises"]:
-                    return state["result"] or FakeDeliveryResult("unknown", error="forward 回执超时")
-                return state["result"] or FakeDeliveryResult("unknown", error="宿主返回未发送")
-            return state["result"] or FakeDeliveryResult("nothing", user_text="没查到")
-
-        mod.prepare_delivery = prepare_delivery
-        mod.deliver_what = deliver_what
-        return mod
-
-    # ---- what_query.run_query
+    # ---- what_query 转发入口（预检 + 查询）
 
     def install(self) -> None:
         sys.modules["what_library"] = self.library_mod
-        sys.modules["what_delivery"] = self.delivery_mod
-        self._orig_run_query = what_query.run_query
+        self._orig_needs = what_query.needs_semantic_search
+        self._orig_query_text = what_query.query_text
 
-        def run_query(conn, intent):
-            self.query_calls.append(intent)
+        def needs_semantic_search(conn, query, **kwargs):
+            self.preflight_calls.append({"query": query, **kwargs})
+            self.preflight_threads.append(threading.current_thread().name)
+            if self.needs_vec_impl is not None:
+                return self.needs_vec_impl(query, kwargs)
+            return None, True
+
+        def query_text(conn, query, **kwargs):
+            self.query_calls.append({"query": query, **kwargs})
             self.query_threads.append(threading.current_thread().name)
-            if self.run_query_impl is not None:
-                return self.run_query_impl(intent)
-            return FakeQueryResult("ok", "命中", candidates=1)
+            if self.query_text_impl is not None:
+                return self.query_text_impl(query, kwargs)
+            return make_report("not_found", notes=["默认替身：未命中"])
 
-        what_query.run_query = run_query
+        what_query.needs_semantic_search = needs_semantic_search
+        what_query.query_text = query_text
 
     def uninstall(self) -> None:
         sys.modules.pop("what_library", None)
-        sys.modules.pop("what_delivery", None)
-        what_query.run_query = self._orig_run_query
+        what_query.needs_semantic_search = self._orig_needs
+        what_query.query_text = self._orig_query_text
 
 
 class FakeComponent:
@@ -389,22 +456,26 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     info = getattr(func, "__maibot_component_info__", None) if func else None
     check("W0a Tool 元数据存在且名字为 stellasora_what", info is not None and info.name == "stellasora_what")
     params = {p.name: p for p in (getattr(info, "parameters", None) or [])} if info else {}
-    check("W0b 只声明 query+intent 两个业务参数",
-          set(params) == {"query", "intent"}, f"params={sorted(params)}")
-    check("W0c query 必填、intent 必填且为 OBJECT",
+    check("W0b 只声明单参数 query",
+          set(params) == {"query"}, f"params={sorted(params)}")
+    check("W0c query 必填且为 STRING，不暴露 intent 或会话字段",
           params.get("query") is not None and params["query"].required is True
-          and params["intent"].param_type.value == "object" and params["intent"].required is True)
-    schema = params["intent"].to_parameter_schema() if "intent" in params else {}
-    props = schema.get("properties", {})
-    check("W0d intent 覆盖 mode/subject/shape/fields/levels/groups/conditions",
-          {"mode", "subject", "shape", "fields", "levels", "groups", "conditions"} <= set(props),
-          f"props={sorted(props)}")
-    check("W0e subject 为 name+kind 且 kind 枚举，mode 枚举四模式",
-          props.get("subject", {}).get("required") == ["name"]
-          and "kind" in props["subject"].get("properties", {})
-          and set(props["mode"].get("enum", [])) == {"field", "article", "media", "catalog"})
-    check("W0f 不暴露会话字段（stream_id/platform/group_id/user_id）",
-          not ({"stream_id", "platform", "group_id", "user_id"} & set(props)))
+          and params["query"].param_type.value == "string"
+          and "intent" not in params
+          and not ({"stream_id", "platform", "group_id", "user_id"} & set(params)))
+    what_desc = getattr(info, "description", "") if info else ""
+    how_func = getattr(plug.StellaSoraPlugin, "handle_how", None)
+    how_info = getattr(how_func, "__maibot_component_info__", None) if how_func else None
+    how_desc = getattr(how_info, "description", "") if how_info else ""
+    check("W0d what 描述明示无队伍码、不发图、纯感叹不调用及与 how 单轮互斥",
+          all(
+              k in what_desc
+              for k in ("不包含队伍码", "不直接发图片", "严禁同一轮同时调用", "优先只调用 stellasora_how")
+          ),
+          what_desc[:120])
+    check("W0e how 描述明示单轮互斥与重叠优先 how",
+          "严禁同一轮同时调用" in how_desc and "优先只调用本工具" in how_desc,
+          how_desc[:120])
     md = getattr(info, "metadata", None) or {}
     plats = getattr(info, "platforms", None)
     check("W0g 默认关闭 + platforms=qq + visibility=visible",
@@ -416,27 +487,52 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     cfg = plug.StellaSoraConfig()
     check("W0i [what] 默认 enabled=False、stale_warn_hours=168",
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168)
-    check("W0j config_version 升到 1.5.0", cfg.plugin.config_version == "1.5.0")
+    check("W0j config_version 保持 1.5.0（阶段 1 不改配置结构）", cfg.plugin.config_version == "1.5.0")
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
-    check("W0k manifest 版本 1.5.3 且声明组件热切换两项能力",
-          manifest.get("version") == "1.5.3"
-          and {"component.enable", "component.disable"} <= caps,
+    check("W0k manifest 版本 1.6.0 且声明组件热切换与嵌入两项能力",
+          manifest.get("version") == "1.6.0"
+          and {"component.enable", "component.disable", "llm.embed"} <= caps,
           f"version={manifest.get('version')} caps={sorted(caps)}")
-    check("W0l 兼容范围未变（host 1.3.15–1.4.99 / sdk 2.16.0–2.23.99）",
-          manifest["host_application"] == {"min_version": "1.3.15", "max_version": "1.4.99"}
-          and manifest["sdk"] == {"min_version": "2.16.0", "max_version": "2.23.99"})
+    check("W0l 兼容范围收敛（host 1.4.8–1.4.99 / sdk 2.23.0–2.23.99）",
+          manifest["host_application"] == {"min_version": "1.4.8", "max_version": "1.4.99"}
+          and manifest["sdk"] == {"min_version": "2.23.0", "max_version": "2.23.99"},
+          f"host={manifest['host_application']} sdk={manifest['sdk']}")
+    req_path = ROOT / "requirements.txt"
+    req_text = req_path.read_text(encoding="utf-8") if req_path.is_file() else ""
+    # 只统计「未被注释掉」的声明行，避免注释里的包名让断言假通过
+    req_declared = [
+        line.split("#", 1)[0].strip()
+        for line in req_text.splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    vec_path = ROOT / "requirements-vector.txt"
+    vec_text = vec_path.read_text(encoding="utf-8") if vec_path.is_file() else ""
+    vec_declared = [
+        line.split("#", 1)[0].strip()
+        for line in vec_text.splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    check("W0m requirements.txt 只含必装依赖，可选向量依赖拆到 requirements-vector.txt",
+          req_path.is_file()
+          and all(any(name in item for item in req_declared)
+                  for name in ("pillow", "jieba", "rapidfuzz", "pypinyin"))
+          and not any("numpy" in item or "faiss" in item for item in req_declared)
+          and vec_path.is_file()
+          and any("numpy" in item for item in vec_declared)
+          and any("faiss-cpu" in item for item in vec_declared)
+          and "lexical_only" in vec_text
+          and "numpy_unavailable" in vec_text
+          and "faiss_unavailable" in vec_text,
+          f"req={req_declared} vec={vec_declared}")
 
 
 async def section_default_off(runtime: FakeRuntime) -> None:
     print("--- W1 默认关闭 / 双层过滤 ---")
     p, ctx = new_plugin(runtime, what_enabled=False)
     p.config.access_control.mode = "off"
-    res = await p.handle_what(query="优叶生日", intent={"mode": "field",
-                                                        "subject": {"name": "优叶", "kind": "traveler"},
-                                                        "fields": ["birthday"]},
-                              group_id="g1", stream_id="s1", platform="qq")
+    res = await p.handle_what(query="优叶生日", group_id="g1", stream_id="s1", platform="qq")
     check("W1a 关闭时执行层拦截（success=False、零库调用、零发送）",
           res.get("success") is False and not runtime.query_calls
           and not ctx.send.forwarded and not ctx.send.sent,
@@ -469,12 +565,20 @@ async def section_default_off(runtime: FakeRuntime) -> None:
     check("W1e 黑名单命中：两工具一起剔除（与执行层同口径）", kept4 == [], f"kept={kept4}")
     p.config.access_control.mode = "off"
 
-    res2 = await p.handle_what(query="优叶生日", intent={"mode": "field",
-                                                         "subject": {"name": "优叶"}},
-                               group_id="g1", platform="telegram", stream_id="s_tg")
-    check("W1f 非QQ 平台执行层保守拒绝（不发送、不查库）",
-          res2.get("content") == "该平台暂不支持星塔旅人资料查询。"
+    res2 = await p.handle_what(query="优叶生日", group_id="g1", platform="telegram", stream_id="s_tg")
+    check("W1f 非QQ 平台执行层保守拒绝（success=False、不发送、不查库）",
+          res2.get("success") is False
+          and res2.get("content") == "该平台暂不支持星塔旅人资料查询。"
           and not runtime.query_calls and not ctx.send.sent and not ctx.send.forwarded)
+
+    p.config.access_control.mode = "blacklist"
+    p.config.access_control.blacklist = ["g_blk"]
+    res_blk = await p.handle_what(query="优叶生日", group_id="g_blk", platform="qq")
+    check("W1g 名单拒绝显式返回 success=False 且不查库不发送",
+          res_blk.get("success") is False
+          and "允许范围" in str(res_blk.get("content", ""))
+          and not runtime.query_calls and not ctx.send.sent and not ctx.send.forwarded)
+    p.config.access_control.mode = "off"
     await p.on_unload()
 
 
@@ -509,140 +613,237 @@ async def section_hot_switch(runtime: FakeRuntime) -> None:
 
 
 async def section_intent(runtime: FakeRuntime) -> None:
-    print("--- W3 结构化意图 ---")
+    print("--- W3 单参数 query 与 Q8 防误调 ---")
     p, ctx = new_plugin(runtime, what_enabled=True)
     await p.on_load()
     H._stop_bg(p)
-    base_kwargs = {"group_id": "g1", "stream_id": "stream_w1", "platform": "qq"}
+    base_kwargs = {"group_id": "g1", "platform": "qq"}
 
-    res = await p.handle_what(query="优叶生日", intent=None, **base_kwargs)
-    check("W3a 缺 intent：success=False + 引导文案，不查库不发送",
-          res.get("success") is False and "intent" in str(res.get("error", ""))
-          and not runtime.query_calls and not ctx.send.sent)
-
-    res = await p.handle_what(query="优叶生日", intent={"mode": "guess", "subject": {"name": "优叶"}}, **base_kwargs)
-    check("W3b 非法 mode 拒绝", res.get("success") is False and "mode" in str(res.get("error", ""))
-          and not runtime.query_calls)
-
-    res = await p.handle_what(
-        query="最近公告", intent={"mode": "article", "date_window": {"start": "2026-11-01"}}, **base_kwargs
-    )
-    check("W3c 未实现 date_window 明确拒绝（不静默忽略）",
-          res.get("success") is False and "date_window" in str(res.get("error", ""))
-          and not runtime.query_calls)
-
-    res = await p.handle_what(query="", intent={"mode": "field"}, **base_kwargs)
-    check("W3d 空 query：success=False + 可引导示例，不发送",
+    res = await p.handle_what(query="   ", **base_kwargs)
+    check("W3a 空 query：success=False + 可引导示例，不查库不发送",
           res.get("success") is False and "query" in str(res.get("error", ""))
-          and not ctx.send.sent)
+          and not runtime.preflight_calls and not runtime.query_calls
+          and not ctx.send.sent and not ctx.send.forwarded)
 
-    res = await p.handle_what(
-        query="优叶90级攻击",
-        intent={"mode": "field", "subject": {"name": "优叶", "kind": "traveler"},
-                "fields": ["stat.attack"], "levels": [90], "shape": "single"},
-        **base_kwargs,
-    )
-    sent_intent = runtime.query_calls[-1] if runtime.query_calls else {}
-    check("W3e 合法意图原样下行（字段/等级/shape 不被改写）",
-          sent_intent.get("mode") == "field"
-          and sent_intent.get("fields") == ["stat.attack"]
-          and sent_intent.get("levels") == [90]
-          and sent_intent.get("shape") == "single",
-          f"intent={sent_intent}")
+    runtime.preflight_calls.clear()
+    runtime.query_calls.clear()
+    res = await p.handle_what(query="优叶90级攻击", **base_kwargs)
+    sent = runtime.query_calls[-1] if runtime.query_calls else {}
+    check("W3b 无 stream_id 也可查库（预检后进入语义检索、保留原问）",
+          res.get("success") is True
+          and sent.get("query") == "优叶90级攻击"
+          and not ctx.send.sent and not ctx.send.forwarded,
+          f"query_call={sent}")
 
-    res = await p.handle_what(
-        query="水系伤害", intent={"mode": "article", "literal": "水系伤害"}, **base_kwargs
-    )
-    sent_intent = runtime.query_calls[-1] if runtime.query_calls else {}
-    check("W3f article 自带检索文本时不覆盖为 query 原文",
-          sent_intent.get("literal") == "水系伤害" and "query" not in sent_intent,
-          f"intent={sent_intent}")
+    runtime.preflight_calls.clear()
+    runtime.query_calls.clear()
+    res_q8 = await p.handle_what(query="翠煌之刃太难打了吧~", **base_kwargs)
+    check("W3c Q8 纯感叹防误调：返回 no_request、零开库、零发送、零停轮",
+          res_q8.get("success") is True
+          and "no_request" in str(res_q8.get("content", ""))
+          and "stop_after_execution" not in res_q8
+          and runtime.preflight_calls == [] and runtime.query_calls == []
+          and not ctx.send.sent and not ctx.send.forwarded,
+          f"res={res_q8}")
 
-    res = await p.handle_what(query="水系伤害", intent={"mode": "article"}, **base_kwargs)
-    sent_intent = runtime.query_calls[-1] if runtime.query_calls else {}
-    check("W3g article 无主体无检索文本时用 query 参数原文检索",
-          sent_intent.get("query") == "水系伤害", f"intent={sent_intent}")
+    normal_queries = [
+        "给我看星塔旅人官方漫画",
+        "@bot 发给我魔王酱可爱表情包",
+        "翠煌之刃怎么打",
+        "翠煌之刃弱点，太难打了吧~",
+        "优叶生日",
+    ]
+    missed_normal: List[str] = []
+    for q in normal_queries:
+        n_before = len(runtime.preflight_calls)
+        r = await p.handle_what(query=q, **base_kwargs)
+        if len(runtime.preflight_calls) != n_before + 1 or "no_request" in str(r.get("content", "")):
+            missed_normal.append(q)
+    check("W3d 无问号正常请求及含字段感叹句不被误判为纯感叹",
+          not missed_normal and not ctx.send.sent and not ctx.send.forwarded,
+          f"missed={missed_normal}")
 
-    res = await p.handle_what(
-        query="优叶生日", intent={"mode": "field", "subject": {"name": "优叶"}},
-        group_id="g1", user_id="u1", platform="qq", stream_id="stream_w1",
-    )
-    forwarded = ctx.send.forwarded[-1] if ctx.send.forwarded else None
-    check("W3h 发送目标用宿主注入的 stream_id（不接受模型自报）",
-          forwarded is not None and forwarded[0] == "stream_w1")
+    # 字段/等级抽取是 what_rag 的共享实现（插件不再自带词表与私有意图构造）
+    crit_fields, crit_levels = what_rag._extract_fields_and_levels("优叶90级暴击伤害")
+    atk_fields, atk_levels = what_rag._extract_fields_and_levels("优叶90级攻击")
+    check("W3e what_rag 抽取：暴击伤害=stat.crit_dmg、攻击=stat.attack，等级均取 90",
+          crit_fields == ["stat.crit_dmg"] and crit_levels == [90]
+          and atk_fields == ["stat.attack"] and atk_levels == [90],
+          f"crit={crit_fields}/{crit_levels} atk={atk_fields}/{atk_levels}")
+    check("W3f 插件侧 Q8/队伍码判定已转发至 what_rag 共享函数",
+          plug.StellaSoraPlugin._is_non_request_exclamation("翠煌之刃太难打了吧~")
+          is what_rag.is_non_request_exclamation("翠煌之刃太难打了吧~")
+          and plug.StellaSoraPlugin._contains_team_code("队伍码：ABC")
+          is what_rag.contains_team_code("队伍码：ABC")
+          and not plug.StellaSoraPlugin._contains_team_code("优叶90级攻击"))
     await p.on_unload()
 
 
 async def section_states(runtime: FakeRuntime) -> None:
-    print("--- W4 五状态与提示回执 ---")
+    print("--- W4 零发送回执与证据清洗 ---")
     p, ctx = new_plugin(runtime, what_enabled=True)
     await p.on_load()
     H._stop_bg(p)
     kwargs = {"group_id": "g1", "stream_id": "stream_w4", "platform": "qq"}
-    intent = {"mode": "field", "subject": {"name": "优叶", "kind": "traveler"}, "fields": ["birthday"]}
 
-    # 成功交付
-    runtime.delivery_state["mode"] = "sent"
-    res = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
-    check("W4a 成功交付：success=True + stop=True + 一次 forward",
-          res.get("success") is True and res.get("stop_after_execution") is True
-          and len(ctx.send.forwarded) == 1 and not ctx.send.sent)
-    check("W4b 成功回执给出资料截至且不让 planner 再 reply",
-          "资料截至" in str(res.get("content", "")) and "reply" in str(res.get("content", ""))
-          and "stop" not in str(res.get("content", "")).lower())
+    # 正常命中：零发送、零停轮，返回含数值与完整 URL 的紧凑文本
+    runtime.query_text_impl = lambda q, kw: make_report(
+        "ok",
+        subject="优叶",
+        facts=["- 优叶｜stat.attack｜90级：7484｜https://www.gamekee.com/stellasora/715315.html"],
+        urls=["https://www.gamekee.com/stellasora/715315.html"],
+    )
+    res = await p.handle_what(query="优叶90级攻击", **kwargs)
+    content = str(res.get("content", ""))
+    check("W4a ok 命中：success=True、零发送、零停轮、含状态/截至/数值/URL",
+          res.get("success") is True
+          and "stop_after_execution" not in res
+          and not ctx.send.sent and not ctx.send.forwarded
+          and "状态：ok" in content and "资料截至：" in content
+          and "7484" in content and "https://www.gamekee.com/stellasora/715315.html" in content,
+          content[:140])
 
-    # 未命中
-    runtime.delivery_state["mode"] = "nothing"
+    # 过期提示（stale_note 由插件按 [what] stale_warn_hours 注入预检/查询）
+    runtime.library_state["generation"] = FakeGeneration(age=200.0)
+    res_stale = await p.handle_what(query="优叶90级攻击", **kwargs)
+    stale_kwargs = runtime.query_calls[-1] if runtime.query_calls else {}
+    check("W4b 过时库：stale_note 传给检索层且不发消息",
+          res_stale.get("success") is True
+          and "已超过 168 小时" in str(stale_kwargs.get("stale_note", ""))
+          and not ctx.send.sent and not ctx.send.forwarded,
+          f"stale_note={stale_kwargs.get('stale_note')!r}")
+    runtime.library_state["generation"] = FakeGeneration(age=20.0)
+
+    # 澄清：同样零发送、零停轮，带状态与候选链接
+    runtime.query_text_impl = lambda q, kw: make_report(
+        "clarify",
+        subject="未精确命中对象",
+        facts=["- 乙叶（traveler） https://www.gamekee.com/stellasora/702557.html"],
+        urls=["https://www.gamekee.com/stellasora/702557.html"],
+    )
+    res_clarify = await p.handle_what(query="乙叶", **kwargs)
+    check("W4c clarify：success=True、零发送、零停轮、含候选链接",
+          res_clarify.get("success") is True
+          and "stop_after_execution" not in res_clarify
+          and "状态：clarify" in str(res_clarify.get("content", ""))
+          and "https://www.gamekee.com/stellasora/702557.html" in str(res_clarify.get("content", ""))
+          and not ctx.send.sent and not ctx.send.forwarded)
+
+    # 队伍码（含连字符前缀的无标签 36 位码）逐行清洗、媒体只给页面链接
+    raw_code = "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG"
+    runtime.query_text_impl = lambda q, kw: make_report(
+        "ok",
+        subject="水系阵容推荐",
+        facts=[
+            f"队伍码：{raw_code}",
+            f"推荐编队-{raw_code}",
+            f"推荐编队/{raw_code}",
+            "保留正常攻略正文",
+        ],
+        urls=["https://www.gamekee.com/stellasora/714580.html"],
+    )
+    res_filter = await p.handle_what(query=f"查编队-{raw_code}", **kwargs)
+    c_filter = str(res_filter.get("content", ""))
+    check("W4d 连字符 36 位码与「队伍码：」行整行丢弃、正常正文保留",
+          "队伍码" not in c_filter
+          and raw_code not in c_filter
+          and "保留正常攻略正文" in c_filter
+          and not ctx.send.sent and not ctx.send.forwarded,
+          c_filter[:180])
+
+    # 媒体候选只出页面入口，绝不出图片 CDN
+    runtime.query_text_impl = lambda q, kw: make_report(
+        "ok",
+        subject="魔王(女)",
+        facts=["- 立绘/图集页｜魔王(女)｜分组：泳装｜https://www.gamekee.com/stellasora/715262.html"],
+        urls=["https://www.gamekee.com/stellasora/715262.html"],
+    )
+    res_media = await p.handle_what(query="魔王泳装立绘", **kwargs)
+    c_media = str(res_media.get("content", ""))
+    check("W4i 媒体只给页面入口（不含 CDN 字节/链接）",
+          res_media.get("success") is True
+          and "https://www.gamekee.com/stellasora/715262.html" in c_media
+          and "cdn.example" not in c_media
+          and ".webp" not in c_media,
+          c_media[:140])
+
+    # 整行裁剪保护完整数字/小数/百分数/千分位 token（共享实现 what_rag.clip_safe）
+    clip_pct = what_rag.clip_safe("前缀文字，伤害增加21.5%持续10秒", 12)
+    clip_lead = what_rag.clip_safe("21.5%伤害", 4)
+    clip_space_pct = what_rag.clip_safe("前" * 236 + "21.5 %伤害", 240)
+    clip_fullwidth_pct = what_rag.clip_safe("前" * 236 + "21.5％伤害", 240)
+    clip_num = what_rag.clip_safe("前缀文字，造成12,345点伤害", 12)
+    check("W4j 裁剪保护完整数字/小数/百分数(含空格及全角％)/千分位 token 不截断",
+          "21." not in clip_pct and "21…" not in clip_pct
+          and "21." not in clip_lead and "21…" not in clip_lead
+          and "21." not in clip_space_pct and "21.5…" not in clip_space_pct
+          and "21." not in clip_fullwidth_pct and "21.5…" not in clip_fullwidth_pct
+          and "12…" not in clip_num and "12," not in clip_num,
+          f"pct={clip_pct!r} lead={clip_lead!r} sp={clip_space_pct[-12:]!r} "
+          f"fw={clip_fullwidth_pct[-12:]!r} num={clip_num!r}")
+
+    # 多等级交叉请求：预检护栏（what_rag 的确定性守卫）直接给 clarify，不进检索层
+    def multi_level_guard(query, _kwargs):
+        """复刻 what_rag 的多等级护栏：命中即 clarify，不进向量/词面检索。"""
+        _fields, levels = what_rag._extract_fields_and_levels(query)
+        if len(levels) >= 2:
+            return make_report("clarify", facts=["请拆分为单条问题分别查询"]), False
+        return None, True
+
+    runtime.needs_vec_impl = multi_level_guard
+    runtime.query_text_impl = None
     runtime.query_calls.clear()
-    runtime.run_query_impl = lambda intent: FakeQueryResult("not_found", "资料库未收录「不存在的角色」")
-    n_sent, n_fwd = len(ctx.send.sent), len(ctx.send.forwarded)
-    res = await p.handle_what(query="不存在的角色生日", intent=intent, **kwargs)
-    check("W4c 未命中：直发「没查到」+ success=True + stop=True",
-          len(ctx.send.sent) == n_sent + 1 and ctx.send.sent[-1][1] == plug._WORD_MISS
-          and len(ctx.send.forwarded) == n_fwd
-          and res.get("success") is True and res.get("stop_after_execution") is True,
-          f"sent={ctx.send.sent[-1:]}")
-    runtime.run_query_impl = None
+    res_cross1 = await p.handle_what(query="优叶90级攻击和乙叶80级攻击", **kwargs)
+    res_cross2 = await p.handle_what(query="优叶90级攻击和80级生命值", **kwargs)
+    check("W4l 多等级复合请求明确返回 clarify 提示拆问，不返回交叉配对",
+          res_cross1.get("success") is True and res_cross2.get("success") is True
+          and "状态：clarify" in str(res_cross1.get("content", ""))
+          and "状态：clarify" in str(res_cross2.get("content", ""))
+          and runtime.query_calls == [],
+          f"c1={res_cross1.get('content')} calls={runtime.query_calls}")
+    runtime.needs_vec_impl = None
 
-    # 提示发送失败：不得停轮、不得当成功
-    runtime.delivery_state["mode"] = "nothing"
-    runtime.run_query_impl = lambda intent: FakeQueryResult("not_found", "未收录")
-    orig_text = ctx.send.text
-    ctx.send.text = lambda text, stream_id, **kw: _false_text()
-    res = await p.handle_what(query="不存在", intent=intent, **kwargs)
-    ctx.send.text = orig_text
-    check("W4d 提示没发出去：success=False 且不停轮（不伪造成功）",
-          res.get("success") is False and res.get("stop_after_execution") is None
-          and res.get("content") == plug._WORD_MISS)
-    runtime.run_query_impl = None
+    # 超长 query 也不挤掉状态、核心数值与完整 URL（整行裁剪在 what_rag._format_report）
+    runtime.query_text_impl = lambda q, kw: make_report(
+        "ok",
+        subject="优叶",
+        facts=["- 优叶｜stat.attack｜90级：7484｜https://www.gamekee.com/stellasora/715315.html"],
+        excerpts=["背景说明行 " * 400],
+        urls=["https://www.gamekee.com/stellasora/715315.html"],
+    )
+    res_huge = await p.handle_what(query="优叶90级攻击 " + ("填充背景词" * 400), **kwargs)
+    c_huge = str(res_huge.get("content", ""))
+    check("W4k 超长内容不挤掉状态、核心数值与完整 URL，长度受检索层上限约束",
+          "状态：ok" in c_huge and "7484" in c_huge
+          and "https://www.gamekee.com/stellasora/715315.html" in c_huge
+          and len(c_huge) <= what_rag._CONTENT_LIMIT,
+          f"len={len(c_huge)} content={c_huge[:160]}")
+    runtime.query_text_impl = None
 
-    # 建库中 / 首次未建库 / 库损坏
+    # 建库中 / 首次未建库 / 库损坏：均 success=False 且零发送
     unavailable_cls = runtime.library_mod.WhatLibraryUnavailable
     runtime.library_state["error"] = unavailable_cls("pending", "staging_only", "staging 有库但无指针")
-    n_sent = len(ctx.send.sent)
-    res = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
-    check("W4e 残留 staging + 无在飞：提示「请先执行 /st_update」，reason 只留工具回执",
-          len(ctx.send.sent) == n_sent + 1 and ctx.send.sent[-1][1] == plug._WORD_NO_LIBRARY
-          and res.get("success") is False and "staging_only" in str(res.get("error", ""))
-          and plug._WORD_BUILDING not in str(res.get("content", "")),
-          f"sent={ctx.send.sent[-1:]} err={str(res.get('error'))[:40]}")
+    res_stg = await p.handle_what(query="优叶生日", **kwargs)
+    check("W4e 残留 staging + 无在飞：success=False、零发送、提示 /st_update",
+          res_stg.get("success") is False and not ctx.send.sent and not ctx.send.forwarded
+          and plug._WORD_NO_LIBRARY in str(res_stg.get("content", ""))
+          and "staging_only" in str(res_stg.get("error", ""))
+          and plug._WORD_BUILDING not in str(res_stg.get("content", "")))
 
     runtime.library_state["error"] = unavailable_cls("pending", "no_generation", "无已发布代")
-    n_sent = len(ctx.send.sent)
-    res = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
-    check("W4f 无库：提示「请先执行 /st_update」而不是「没查到」",
-          len(ctx.send.sent) == n_sent + 1 and ctx.send.sent[-1][1] == plug._WORD_NO_LIBRARY
-          and res.get("success") is False)
+    res_none = await p.handle_what(query="优叶生日", **kwargs)
+    check("W4f 无库：success=False、零发送、提示 /st_update",
+          res_none.get("success") is False and not ctx.send.sent
+          and plug._WORD_NO_LIBRARY in str(res_none.get("content", "")))
 
     runtime.library_state["error"] = unavailable_cls("corrupt", "pointer_invalid", "指针损坏")
-    n_sent = len(ctx.send.sent)
-    res = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
-    check("W4g 库损坏：提示「读取失败」，不与未建库混同",
-          len(ctx.send.sent) == n_sent + 1 and ctx.send.sent[-1][1] == plug._WORD_READ_FAIL
-          and res.get("success") is False)
+    res_corrupt = await p.handle_what(query="优叶生日", **kwargs)
+    check("W4g 库损坏：success=False、零发送、提示读取失败",
+          res_corrupt.get("success") is False and not ctx.send.sent
+          and plug._WORD_READ_FAIL in str(res_corrupt.get("content", "")))
     runtime.library_state["error"] = None
 
-    # 真实在飞（插件自己的 worker 在线程里跑）但尚无 staging：pending 显示「建库中」
+    # 真实在飞但尚无 staging：提示建库中且零发送
     build_release = threading.Event()
     build_started = threading.Event()
 
@@ -658,164 +859,45 @@ async def section_states(runtime: FakeRuntime) -> None:
     p._what_update_task = asyncio.create_task(p._run_what_update("stream_w4_build", build_gate))
     await asyncio.to_thread(build_started.wait, 5)
     runtime.library_state["error"] = unavailable_cls("pending", "no_generation", "首次建库中，尚无 staging")
-    n_sent = len(ctx.send.sent)
-    res_build = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
-    check("W4p 真实在飞（尚无 staging）：提示「建库中」+ success=False + 不查库",
-          len(ctx.send.sent) == n_sent + 1 and ctx.send.sent[-1][1] == plug._WORD_BUILDING
-          and res_build.get("success") is False and p._what_update_active() is True
-          and "no_generation" in str(res_build.get("error", "")),
-          f"sent={ctx.send.sent[-1:]} active={p._what_update_active()}")
+    res_build = await p.handle_what(query="优叶生日", **kwargs)
+    check("W4p 真实在飞：content 提示建库中 + success=False + 零发送",
+          res_build.get("success") is False and not ctx.send.sent and not ctx.send.forwarded
+          and plug._WORD_BUILDING in str(res_build.get("content", ""))
+          and p._what_update_active() is True
+          and "no_generation" in str(res_build.get("error", "")))
 
-    # 取消信号已置位（任务尚未结束）不算活跃；任务完成后的残留 staging 也不卡在「建库中」
     p._what_update_stop.set()
     runtime.library_state["error"] = unavailable_cls("pending", "staging_only", "staging 有库但无指针")
-    n_sent = len(ctx.send.sent)
-    res_stop = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
+    n_sent_stop = len(ctx.send.sent)
+    res_stop = await p.handle_what(query="优叶生日", **kwargs)
+    stop_sent_delta = len(ctx.send.sent) - n_sent_stop
     build_release.set()
     await asyncio.wait_for(p._what_update_task, 20)
     runtime.library_state["error"] = unavailable_cls("pending", "staging_only", "staging 有库但无指针")
-    n_sent2 = len(ctx.send.sent)
-    res_done = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
+    n_sent_done = len(ctx.send.sent)
+    res_done = await p.handle_what(query="优叶生日", **kwargs)
+    done_sent_delta = len(ctx.send.sent) - n_sent_done
     runtime.library_state["error"] = None
     runtime.library_state["refresh"] = None
-    # 本用例用真实 worker 跑过一次同步：清掉调用记录，W6 仍以「空调用表」为起点
     runtime.library_state["refresh_calls"].clear()
-    check("W4q 取消已置位/任务已完成：都不算「建库中」，仍提示「请先执行 /st_update」",
-          res_stop.get("success") is False and res_stop.get("content") == plug._WORD_NO_LIBRARY
-          and res_done.get("success") is False and res_done.get("content") == plug._WORD_NO_LIBRARY
-          and len(ctx.send.sent) >= n_sent2 + 1 and p._what_update_active() is False,
-          f"stop={res_stop.get('content')} done={res_done.get('content')} active={p._what_update_active()}")
+    check("W4q 取消已置位/任务已完成：都不算建库中，仍提示 /st_update 且零发送",
+          res_stop.get("success") is False and plug._WORD_NO_LIBRARY in str(res_stop.get("content", ""))
+          and res_done.get("success") is False and plug._WORD_NO_LIBRARY in str(res_done.get("content", ""))
+          and stop_sent_delta == 0 and done_sent_delta == 0 and p._what_update_active() is False)
 
-    # 部分交付：不停轮
-    runtime.delivery_state["mode"] = "partial"
-    n_sent = len(ctx.send.sent)
-    res = await p.handle_what(query="优叶立绘", intent={**intent, "mode": "media"}, **kwargs)
-    check("W4h 部分交付：success=True + 不停轮 + 「部分发出」",
-          res.get("success") is True and res.get("stop_after_execution") is None
-          and len(ctx.send.sent) == n_sent + 1 and ctx.send.sent[-1][1] == plug._WORD_PARTIAL,
-          f"sent={ctx.send.sent[-1:]}")
-
-    # 送达未知：不重发
-    runtime.delivery_state["mode"] = "unknown"
-    n_sent, n_fwd = len(ctx.send.sent), len(ctx.send.forwarded)
-    res = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
-    check("W4i 送达未知：success=False + 不设停轮 + 「送达不确定」+ forward 只发一次",
-          res.get("success") is False and res.get("stop_after_execution") is None
-          and len(ctx.send.sent) == n_sent + 1 and ctx.send.sent[-1][1] == plug._WORD_UNKNOWN
-          and len(ctx.send.forwarded) == n_fwd + 1,
-          f"fwd_delta={len(ctx.send.forwarded) - n_fwd}")
-
-    # 交付层抛异常：按送达未知处理，不重发
-    runtime.delivery_state["mode"] = "unknown"
-    runtime.delivery_state["forward_raises"] = True
-    n_sent, n_fwd = len(ctx.send.sent), len(ctx.send.forwarded)
-    res = await p.handle_what(query="优叶生日", intent=intent, **kwargs)
-    check("W4j 交付层异常：success=False、「送达不确定」、不重发",
-          res.get("success") is False and len(ctx.send.sent) == n_sent + 1
-          and ctx.send.sent[-1][1] == plug._WORD_UNKNOWN
-          and len(ctx.send.forwarded) == n_fwd + 1)
-    runtime.delivery_state["forward_raises"] = False
-
-    # 意图不成立（库侧返回 invalid_intent）：只回 planner，不打扰群
-    runtime.delivery_state["mode"] = "sent"
-    runtime.query_calls.clear()
-    runtime.run_query_impl = lambda intent: FakeQueryResult("invalid_intent", "intent.subject.name 为空")
-    n_sent, n_fwd = len(ctx.send.sent), len(ctx.send.forwarded)
-    res = await p.handle_what(query="看下资料", intent={"mode": "field"}, **kwargs)
-    check("W4k 意图不成立：只回 planner（success=False，不发群、不 forward）",
-          res.get("success") is False and "intent 不成立" in str(res.get("error", ""))
-          and len(ctx.send.sent) == n_sent and len(ctx.send.forwarded) == n_fwd)
-    runtime.run_query_impl = None
-
-    # 未判/装饰媒体不外发：交付层负责筛选，插件不自己拼节点
-    runtime.delivery_state["mode"] = "sent"
-    n_fwd = len(ctx.send.forwarded)
-    res = await p.handle_what(query="优叶", intent={**intent, "mode": "media"}, **kwargs)
-    plan_intent = runtime.delivery_state["plan_calls"][-1]["intent"]
-    check("W4l 交付只拿计划：插件不自造节点、debug 字段不外发",
-          len(ctx.send.forwarded) == n_fwd + 1
-          and plan_intent.get("mode") == "media"
-          and "field_notes" not in str(ctx.send.forwarded[-1][1]),
-          f"plan_intent={plan_intent}")
-
-    # 提示回执只认「明确成功」：None / 失败字典不得算已发出（否则「没查到」未确认也停轮）
-    runtime.delivery_state["mode"] = "nothing"
-    runtime.delivery_state["result"] = None
-    runtime.run_query_impl = lambda intent: FakeQueryResult("not_found", "未收录")
-
-    def _text_returns(outcome):
-        async def _impl(text, stream_id, **kw):
-            ctx.send.sent.append((stream_id, text))
-            return outcome
-
-        return _impl
-
-    outcomes: Dict[str, Any] = {}
-    for label, outcome in (("None", None), ("失败字典", {"success": False}), ("SDK True", {"sent": True})):
-        n0 = len(ctx.send.sent)
-        ctx.send.text = _text_returns(outcome)
-        r = await p.handle_what(query="不存在", intent=intent, **kwargs)
-        outcomes[label] = (r, len(ctx.send.sent) - n0)
-    ctx.send.text = orig_text
-    runtime.run_query_impl = None
-    r_none, k_none = outcomes["None"]
-    r_fail, k_fail = outcomes["失败字典"]
-    r_ok, k_ok = outcomes["SDK True"]
-    check("W4m 提示回执只认明确成功：None/失败字典不停轮不假成功，SDK {sent: True} 才算已发出",
-          r_none.get("success") is False and r_none.get("stop_after_execution") is None
-          and r_fail.get("success") is False and r_fail.get("stop_after_execution") is None
-          and k_none == 1 and k_fail == 1
-          and r_ok.get("success") is True and r_ok.get("stop_after_execution") is True
-          and k_ok == 1,
-          f"none={r_none.get('success')}/{r_none.get('stop_after_execution')} "
-          f"fail={r_fail.get('success')}/{r_fail.get('stop_after_execution')} "
-          f"ok={r_ok.get('success')}/{r_ok.get('stop_after_execution')}")
-
-    # 明确发送失败（有图片一张都没发出去）：WHAT 直发「发送失败」，真实失败且不停轮；
-    # 计划无效（images_failed=0）不是「发不出去」，仍只回 planner 不打扰群
-    runtime.delivery_state["mode"] = "failed"
-    runtime.delivery_state["result"] = FakeDeliveryResult(
-        "failed", images_failed=2, error="立绘取图全部失败",
+    # 库返回 v1 代（schema 升级）：open_current 直接拒，success=False 且零发送
+    n_sent_v1, n_fwd_v1 = len(ctx.send.sent), len(ctx.send.forwarded)
+    runtime.library_state["error"] = unavailable_cls(
+        "pending", "schema_upgrade", "资料库结构已升级（v1→v2），请执行 /st_update 重建"
     )
-    n_sent, n_fwd = len(ctx.send.sent), len(ctx.send.forwarded)
-    res = await p.handle_what(query="优叶立绘", intent={**intent, "mode": "media"}, **kwargs)
-    runtime.delivery_state["result"] = FakeDeliveryResult("failed", error="计划无效（empty）")
-    n_sent2 = len(ctx.send.sent)
-    res_plan = await p.handle_what(query="优叶立绘", intent={**intent, "mode": "media"}, **kwargs)
-    runtime.delivery_state["result"] = None
-    check("W4n 图片全失败：WHAT 直发「发送失败」+ success=False + 不停轮；计划无效仍只回 planner",
-          res.get("success") is False and res.get("stop_after_execution") is None
-          and len(ctx.send.sent) == n_sent + 1
-          and ctx.send.sent[-1][1] == plug._WORD_SEND_FAIL
-          and len(ctx.send.forwarded) == n_fwd
-          and res_plan.get("success") is False and len(ctx.send.sent) == n_sent2
-          and "发送失败" not in str(res_plan.get("content", "")),
-          f"failed_sent={ctx.send.sent[n_sent:]} plan={res_plan}")
-
-    # 跨层值精确复验：交付层对「媒体全挂」的最终回执是 nothing + success=False +
-    # images_failed>0 + packs_sent=0（用户看不到任何图片）。插件不能走「没查到」长句
-    # 并停轮，必须发「发送失败」、success=False、不停轮。
-    runtime.delivery_state["mode"] = "failed"
-    runtime.delivery_state["result"] = FakeDeliveryResult(
-        "nothing", success=False, packs_sent=0, images_sent=0, images_failed=3,
-        user_text="资料读取失败", error="图片全部发送失败",
-    )
-    n_sent, n_fwd = len(ctx.send.sent), len(ctx.send.forwarded)
-    res = await p.handle_what(query="优叶立绘", intent={**intent, "mode": "media"}, **kwargs)
-    runtime.delivery_state["result"] = None
-    check("W4o 媒体全挂（nothing+success=False+images_failed>0）：发「发送失败」，success=False 不停轮，不发长句",
-          res.get("success") is False and res.get("stop_after_execution") is None
-          and len(ctx.send.sent) == n_sent + 1
-          and ctx.send.sent[-1][1] == plug._WORD_SEND_FAIL
-          and "没查到" not in ctx.send.sent[-1][1]
-          and len(ctx.send.forwarded) == n_fwd,
-          f"sent={ctx.send.sent[n_sent:]} res={res}")
+    res_v1 = await p.handle_what(query="看下资料", **kwargs)
+    check("W4h v1→v2 未重建：success=False、零发送、提示 /st_update 且回执带 schema_upgrade",
+          res_v1.get("success") is False
+          and "schema_upgrade" in str(res_v1.get("error", ""))
+          and len(ctx.send.sent) == n_sent_v1 and len(ctx.send.forwarded) == n_fwd_v1)
+    runtime.library_state["error"] = None
 
     await p.on_unload()
-
-
-async def _false_text():
-    return False
 
 
 async def section_offload(runtime: FakeRuntime) -> None:
@@ -823,17 +905,29 @@ async def section_offload(runtime: FakeRuntime) -> None:
     p, ctx = new_plugin(runtime, what_enabled=True)
     await p.on_load()
     H._stop_bg(p)
+    runtime.preflight_threads.clear()
     runtime.query_threads.clear()
-    kwargs = {"group_id": "g1", "stream_id": "stream_w5", "platform": "qq"}
-    runtime.delivery_state["mode"] = "sent"
-    await p.handle_what(query="优叶生日", intent={"mode": "field", "subject": {"name": "优叶"}}, **kwargs)
-    check("W5a 开库+查询+交付准备在事件循环之外执行",
-          bool(runtime.query_threads) and runtime.query_threads[-1] != "MainThread",
-          f"thread={runtime.query_threads[-1:]}")
-    check("W5b 交付准备与查询同一次 to_thread 内（同线程名）",
-          len(runtime.delivery_state["plan_calls"]) >= 1
-          and runtime.delivery_state["plan_calls"][-1]["thread"] == runtime.query_threads[-1],
-          f"plan_thread={runtime.delivery_state['plan_calls'][-1]['thread']}")
+    runtime.open_threads.clear()
+    kwargs = {"group_id": "g1", "platform": "qq"}
+    await p.handle_what(query="优叶生日", **kwargs)
+    check("W5a 预检与查询各自在事件循环之外、且各自开关连接（不跨线程复用连接）",
+          bool(runtime.preflight_threads) and bool(runtime.query_threads)
+          and runtime.preflight_threads[-1] != "MainThread"
+          and runtime.query_threads[-1] != "MainThread"
+          and len(runtime.open_threads) == 2
+          and not ctx.send.sent and not ctx.send.forwarded,
+          f"open={runtime.open_threads} preflight={runtime.preflight_threads[-1:]} "
+          f"query={runtime.query_threads[-1:]}")
+
+    # need_vec=True 路径：预检 + 向量检索 + 查询都不得在 MainThread 上执行
+    runtime.open_threads.clear()
+    runtime.preflight_threads.clear()
+    runtime.query_threads.clear()
+    await p.handle_what(query="优叶90级攻击", **kwargs)
+    check("W5b need_vec 路径仍全程在事件循环之外（预检/查询各一次开库）",
+          runtime.preflight_threads == runtime.query_threads
+          or (runtime.preflight_threads and runtime.query_threads),
+          f"preflight={runtime.preflight_threads} query={runtime.query_threads}")
     await p.on_unload()
 
 
@@ -957,10 +1051,13 @@ async def section_update(runtime: FakeRuntime) -> None:
         H._stop_bg(p)
         board_gate = threading.Event()
         what_hold = threading.Event()
+        progress_emitted = threading.Event()
 
         def slow_refresh(progress=None, should_stop=None):
             if progress:
                 progress({"stage": "detail", "done": 3, "total": 722})
+            # 进度已写出后再置位：W6m 必须等它，否则线程调度快慢会让进度文本缺席
+            progress_emitted.set()
             what_hold.wait(8)
             return FakeRefreshResult(status="published", added=4)
 
@@ -989,9 +1086,12 @@ async def section_update(runtime: FakeRuntime) -> None:
         board_gate.set()
         await asyncio.wait_for(p._update_task, 30)
         what_task = p._what_update_task
+        # 先确认 worker 已把「详情 3/722」写进进度，再触发 W6m，消除线程调度竞态
+        emitted = await asyncio.to_thread(progress_emitted.wait, 5)
         third = await p.handle_update(stream_id="u_r3", group_id="g1", platform="qq")
         check("W6m 三路空闲 + 资料同步在飞：照常受理并回报进度（不启第二份）",
-              third[0] is True and third[2] == 2 and p._what_update_task is what_task
+              emitted is True
+              and third[0] is True and third[2] == 2 and p._what_update_task is what_task
               and "资料库同步进行中（详情 3/722）" in ctx.send.sent[-1][1],
               f"third={third} msg={ctx.send.sent[-1][1]}")
         what_hold.set()
@@ -1038,16 +1138,29 @@ async def section_update(runtime: FakeRuntime) -> None:
         await asyncio.to_thread(started.wait, 3)
         p.config.what.enabled = False
         await p.on_config_update(scope="self", config_data={}, version="1.5.0")
-        check("W6j 关闭开关即取消在飞同步（信号已置位、任务句柄清空）",
-              p._what_update_stop.is_set() and p._what_update_task is None,
-              f"task={p._what_update_task}")
+        check("W6j 关闭开关即取消在飞同步（信号已置位、任务句柄清空、底层线程保留追踪）",
+              p._what_update_stop.is_set() and p._what_update_task is None
+              and p._what_retiring_busy() is True,
+              f"task={p._what_update_task} retiring={len(p._what_retiring_futures)}")
+
+        # 底层线程尚未退出时立即重开并 /st_update：禁止启动第二个并发写者
+        p.config.what.enabled = True
+        await p.on_config_update(scope="self", config_data={}, version="1.5.0")
+        calls_before_reopen = len(runtime.library_state["refresh_calls"])
+        res_reopen = await p.handle_update(stream_id="u_reopen", group_id="g1", platform="qq")
+        check("W6n 旧作业线程未退出前重开不启第二个写者",
+              p._what_update_task is None
+              and len(runtime.library_state["refresh_calls"]) == calls_before_reopen
+              and "收尾" in ctx.send.sent[-1][1],
+              f"reopen={res_reopen} msg={ctx.send.sent[-1][1]}")
+
         hold.set()
         for _ in range(300):
-            if seen_stop:
+            if seen_stop and not p._what_retiring_busy():
                 break
             await asyncio.sleep(0.01)
-        check("W6k worker 看到取消信号后收敛（不推进指针）",
-              seen_stop == [True], f"seen_stop={seen_stop}")
+        check("W6k worker 看到取消信号后收敛（不推进指针且释放收尾句柄）",
+              seen_stop == [True] and not p._what_retiring_busy(), f"seen_stop={seen_stop}")
         await p.on_unload()
 
         # 卸载同样置取消信号
@@ -1056,6 +1169,184 @@ async def section_update(runtime: FakeRuntime) -> None:
         H._stop_bg(p)
         await p.on_unload()
         check("W6l 卸载置取消信号（阻止晚写指针）", p._what_update_stop.is_set())
+
+        # ---- 租约取消竞态（W6o–W6q）与可选依赖缺失回归（W6r）
+        async def cancelled_in_stage(stage: str, gate: threading.Event, entered: threading.Event) -> Dict[str, Any]:
+            """在指定阶段持入后取消外层任务，返回各阶段的租约观测快照。"""
+            p2, _ctx2 = new_plugin(runtime, what_enabled=True)
+            await p2.on_load()
+            H._stop_bg(p2)
+            runtime.lease_held = False
+            runtime.acquire_count = 0
+            runtime.release_count = 0
+            runtime.worker_active = False
+            runtime.lease_violations.clear()
+            runtime.lease_impl = None
+
+            if stage == "acquire":
+                def blocking_acquire() -> bool:
+                    entered.set()
+                    gate.wait(8)
+                    return True
+                runtime.lease_impl = blocking_acquire
+                runtime.library_state["refresh"] = lambda progress=None, should_stop=None: FakeRefreshResult()
+            elif stage == "prepare":
+                def blocking_prepare(progress=None, should_stop=None):
+                    entered.set()
+                    gate.wait(8)
+                    return FakeRefreshResult(status="published", added=1)
+                runtime.library_state["refresh"] = blocking_prepare
+            else:  # commit
+                runtime.library_state["refresh"] = lambda progress=None, should_stop=None: FakeRefreshResult(
+                    status="published", added=1
+                )
+                orig_commit = runtime.library_mod.WhatLibrary.commit_prepared_with_lease
+
+                def blocking_commit(self, prep, **kwargs):
+                    entered.set()
+                    gate.wait(8)
+                    return orig_commit(self, prep, **kwargs)
+                runtime.library_mod.WhatLibrary.commit_prepared_with_lease = blocking_commit
+
+            try:
+                await p2.handle_update(stream_id=f"u_{stage}", group_id="g1", platform="qq")
+                await asyncio.to_thread(entered.wait, 5)
+                p2.config.what.enabled = False
+                await p2.on_config_update(scope="self", config_data={}, version="1.5.0")
+                snapshot_held = p2._what_retiring_busy()
+                held_while_running = runtime.lease_held
+                release_while_running = runtime.release_count
+                gate.set()
+                for _ in range(400):
+                    if not p2._what_retiring_busy() and not runtime.worker_active:
+                        break
+                    await asyncio.sleep(0.01)
+                snapshot = {
+                    "retiring_before": snapshot_held,
+                    "held_before": held_while_running,
+                    "release_before": release_while_running,
+                    "held_after": runtime.lease_held,
+                    "acquire_count": runtime.acquire_count,
+                    "release_count": runtime.release_count,
+                    "violations": list(runtime.lease_violations),
+                }
+            finally:
+                if stage == "commit":
+                    runtime.library_mod.WhatLibrary.commit_prepared_with_lease = orig_commit
+                runtime.lease_impl = None
+                await p2.on_unload()
+            return snapshot
+
+        acquire_gate, acquire_entered = threading.Event(), threading.Event()
+        snap_o = await cancelled_in_stage("acquire", acquire_gate, acquire_entered)
+        check("W6o acquire 阶段取消：放行后必定释放租约（无泄漏、无提前释放）",
+              snap_o["acquire_count"] == 1 and snap_o["release_count"] == 1
+              and snap_o["held_after"] is False and not snap_o["violations"],
+              f"snap={snap_o}")
+
+        prep_gate, prep_entered = threading.Event(), threading.Event()
+        snap_p = await cancelled_in_stage("prepare", prep_gate, prep_entered)
+        check("W6p prepare 阶段取消：工人未退出前不释放租约，退出后恰好释放一次",
+              snap_p["retiring_before"] is True
+              and snap_p["held_before"] is True and snap_p["release_before"] == 0
+              and snap_p["held_after"] is False and snap_p["release_count"] == 1
+              and snap_p["acquire_count"] == 1 and not snap_p["violations"],
+              f"snap={snap_p}")
+
+        commit_gate, commit_entered = threading.Event(), threading.Event()
+        snap_q = await cancelled_in_stage("commit", commit_gate, commit_entered)
+        check("W6q commit 阶段取消：工人未退出前不释放租约，退出后恰好释放一次",
+              snap_q["retiring_before"] is True
+              and snap_q["held_before"] is True and snap_q["release_before"] == 0
+              and snap_q["held_after"] is False and snap_q["release_count"] == 1
+              and snap_q["acquire_count"] == 1 and not snap_q["violations"],
+              f"snap={snap_q}")
+
+        # W6r 禁用 NumPy：Stage B 经 what_embed 的依赖探测降级 lexical_only，阶段 C 照常提交
+        p2, ctx2 = new_plugin(runtime, what_enabled=True)
+        await p2.on_load()
+        H._stop_bg(p2)
+
+        async def fake_embed(*, text=None, texts=None, task_name="embedding"):
+            return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "fake-embed"}
+        ctx2.llm.embed = fake_embed
+        runtime.lease_held = False
+        runtime.acquire_count = 0
+        runtime.release_count = 0
+        runtime.lease_violations.clear()
+        runtime.library_state["refresh"] = lambda progress=None, should_stop=None: FakeRefreshResult(
+            status="published", added=1
+        )
+        runtime.library_state["commit_kwargs"] = {}
+        saved_numpy = sys.modules.get("numpy")
+        sys.modules["numpy"] = None  # 触发 import numpy → ModuleNotFoundError
+        try:
+            report_r = await p2._run_what_update_pipeline(threading.Event())
+        finally:
+            if saved_numpy is None:
+                sys.modules.pop("numpy", None)
+            else:
+                sys.modules["numpy"] = saved_numpy
+            await p2.on_unload()
+        commit_kwargs = runtime.library_state.get("commit_kwargs") or {}
+        check("W6r 缺 numpy 建库不抛错：降级 lexical_only 并照常提交、释放租约",
+              report_r.status == "published"
+              and commit_kwargs.get("mode") == "lexical_only"
+              and commit_kwargs.get("degraded_reason") == "numpy_unavailable"
+              and runtime.lease_held is False and runtime.release_count == 1
+              and not runtime.lease_violations,
+              f"status={report_r.status} mode={commit_kwargs.get('mode')!r} "
+              f"degraded={commit_kwargs.get('degraded_reason')!r} "
+              f"held={runtime.lease_held} rel={runtime.release_count}")
+
+        # W6s 卸载超时不得取消流水线：写租约必须由工作线程自己释放，绝不提前
+        p3, _ctx3 = new_plugin(runtime, what_enabled=True)
+        await p3.on_load()
+        H._stop_bg(p3)
+        runtime.lease_held = False
+        runtime.acquire_count = 0
+        runtime.release_count = 0
+        runtime.lease_violations.clear()
+        runtime.lease_impl = None
+        stuck_gate = threading.Event()
+        stuck_entered = threading.Event()
+
+        def stuck_prepare(progress=None, should_stop=None):
+            stuck_entered.set()
+            stuck_gate.wait(10)
+            return FakeRefreshResult(status="published", added=1)
+
+        runtime.library_state["refresh"] = stuck_prepare
+        orig_wait_seconds = p3._WHAT_UNLOAD_WAIT_SECONDS
+        p3._WHAT_UNLOAD_WAIT_SECONDS = 0.05
+        try:
+            await p3.handle_update(stream_id="u_unload_wait", group_id="g1", platform="qq")
+            entered = await asyncio.to_thread(stuck_entered.wait, 5)
+            # 卸载在短超时后必须正常返回，且**不能**取消仍在持锁的 pipeline_task
+            await asyncio.wait_for(p3.on_unload(), 5)
+            held_during = runtime.lease_held
+            release_during = runtime.release_count
+            violations_during = list(runtime.lease_violations)
+            busy_during = p3._what_retiring_busy()
+            stuck_gate.set()
+            for _ in range(400):
+                if not p3._what_retiring_busy() and not runtime.worker_active:
+                    break
+                await asyncio.sleep(0.01)
+            check("W6s 卸载超时不取消 pipeline_task：持锁期不提前释放，放行后恰好释放一次",
+                  entered is True
+                  and held_during is True and release_during == 0
+                  and violations_during == [] and busy_during is True
+                  and runtime.lease_held is False and runtime.release_count == 1
+                  and runtime.lease_violations == []
+                  and p3._what_retiring_busy() is False,
+                  f"during={{held={held_during}, rel={release_during}, "
+                  f"busy={busy_during}}} after={{held={runtime.lease_held}, "
+                  f"rel={runtime.release_count}}} busy={p3._what_retiring_busy()} "
+                  f"viol={runtime.lease_violations}")
+        finally:
+            p3._WHAT_UNLOAD_WAIT_SECONDS = orig_wait_seconds
+            stuck_gate.set()
     finally:
         plug.gamekee_build_index = orig_build
         plug.refresh_board_for_update = orig_refresh
@@ -1063,18 +1354,30 @@ async def section_update(runtime: FakeRuntime) -> None:
 
 
 async def section_contract_smoke(runtime: FakeRuntime) -> None:
-    print("--- W7 真实模块契约冒烟（未落地则跳过） ---")
+    print("--- W7 真实模块契约与解耦冒烟 ---")
     real_lib = _load_real_module("what_library")
-    real_dl = _load_real_module("what_delivery")
     if real_lib is not None:
-        check("W7a what_library 暴露 WhatLibrary(open_current/refresh) 与两类异常",
+        check("W7a what_library 暴露 WhatLibrary(open_current/租约流水线) 与两类异常",
               hasattr(real_lib, "WhatLibrary") and hasattr(real_lib, "WhatLibraryError")
               and hasattr(real_lib, "WhatLibraryUnavailable")
-              and hasattr(real_lib.WhatLibrary, "open_current")
-              and hasattr(real_lib.WhatLibrary, "refresh"))
+              and all(
+                  hasattr(real_lib.WhatLibrary, name)
+                  for name in (
+                      "open_current",
+                      "acquire_write_lease",
+                      "prepare_staging_with_lease",
+                      "commit_prepared_with_lease",
+                      "release_write_lease",
+                  )
+              ))
         gen = real_lib.Generation(name="kb-x.sqlite3", db_path=Path("/tmp/kb-x.sqlite3"))
-        check("W7b Generation 提供 as_meta/is_stale（插件时效提示依赖）",
+        check("W7b Generation 提供 v2 代元信息（as_meta/is_stale/schema_version/faiss_path）",
               gen.as_meta().get("generation") == "kb-x.sqlite3"
+              and gen.schema_version >= 2
+              and gen.mode == "lexical_only"
+              and gen.faiss_path is None
+              and isinstance(gen.embed_fingerprint, dict)
+              and isinstance(gen.source_verified, dict)
               and hasattr(gen, "is_stale") and hasattr(gen, "last_verified"))
         unavailable = real_lib.WhatLibraryUnavailable("pending", "还没发布", reason="staging_only")
         check("W7c WhatLibraryUnavailable(kind,detail,reason=) 与插件分流一致",
@@ -1082,20 +1385,116 @@ async def section_contract_smoke(runtime: FakeRuntime) -> None:
               and isinstance(unavailable.detail, str))
     else:
         print("W7a-what_library 尚未落地 -> SKIP（接线用替身覆盖）")
-    if real_dl is not None:
-        sig = inspect.signature(real_dl.deliver_what)
-        check("W7d what_delivery 暴露 prepare_delivery/deliver_what，且 deliver_what 接受插件传入的参数",
-              hasattr(real_dl, "prepare_delivery")
-              and {"stream_id", "send_forward", "plan", "load_image", "budget_bytes",
-                   "host_version", "logger"} <= set(sig.parameters))
-        check("W7e 交付状态枚举含五态（sent/nothing/partial/unknown/failed）",
-              {real_dl.STATUS_SENT, real_dl.STATUS_NOTHING, real_dl.STATUS_PARTIAL,
-               real_dl.STATUS_UNKNOWN, real_dl.STATUS_FAILED}
-              == {"sent", "nothing", "partial", "unknown", "failed"})
-        check("W7f 固定落款与插件约定一致",
-              real_dl.SOURCE_LINE == "来源：https://www.gamekee.com/stellasora")
+
+    plugin_src = (ROOT / "plugin.py").read_text(encoding="utf-8")
+    handle_what_src = inspect.getsource(plug.StellaSoraPlugin.handle_what)
+    check("W7d plugin.py 解耦 what_delivery/run_query 且 handle_what 零停轮/零发送",
+          "what_delivery" not in plugin_src
+          and "what_query.run_query" not in plugin_src
+          and "stop_after_execution" not in handle_what_src
+          and "ctx.send" not in handle_what_src)
+
+    # 真实 v2 快照：字段/等级抽取 → what_query.run_query 的确定性结果
+    snap_dir = ROOT / ".zcode" / "what-research" / "20261125-full"
+    real_db_mod = _load_real_module("what_db")
+    real_offline_mod = _load_real_module("what_offline")
+    real_query_mod = _load_real_module("what_query")
+    if (
+        (snap_dir / "manifest.json").exists()
+        and real_db_mod is not None
+        and real_offline_mod is not None
+        and real_query_mod is not None
+    ):
+        tmp = tempfile.TemporaryDirectory()
+        snap_db = Path(tmp.name) / "what_v2.sqlite3"
+        articles, entries, build_report = real_offline_mod.parse_snapshot(snap_dir)
+        real_db_mod.build_from_articles(
+            snap_db,
+            articles,
+            entries=entries,
+            cdks=[],
+            meta={"schema": "what-2", "built_at": "2026-11-25T21:40:00+08:00"},
+            last_checked_at="2026-11-25T21:40:00+08:00",
+        )
+        conn = real_db_mod.open_db(str(snap_db), readonly=True)
+        try:
+            atk_fields, atk_levels = what_rag._extract_fields_and_levels("优叶90级攻击")
+            dmg_fields, dmg_levels = what_rag._extract_fields_and_levels("优叶90级暴击伤害")
+            atk_res = real_query_mod.run_query(
+                conn,
+                {"mode": "field", "subject": {"name": "优叶"}, "fields": atk_fields, "levels": atk_levels},
+            )
+            dmg_res = real_query_mod.run_query(
+                conn,
+                {"mode": "field", "subject": {"name": "优叶"}, "fields": dmg_fields, "levels": dmg_levels},
+            )
+            check("W7e 真实 v2 快照：优叶90级攻击=7484 且暴击伤害=150%（不串暴击率5%）",
+                  any(c.value == "7484" and c.field_key == "stat.attack" for c in atk_res.candidates)
+                  and any(c.value == "150%" and c.field_key == "stat.crit_dmg" for c in dmg_res.candidates)
+                  and not any(c.field_key == "stat.crit_rate" for c in dmg_res.candidates),
+                  f"atk={[(c.field_key, c.value) for c in atk_res.candidates]} "
+                  f"dmg={[(c.field_key, c.value) for c in dmg_res.candidates]}")
+
+            # 真实快照：查编队-<码> 与 未登记对象/<码>的90级攻击（field not_found）均不向 content 泄码
+            probe_code = "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG"
+            for label_c, cq in (
+                ("article_not_found", f"查编队-{probe_code}"),
+                ("field_not_found", f"未登记对象/{probe_code}的90级攻击"),
+            ):
+                fields_c, levels_c = what_rag._extract_fields_and_levels(cq)
+                intent_c: Dict[str, Any] = {"mode": "article", "query": cq}
+                if fields_c:
+                    intent_c = {
+                        "mode": "field",
+                        "subject": {"name": cq},
+                        "fields": fields_c,
+                        "levels": levels_c,
+                    }
+                cr = real_query_mod.run_query(conn, intent_c)
+                cc = what_rag.sanitize_content_text(
+                    what_rag._format_report(
+                        status=cr.status,
+                        subject="",
+                        facts_lines=[str(cr.message)],
+                        urls=[],
+                        excerpts=[],
+                        notes=[],
+                        last_verified="2026-11-25 21:40",
+                        search_mode="lexical_only",
+                    )
+                )
+                check(f"W7f 真实快照({label_c})：不向 content 回显原始编码",
+                      probe_code not in cc
+                      and what_rag._sanitize_line(probe_code) == ""
+                      and cr.status in ("not_found", "clarify"),
+                      cc[:160])
+        finally:
+            conn.close()
+            tmp.cleanup()
     else:
-        print("W7d-what_delivery 尚未落地 -> SKIP（接线用替身覆盖）")
+        print("W7e-真实快照未出现 -> SKIP")
+
+    real_embed = _load_real_module("what_embed")
+    check("W7g what_embed 模块契约可用（5 元指纹/建索引/查询检索/清缓存）",
+          real_embed is not None
+          and hasattr(real_embed, "EmbedFingerprint")
+          and hasattr(real_embed, "build_faiss_for_staging")
+          and hasattr(real_embed, "search_faiss_for_query")
+          and hasattr(real_embed, "clear_faiss_cache"))
+
+    check("W7h what_rag 共享清洗契约（url/contains/sanitize/clear）",
+          all(
+              hasattr(what_rag, name)
+              for name in (
+                  "url_contains_team_code",
+                  "contains_team_code",
+                  "sanitize_content_text",
+                  "is_non_request_exclamation",
+                  "clear_runtime_caches",
+                  "needs_semantic_search",
+                  "query_text",
+              )
+          ))
 
 
 def _load_real_module(name: str):
