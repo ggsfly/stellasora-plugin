@@ -4,7 +4,7 @@
     "platform": "bilibili",
     "author_uid": "12716510",
     "author_name": "铃儿的猫猫球",
-    "note": "B 站动态一图流攻略，经作者授权转载。运行时只按 opus_id 取详情，不扫列表；清单维护见 tools/bili_update.py。"
+    "note": "B 站动态一图流攻略。运行时只按 opus_id 取详情，不扫列表；清单维护见 tools/bili_update.py。"
   },
   "official_source": {
     "url": "https://www.gamekee.com/stellasora/second/211502",

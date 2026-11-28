@@ -4,7 +4,7 @@
 
 MaiBot 的星塔旅人（Stella Sora）攻略与排行榜插件。QQ 群里中文提问，机器人返回
 [GameKee 星塔旅人 wiki](https://www.gamekee.com/stellasora)「一图流攻略」原图
-（@星塔攻略组授权转载）；`/st_bb`・`/st_fe` 渲染当期国服排行榜图片；开启
+（@星塔攻略组）；`/st_bb`・`/st_fe` 渲染当期国服排行榜图片；开启
 `stellasora_what` 后还可按问题返回 GameKee 客观资料文字证据与完整出处。
 
 ## 功能
@@ -22,7 +22,7 @@ MaiBot 的星塔旅人（Stella Sora）攻略与排行榜插件。QQ 群里中�
 | 特性 | 说明 |
 |------|------|
 | **GameKee 中文源** | 六大属性一图流（水/火/光/暗/风/地，24 个角色小节），结构化 API 解析，不爬 SPA 页面 |
-| **猫猫球 B 站源** | B 站 @铃儿的猫猫球 动态一图流（授权转载），按内置清单 opus_id 精确取详情，覆盖 20 条已审核动态 |
+| **猫猫球 B 站源** | B 站 @铃儿的猫猫球 动态一图流，按内置清单 opus_id 精确取详情，覆盖 20 条已审核动态 |
 | **攻略来源可选** | `[how] source`：`gamekee`（默认，含队伍码）/ `bili` / `all` 双源同查；WebUI 保存即热切换 |
 | **原尺寸 WebP** | GameKee 走 CDN webp 转换（同尺寸约 1/9 体积，`prefer_webp` 可关）；猫猫球原图本地压 webp（约 1/5.7）；多图按原顺序全发 |
 | **队伍码随图** | GameKee 源查攻略即发图也同时发该属性页的队伍码（页级公共编成码段；页无码时静默跳过） |
@@ -80,7 +80,7 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 
 ```toml
 [plugin]
-config_version = "1.4.2"
+config_version = "1.5.0"
 
 [access_control]
 mode = "off"          # off / whitelist / blacklist
@@ -99,6 +99,10 @@ prefer_webp = true        # 攻略图 CDN webp 转换；关闭发原 PNG（约 2
 [how]
 source = "gamekee"    # gamekee=GameKee（含队伍码）/ bili=猫猫球 B站 / all=双源同查
 
+[what]
+enabled = false          # 开启后 stellasora_what 才进 planner 工具清单
+stale_warn_hours = 168   # 资料库超过此时长只在答复里提示「资料可能过时」，不自动更新
+
 [overrides.aliases]
 # 中文别名 → 索引角色名（如 春科→科洛妮丝新春、土→地）
 ```
@@ -112,7 +116,7 @@ source = "gamekee"    # gamekee=GameKee（含队伍码）/ bili=猫猫球 B站 /
 permission = ["qq:你的QQ号"]  # /st_update 仅操作员可触发
 ```
 
-### 代理（1.5.1 起）
+### 代理
 
 榜单与攻略源的代理是**分开**的：
 
@@ -120,12 +124,6 @@ permission = ["qq:你的QQ号"]  # /st_update 仅操作员可触发
 - GameKee 与 B 站攻略源不受该设置影响，仍按环境变量代理链（无则直连）。
 
 ### 资料查询（`stellasora_what`，默认关闭）
-
-```toml
-[what]
-enabled = false          # 开启后 stellasora_what 才进 planner 工具清单
-stale_warn_hours = 168   # 资料库超过此时长只在答复里提示「资料可能过时」，不自动更新
-```
 
 开启步骤：WebUI 打开 `[what] enabled`（保存即热切换组件，无需重启）→ 操作员执行一次
 `/st_update` 建库。之后**只按这个命令更新**；开启开关或提问都不会自行建库。若已有可用旧库，
@@ -166,7 +164,7 @@ stale_warn_hours = 168   # 资料库超过此时长只在答复里提示「资�
 | `<MaiBot>/temp/plugins/ggsfly.stellasora-plugin/cache/gamekee_images/` | GameKee 攻略图缓存（SHA-256 文件名，7 天/128MiB 回收） |
 | `<MaiBot>/temp/plugins/ggsfly.stellasora-plugin/cache/bili_guides/` | 猫猫球攻略图缓存（`<opus_id>/*.webp` + meta.json；**无 TTL/无淘汰**，卸载不清理） |
 
-猫猫球缓存位于宿主 `runtime_dir`（常见为 `temp/plugins/...`）。清空临时目录或重装插件后缓存自然丢失，下次查询重新抓取并压缩——这是有意为之：攻略图是授权转载的静态内容，长期缓存省流量，临时目录本身就不承诺持久。
+猫猫球缓存位于宿主 `runtime_dir`（常见为 `temp/plugins/...`）。清空临时目录或重装插件后缓存自然丢失，下次查询重新抓取并压缩——这是有意为之：攻略图是静态内容，长期缓存省流量，临时目录本身就不承诺持久。
 
 攻略清单随包发放于 `assets/bili_guides/manifest.json`（42 个官方角色 + 20 条已审核动态）。新增动态需人工确认后改清单并提交，维护脚本 `tools/bili_update.py` 只出候选报告（不下载图、不改清单、不自动推送）：
 
@@ -184,4 +182,4 @@ F:/MaiBot/.venv/Scripts/python.exe tests/test_all.py G U V     # 指定节
 
 ## 许可
 
-GPL-3.0-or-later。攻略图版权归 @星塔攻略组（GameKee 转载）与 @铃儿的猫猫球（B 站），均经授权转载。
+GPL-3.0-or-later。攻略图版权归 @星塔攻略组（GameKee）与 @铃儿的猫猫球（B 站）所有。
