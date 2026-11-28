@@ -14,12 +14,12 @@
 
 - **攻略查询（HOW）**：移除对不存在的 `stop` 工具的文案指引，保留原有停轮语义（直发成功/未找到提示均以 `stop_after_execution` 结束本轮）。
 - **能力声明与运行边界**：按顶层平台作用域契约对齐 SDK/Host 兼容基线，补齐 `component.enable`/`component.disable`/`llm.embed` 能力声明，`[what]` 开关可经组件能力热切换而不重启。
-- **依赖清单与降级规则**：随包依赖拆成必装 `requirements.txt` 与可选 `requirements-vector.txt`（`pip install -r requirements.txt` 不会顺带装向量依赖）；缺 `numpy`/`faiss-cpu`（或无可用 embed 模型）时显式降级 `lexical_only` 并报告 `numpy_unavailable`/`faiss_unavailable`，词面检索与硬护栏不受影响。
+- **环境复用与向量降级**：直接复用 MaiBot 1.4.8+ 宿主内置环境（不额外携带 `requirements*.txt`）；缺可选 `numpy`/`faiss-cpu`（或无可用 embed 模型）时显式降级 `lexical_only` 并报告 `numpy_unavailable`/`faiss_unavailable`，词面检索与硬护栏不受影响。
 - **建库取消竞态**：资料同步流水线改用 `asyncio.shield` 等待，外层取消不再把 `CancelledError` 注入正在写盘的工人；租约仅在 `acquired` 为真时由 `finally` 释放，且 acquire 后 / prepare 后各追加一次取消检查，做到取消时既不提前释放也不泄漏。
 - **队伍码与泄码防护**：清洗逻辑改为 `what_rag` 的共享实现（`contains_team_code` / `url_contains_team_code` / `sanitize_content_text`），逐行丢弃含 36 位编成码（含 URL query/path 解码后）或 `队伍码：` 的行，插件侧只做转发，不再维护第二份正则与词表。
 - **事件循环**：`on_load` 的建目录/读状态/捡索引快照收拢进 `_init_storage_sync()` 经 `to_thread` 执行；榜单目录改为纯路径拼接 `_lb_data_dir()`，`mkdir` 只发生在初始化与写盘线程；卸载时在线程池里清理 `what_rag`/`what_embed` 的运行时缓存。
 - **单次查询开库次数**：预检与查询各自在 `to_thread` 内开关只读连接，跨 `await` 只携带 `expected_generation` 做代际校验（切代即丢弃旧代 FAISS 命中并标 `generation_switched`），语义查询路径由 3 次开库降为 2 次。
-- **测试**：`tests/test_what_runtime.py` 迁移到生产 v2 契约（`what_query.needs_semantic_search`/`query_text`、库侧租约 API、`requirements.txt` 与兼容范围断言、真实快照走 `what_rag._extract_fields_and_levels` + `what_query.run_query`）。
+- **测试**：`tests/test_what_runtime.py` 迁移到生产 v2 契约（`what_query.needs_semantic_search`/`query_text`、库侧租约 API、宿主环境复用与兼容范围断言、真实快照走 `what_rag._extract_fields_and_levels` + `what_query.run_query`）。
 
 ## [1.5.2] - 2026-11-23
 

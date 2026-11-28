@@ -7,7 +7,7 @@
 
 覆盖：
   W0 声明       —— 工具元数据（单参数 query、默认关闭、platforms=qq、visibility=visible、单轮互斥描述）、
-                   [what] 配置默认值、manifest 版本/兼容范围/能力声明与 requirements.txt
+                   [what] 配置默认值、manifest 版本/兼容范围/能力声明与宿主环境复用
   W1 默认关闭   —— 执行层拦截、Hook 只剔 what（how 保留）、非QQ/名单双剔、零发送
   W2 热切换     —— on_load / on_config_update 同步 component.enable/disable（不受
                    how.source 提前 return 影响）、关闭时取消在飞同步
@@ -499,33 +499,16 @@ async def section_declaration(runtime: FakeRuntime) -> None:
           manifest["host_application"] == {"min_version": "1.4.8", "max_version": "1.4.99"}
           and manifest["sdk"] == {"min_version": "2.23.0", "max_version": "2.23.99"},
           f"host={manifest['host_application']} sdk={manifest['sdk']}")
-    req_path = ROOT / "requirements.txt"
-    req_text = req_path.read_text(encoding="utf-8") if req_path.is_file() else ""
-    # 只统计「未被注释掉」的声明行，避免注释里的包名让断言假通过
-    req_declared = [
-        line.split("#", 1)[0].strip()
-        for line in req_text.splitlines()
-        if line.split("#", 1)[0].strip()
-    ]
-    vec_path = ROOT / "requirements-vector.txt"
-    vec_text = vec_path.read_text(encoding="utf-8") if vec_path.is_file() else ""
-    vec_declared = [
-        line.split("#", 1)[0].strip()
-        for line in vec_text.splitlines()
-        if line.split("#", 1)[0].strip()
-    ]
-    check("W0m requirements.txt 只含必装依赖，可选向量依赖拆到 requirements-vector.txt",
-          req_path.is_file()
-          and all(any(name in item for item in req_declared)
-                  for name in ("pillow", "jieba", "rapidfuzz", "pypinyin"))
-          and not any("numpy" in item or "faiss" in item for item in req_declared)
-          and vec_path.is_file()
-          and any("numpy" in item for item in vec_declared)
-          and any("faiss-cpu" in item for item in vec_declared)
-          and "lexical_only" in vec_text
-          and "numpy_unavailable" in vec_text
-          and "faiss_unavailable" in vec_text,
-          f"req={req_declared} vec={vec_declared}")
+    # 做法 B：复用 MaiBot 1.4.8+ 宿主内置环境，插件不携带独立依赖清单；
+    # manifest 的 dependencies 保持空数组（不向外声明额外依赖）。
+    stray_reqs = sorted(
+        p.name for p in ROOT.glob("requirements*.txt")
+        if p.name in ("requirements.txt", "requirements-vector.txt")
+    )
+    check("W0m 复用宿主内置环境：不带 requirements*.txt，manifest dependencies 为空",
+          stray_reqs == []
+          and manifest.get("dependencies") == [],
+          f"stray={stray_reqs} dependencies={manifest.get('dependencies')}")
 
 
 async def section_default_off(runtime: FakeRuntime) -> None:

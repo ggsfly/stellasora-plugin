@@ -34,7 +34,7 @@ MaiBot 的星塔旅人（Stella Sora）攻略与排行榜插件。QQ 群里中�
 | **攻略图永久缓存** | 猫猫球 webp 落 `runtime_dir/cache/bili_guides/<opus_id>/`，无 TTL/无淘汰，二次查询零网络 |
 | **失败即暴露** | 索引不可用/图片下载失败/未收录角色均有明确用户提示，不静默降级；未收录与加载失败分开提示 |
 | **权限控制** | 群聊/私聊黑白名单；planner 工具清单 Hook 前置剔除（未授权零 token）；仅 QQ 平台 |
-| **依赖随包声明** | 插件根目录 `requirements.txt` 只含必装（`pillow` / `jieba` / `rapidfuzz` / `pypinyin`），可选向量依赖单独放在 `requirements-vector.txt`（`numpy` / `faiss-cpu`）；宿主 venv 已有同名包时直接复用 |
+| **复用宿主内置环境** | 所用运行时包（`pillow` / `jieba` / `rapidfuzz` / `pypinyin` 及可选 `numpy` / `faiss-cpu`）均已包含在 MaiBot 1.4.8+ 宿主环境中，插件自身无需额外依赖清单；极简环境缺向量库时自动降级词面检索 |
 
 ## 安装
 
@@ -47,13 +47,11 @@ MaiBot WebUI → 插件市场 → 搜索"星塔旅人" → 安装
 ```bash
 cd MaiBot/plugins
 git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plugin
-pip install -r ggsfly_stellasora-plugin/requirements.txt          # 必装依赖
-pip install -r ggsfly_stellasora-plugin/requirements-vector.txt   # 可选：WHAT 本地向量混合检索
 ```
 
-`requirements.txt` 只含必装依赖，`pip install -r` 不会顺带强装向量依赖；需要 Stage 3
-本地向量混合检索时再执行第二条命令（同时需宿主配置了可用的 embed 模型）。缺任一可选包
-只会让检索降级为 `lexical_only`（回执标 `numpy_unavailable`/`faiss_unavailable`），
+插件只使用 MaiBot 1.4.8+ 宿主环境里已有的运行时包，**开箱即用，无需额外
+`pip install`**（也不随包携带 `requirements*.txt`）。极简环境若缺 `numpy`/`faiss-cpu`，
+资料查询只会显式降级为 `lexical_only`（回执标 `numpy_unavailable`/`faiss_unavailable`），
 词面检索与全部确定性硬护栏不受影响。
 
 重启 MaiBot 后插件自动加载。**无需数据初始化**——攻略索引在首次查询时自动拉取，
@@ -72,9 +70,9 @@ pip install -r ggsfly_stellasora-plugin/requirements-vector.txt   # 可选：WHA
   `bili` 查询会明确报错而不是降级发原图
 - manifest capabilities（七项）：`send.text` / `send.forward` / `render.html2png` /
   `chat.get_all_streams` / `component.enable` / `component.disable` / `llm.embed`
-- 资料查询可选启用向量检索：装 `requirements-vector.txt`（`numpy` + `faiss-cpu`）且宿主
-  模型配置里有 embed 模型时走混合检索，否则自动降级为词面检索（回执标 `lexical_only` 与
-  `numpy_unavailable`/`faiss_unavailable`/`embed_unavailable` 降级原因）
+- 资料查询可选启用向量检索：宿主环境具备 `numpy` + `faiss-cpu`，且宿主模型配置里有可用
+  embed 模型时走混合检索；否则显式降级为词面检索 `lexical_only`，并在回执报告
+  `numpy_unavailable`/`faiss_unavailable`/`embed_unavailable` 降级原因
 
 ## 配置
 
