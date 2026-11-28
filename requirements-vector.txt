@@ -1,0 +1,12 @@
+# 星塔旅人插件可选依赖（WHAT Stage 3 本地向量混合检索）
+#
+# 非必装：这两项只用于建库时为检索块计算向量、以及查询时的 FAISS 余弦召回。
+# 缺失任一包时系统显式降级为 lexical_only，并在工具回执里报告
+# numpy_unavailable / faiss_unavailable —— 词面检索（FTS5）与全部确定性硬护栏
+# 不受影响，也绝不静默假装是混合检索。
+#
+# 安装：pip install -r requirements-vector.txt
+# 前置：需同时配置宿主可用的 embed 模型（manifest capabilities 的 llm.embed）。
+
+numpy>=2.2.6
+faiss-cpu>=1.11.0
