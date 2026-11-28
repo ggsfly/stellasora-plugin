@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "special_pages": {
+    "pool_table_cid": 712509,
+    "cv_table_cid": 727328,
+    "heart_key_cid": 726575,
+    "char_material_cid": 725257,
+    "sigil_material_cid": 726203,
+    "newbie_guide_cid": 705622,
+    "emoji_collection_cid": 719780,
+    "how_guide_cids": [714580, 715868, 715966, 715957, 715960, 715965]
+  },
+  "entity_merges": [
+    {
+      "canonical_content_id": 728992,
+      "canonical_name": "尘沙(源初)",
+      "merged_content_ids": [724786],
+      "aliases": ["艾琳娜", "源初尘沙", "尘沙（源初）", "艾琳娜（尘沙源初）"]
+    }
+  ],
+  "default_role_targets": {
+    "魔王": {
+      "target_content_id": 715262,
+      "scope": "role_default",
+      "aliases": ["魔王", "魔王酱", "女魔王", "魔王(女)", "魔王（女）"]
+    },
+    "男魔王": {
+      "target_content_id": 715266,
+      "scope": "role_default",
+      "aliases": ["男魔王", "魔王君", "魔王(男)", "魔王（男）"]
+    }
+  },
+  "sibling_groups": [
+    {
+      "base_name": "尘沙",
+      "trigger_content_id": 700279,
+      "member_content_ids": [700279, 728992],
+      "exclude_if_keywords": ["原版", "普通", "源初", "艾琳娜"],
+      "note": "裸称尘沙并列原版尘沙与尘沙(源初)，不擅自二选一"
+    }
+  ],
+  "npc_traveler_links": [
+    {
+      "npc_content_id": 715279,
+      "traveler_content_id": 713800,
+      "note": "薇洛在NPC/卫星图鉴中为「薇洛」，已实装旅人形态为「薇洛(盛夏)」"
+    }
+  ],
+  "topic_collections": [
+    {
+      "topic_id": "official_comics",
+      "title": "星塔旅人官方漫画",
+      "triggers": ["官方漫画", "星塔旅人漫画", "星塔漫画", "看漫画", "漫画板块"],
+      "primary_entries": [
+        {"entry_id": 212819, "name": "星塔巡游"},
+        {"entry_id": 216894, "name": "诺瓦涂鸦"}
+      ],
+      "secondary_content_ids": [698924],
+      "note": "GameKee 游戏鉴赏区「星塔巡游」与「诺瓦涂鸦」为漫画板块，「加载漫画」作补充"
+    },
+    {
+      "topic_id": "emoji_pack",
+      "title": "众筹表情包（二创）",
+      "triggers": ["表情包", "哈基米表情包", "圆圆捏捏"],
+      "content_id": 719780,
+      "topic_aliases": {
+        "魔王酱": "魔魔王",
+        "魔王": "魔魔王"
+      }
+    },
+    {
+      "topic_id": "char_materials",
+      "title": "角色养成材料类型表",
+      "triggers": ["角色材料", "角色养成材料", "角色突破材料", "角色升阶材料", "角色升级材料"],
+      "content_id": 725257
+    },
+    {
+      "topic_id": "sigil_materials",
+      "title": "秘纹养成材料类型表",
+      "triggers": ["秘纹材料", "秘纹养成材料", "秘纹突破材料", "秘纹升阶材料", "专武材料"],
+      "content_id": 726203
+    }
+  ],
+  "external_tools": [
+    {
+      "content_id": 728768,
+      "name": "诺瓦剧情手记: 剧情顺序整理",
+      "purpose": "剧情顺序整理（看剧情）",
+      "keywords": ["剧情", "剧情顺序", "看剧情", "主线顺序"]
+    },
+    {
+      "content_id": 723255,
+      "name": "星塔旅人剧情档案站",
+      "purpose": "剧情文本档案馆（看剧情）",
+      "keywords": ["剧情", "剧情档案", "剧情文本", "看剧情"]
+    },
+    {
+      "content_id": 702541,
+      "name": "HeartLibrary",
+      "purpose": "全角色心链对话整理与导出（看心链，非心钥）",
+      "keywords": ["心链", "心链对话", "HeartLibrary"]
+    },
+    {
+      "content_id": 698913,
+      "name": "备用网站",
+      "purpose": "立绘压缩包与游戏图片/OP/ED资源下载",
+      "keywords": ["立绘下载", "压缩包", "游戏图片", "解包", "资源下载", "立绘资源", "cg下载"]
+    }
+  ],
+  "concept_glossary": [
+    {"alias": "大招", "canonical": "绝招", "relation": "exact", "note": "玩家常称大招/Q/R对应游戏内「绝招」"},
+    {"alias": "Q", "canonical": "绝招", "relation": "exact", "note": "玩家常称大招/Q/R对应游戏内「绝招」"},
+    {"alias": "R", "canonical": "绝招", "relation": "exact", "note": "玩家常称大招/Q/R对应游戏内「绝招」"},
+    {"alias": "E", "canonical": "主控技/援护技", "relation": "exact", "note": "战技/E对应游戏内「主控技」或「援护技」"},
+    {"alias": "战技", "canonical": "主控技/援护技", "relation": "exact", "note": "战技/E对应游戏内「主控技」或「援护技」"},
+    {"alias": "命座", "canonical": "天赋", "relation": "exact", "note": "玩家称N命/命座/星魂对应官方「第N天赋」"},
+    {"alias": "星魂", "canonical": "天赋", "relation": "exact", "note": "玩家称N命/命座/星魂对应官方「第N天赋」"},
+    {"alias": "专武", "canonical": "卡池配套秘纹", "relation": "exact", "note": "星塔旅人无「专武」字段，玩家所称专武即712509卡池与角色配套UP的秘纹"},
+    {"alias": "体力", "canonical": "干劲", "relation": "exact", "note": "体力/理智对应游戏内「干劲」"},
+    {"alias": "理智", "canonical": "干劲", "relation": "exact", "note": "体力/理智对应游戏内「干劲」"},
+    {"alias": "前台角色", "canonical": "主控", "relation": "exact", "note": "前台对应「主控」站位"},
+    {"alias": "前台", "canonical": "主控", "relation": "exact", "note": "前台对应「主控」站位"},
+    {"alias": "后台角色", "canonical": "援护", "relation": "exact", "note": "后台对应「援护」站位"},
+    {"alias": "后台", "canonical": "援护", "relation": "exact", "note": "后台对应「援护」站位"},
+    {"alias": "原石", "canonical": "星之砂", "relation": "exact", "note": "抽卡货币「星之砂」的常见外游类比"},
+    {"alias": "圣遗物", "canonical": "纹章", "relation": "analogy_only", "note": "圣遗物仅可类比游戏内「纹章」（不可连作「秘纹」；当前百科暂缺纹章图鉴）"}
+  ],
+  "leaderboard_commands": {
+    "联合讨伐": "/st_bb",
+    "讨伐": "/st_bb",
+    "终焉绝响": "/st_fe",
+    "终焉": "/st_fe"
+  },
+  "community_noise_cids": [704839, 710517, 710757, 711144, 717039, 722118, 724366, 730169, 730256],
+  "community_noise_types": [17]
+}

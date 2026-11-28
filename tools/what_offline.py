@@ -21,14 +21,14 @@ ID 不符/多余详情），未建库未发布；4 发布切换失败，原文�
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -61,7 +61,7 @@ def _walk_tree(payload: Any) -> List[Dict[str, Any]]:
     def walk(nodes: Any, path: str) -> None:
         if not isinstance(nodes, list):
             return
-        for node in nodes:
+        for idx, node in enumerate(nodes):
             if not isinstance(node, dict):
                 continue
             name = node.get("name") or ""
@@ -70,10 +70,16 @@ def _walk_tree(payload: Any) -> List[Dict[str, Any]]:
             out.append(
                 {
                     "node_id": node.get("id"),
+                    "parent_id": node.get("pid"),
                     "name": name,
                     "path": here,
                     "parent_path": path,
                     "content_id": int(cid) if cid else None,
+                    "entry_type": node.get("type"),
+                    "icon": node.get("icon"),
+                    "icon_small": node.get("icon_small"),
+                    "link_url": node.get("link") or node.get("jump_url"),
+                    "sort_order": node.get("sort") if node.get("sort") is not None else idx,
                 }
             )
             walk(node.get("child") or [], here)
@@ -114,7 +120,7 @@ def parse_snapshot(
     detail_dir = snapshot / "raw" / "detail"
 
     manifest_errors: List[Dict[str, Any]] = []
-    seen: set = set()
+    seen: Set[int] = set()
     duplicates: List[int] = []
     for cid in targets:
         if cid in seen:
@@ -152,18 +158,23 @@ def parse_snapshot(
     if id_mismatch:
         manifest_errors.append({"code": "content_id_mismatch", "items": id_mismatch})
 
-    entries: List[Tuple[Any, ...]] = []
-    for row in meta["tree_rows"]:
+    entries: List[Dict[str, Any]] = []
+    for idx, row in enumerate(meta["tree_rows"]):
         if not row["node_id"]:
             continue
         entries.append(
-            (
-                int(row["node_id"]),
-                None,
-                row["name"],
-                row["path"],
-                row["content_id"],
-            )
+            {
+                "entry_id": int(row["node_id"]),
+                "parent_id": row.get("parent_id"),
+                "title": row["name"],
+                "path": row["path"],
+                "content_id": row["content_id"],
+                "entry_type": row.get("entry_type"),
+                "icon": row.get("icon"),
+                "icon_small": row.get("icon_small"),
+                "link_url": row.get("link_url"),
+                "sort_order": row.get("sort_order") if row.get("sort_order") is not None else idx,
+            }
         )
 
     extras = _extra_detail_files(detail_dir, set(targets))
@@ -184,7 +195,7 @@ def parse_snapshot(
     return articles, entries, report
 
 
-def _extra_detail_files(detail_dir: Path, targets: set) -> List[int]:
+def _extra_detail_files(detail_dir: Path, targets: Set[int]) -> List[int]:
     if not detail_dir.exists():
         return []
     out = []
@@ -241,7 +252,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "snapshot": str(snapshot),
         "targets": report["targets"],
         "parsed": report["parsed"],
-        "schema": "what-1",
+        "schema": f"what-{what_db.SCHEMA_VERSION}",
         "seg_separator": "U+0001",
     }
     # 先把所有解析/写库异常挡在发布之前

@@ -24,10 +24,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
+from html.parser import HTMLParser
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, urlsplit
 import hashlib
 import json
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # ---------------------------------------------------------------- 状态与角色枚举
 
@@ -154,16 +157,6 @@ def stat_field_key(label: str) -> str:
     return f"stat.{label}"
 
 
-_SCOPE_BY_CATEGORY = {
-    "攻略区": "wiki",
-    "剧情区": "wiki",
-    "旅人图鉴": "wiki",
-    "秘纹图鉴": "wiki",
-    "怪物图鉴": "wiki",
-    "NPC": "wiki",
-    "游戏鉴赏": "gallery",
-}
-
 # 目录第一段是**真实顶层分区**（实测 9 个）。第二段有的只是页面 UI 提示
 # （250 篇怪物页的「建议使用PC端或手机横屏查看」），不能当分类。
 # 顶层原名 → 展示用类别名（保留 tree_path 原值作证据）。
@@ -198,7 +191,6 @@ def _category_from_tree(tree_path: Optional[str]) -> Optional[str]:
     return None
 
 _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
-_SIZE_RE = re.compile(r"/w_(\d+)/h_(\d+)/")
 
 # `content_live_2d` 是"装着 JSON 的字符串"，指针必须经过 `:parsed` 才走得通
 _EMBEDDED_LIVE2D = "/content_live_2d:parsed"
@@ -282,6 +274,46 @@ class BlockLoc:
 
 
 @dataclass(slots=True)
+class LinkRef:
+    """正文、表格单元格及外站播放器嵌入中的结构化链接。"""
+
+    source_path: str
+    link_kind: str              # internal_article | internal_section | bilibili_video | external
+    anchor_text: str
+    url: str
+    raw_url: str = ""
+    target_cid: Optional[int] = None
+    target_entry_id: Optional[int] = None
+    table_row: Optional[int] = None
+    table_col: Optional[int] = None
+    heading: str = ""
+
+
+@dataclass(slots=True)
+class PoolPairRecord:
+    """712509《角色卡池一览》的结构化角色-配套秘纹记录。"""
+
+    character_name: str
+    sigil_name: str
+    raw_period: str
+    start_date: Optional[str]
+    end_date: Optional[str]
+    is_rerun: bool
+    source_path: str
+    section_label: str = ""
+
+
+@dataclass(slots=True)
+class CvRecord:
+    """727328《各角色配音人员表》的结构化 CV 记录。"""
+
+    role_name: str
+    cv_zh: Optional[str]
+    cv_ja: Optional[str]
+    source_path: str
+
+
+@dataclass(slots=True)
 class ParsedArticle:
     content_id: int
     title: str                      # detail.title 原值（可能为空串）
@@ -308,6 +340,9 @@ class ParsedArticle:
     facts: List[Fact] = field(default_factory=list)
     media: List[MediaRef] = field(default_factory=list)
     terms: List[Term] = field(default_factory=list)
+    links: List[LinkRef] = field(default_factory=list)
+    pool_pairs: List[PoolPairRecord] = field(default_factory=list)
+    cv_rows: List[CvRecord] = field(default_factory=list)
     levels: List[int] = field(default_factory=list)
     stat_labels: List[str] = field(default_factory=list)
     blocks: List[BlockLoc] = field(default_factory=list)
@@ -398,19 +433,129 @@ def _url_class(url: str) -> str:
 # ---------------------------------------------------------------- 解析主体
 
 
+_URL_STRIP_RE = re.compile(r"https?://\S+")
+_TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{36}={0,2}")
+_BVID_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
+_GAMEKEE_ARTICLE_URL_RE = re.compile(r"gamekee\.com/stellasora/(\d+)\.html", re.I)
+_GAMEKEE_SECOND_URL_RE = re.compile(r"gamekee\.com/stellasora/second/(\d+)", re.I)
+
+
+def _contains_team_code(text: str) -> bool:
+    if not text:
+        return False
+    if "队伍码" in text:
+        return True
+    no_urls = _URL_STRIP_RE.sub(" ", text)
+    return bool(_TEAM_CODE_RE.search(no_urls))
+
+
+class _IframeSrcParser(HTMLParser):
+    """只解析 iframe 标签的 src 属性，绝不执行 HTML。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.iframe_src: str = ""
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if tag.lower() == "iframe" and not self.iframe_src:
+            for k, v in attrs:
+                if k.lower() == "src" and isinstance(v, str):
+                    self.iframe_src = v.strip()
+                    break
+
+
+def _extract_iframe_src(html_text: str) -> str:
+    """从 HTML 片段里取第一个 iframe 的 src。
+
+    Python 3 的 `HTMLParser` 对畸形 HTML 容错（只做词法扫描，不校验嵌套），因此这里
+    不吞异常：入参不是字符串或为空才返回空串，真正的解析异常照常上抛。
+    """
+    if not isinstance(html_text, str) or not html_text:
+        return ""
+    parser = _IframeSrcParser()
+    parser.feed(html_text)
+    parser.close()
+    return parser.iframe_src
+
+
+def normalize_bilibili_embed_url(raw_src: str) -> Optional[str]:
+    """白名单解析 player.bilibili.com URL → 标准 HTTPS 播放页链接；非白名单或参数非法返回 None。"""
+    src = (raw_src or "").strip()
+    if not src:
+        return None
+    if src.startswith("//"):
+        src = "https:" + src
+    try:
+        parsed = urlsplit(src)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if host != "player.bilibili.com":
+        return None
+    if not (parsed.path or "").startswith("/player.html"):
+        return None
+    qs = parse_qs(parsed.query)
+    bvid_list = qs.get("bvid") or []
+    aid_list = qs.get("aid") or []
+    p_list = qs.get("p") or []
+
+    page_suffix = ""
+    if p_list:
+        p_raw = p_list[0].strip()
+        if not p_raw.isdigit() or int(p_raw) < 1:
+            return None
+        if int(p_raw) > 1:
+            page_suffix = f"?p={int(p_raw)}"
+
+    if bvid_list:
+        bvid = bvid_list[0].strip()
+        if _BVID_RE.match(bvid):
+            return f"https://www.bilibili.com/video/{bvid}{page_suffix}"
+        return None
+    if aid_list:
+        aid = aid_list[0].strip()
+        if aid.isdigit() and int(aid) > 0:
+            return f"https://www.bilibili.com/video/av{int(aid)}{page_suffix}"
+    return None
+
+
+def _normalize_http_url(raw_url: Any) -> Optional[str]:
+    if not isinstance(raw_url, str):
+        return None
+    url = raw_url.strip()
+    if not url:
+        return None
+    if url.startswith("//"):
+        url = "https:" + url
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return url
+
+
 class _Ctx:
-    """一次解析的累积状态（标题栈、序号计数）。"""
+    """一次解析的累积状态（标题栈、序号计数、队伍码隔离与表格坐标）。"""
 
     def __init__(self, art: ParsedArticle) -> None:
         self.art = art
         self.headings: List[str] = []
         self.fact_seq: Dict[Tuple[str, str], int] = {}
+        self.used_ordinals: Dict[Tuple[str, str], Set[int]] = {}
         self.struct_errors = 0
         # 文章头图/署名区：首个章节标题、分隔线或结构化块之前的区域。
         # 这个区域里的独立图片实测是署名横幅（728502 的 710×189），结构不足以判成正文图。
         self.preamble_open = True
         # 正在解析「嵌套在其它字段里的块」的层数：此时只收文本与媒体，不登记事实
         self.nested_depth = 0
+        # how 攻略页尾部的「队伍码」区域：只归 how，what 投影层不收取其正文、事实或链接
+        self.in_team_code_zone = False
+        self.table_row: Optional[int] = None
+        self.table_col: Optional[int] = None
 
     def heading(self) -> str:
         return " / ".join(h for h in self.headings if h)
@@ -419,8 +564,10 @@ class _Ctx:
         self.art.notes.append(Note(code, path, detail))
 
     def add_chunk(self, path: str, body: str, block_kind: str) -> None:
+        if self.in_team_code_zone:
+            return
         body = body.strip()
-        if not body:
+        if not body or _contains_team_code(body):
             return
         self.art.chunks.append(Chunk(path, self.heading(), body, block_kind))
 
@@ -432,7 +579,10 @@ class _Ctx:
         *,
         qualifier: str = "",
         extra: Optional[Dict[str, Any]] = None,
+        ordinal_override: Optional[int] = None,
     ) -> None:
+        if self.in_team_code_zone:
+            return
         value_text = value_text.strip()
         if not value_text:
             return
@@ -440,15 +590,71 @@ class _Ctx:
             # 嵌套块里的事实已在原块登记过；再登记一次会让「语音条数」这类计数翻倍
             return
         key = (field_key, qualifier)
-        self.fact_seq[key] = self.fact_seq.get(key, 0) + 1
+        used = self.used_ordinals.setdefault(key, set())
+        if ordinal_override is not None and ordinal_override > 0 and ordinal_override not in used:
+            ordinal = ordinal_override
+            self.fact_seq[key] = max(self.fact_seq.get(key, 0), ordinal)
+        else:
+            seq = self.fact_seq.get(key, 0) + 1
+            while seq in used:
+                seq += 1
+            self.fact_seq[key] = seq
+            ordinal = seq
+        used.add(ordinal)
         self.art.facts.append(
             Fact(
                 field_key=field_key,
                 qualifier=qualifier,
-                ordinal=self.fact_seq[key],
+                ordinal=ordinal,
                 source_path=path,
                 value_text=value_text,
                 extra=extra or {},
+            )
+        )
+
+    def add_link(
+        self,
+        raw_url: Any,
+        path: str,
+        anchor_text: str = "",
+        *,
+        link_kind: Optional[str] = None,
+        canonical_url: Optional[str] = None,
+    ) -> None:
+        if self.in_team_code_zone:
+            return
+        norm = canonical_url or _normalize_http_url(raw_url)
+        if not norm:
+            return
+        target_cid: Optional[int] = None
+        target_entry_id: Optional[int] = None
+        kind = link_kind
+        if kind is None:
+            m_art = _GAMEKEE_ARTICLE_URL_RE.search(norm)
+            m_sec = _GAMEKEE_SECOND_URL_RE.search(norm)
+            if m_art:
+                kind = "internal_article"
+                target_cid = int(m_art.group(1))
+            elif m_sec:
+                kind = "internal_section"
+                target_entry_id = int(m_sec.group(1))
+            else:
+                kind = "external"
+        anchor = " ".join(str(anchor_text or "").split())
+        if _contains_team_code(anchor):
+            return
+        self.art.links.append(
+            LinkRef(
+                source_path=path,
+                link_kind=kind,
+                anchor_text=anchor,
+                url=norm,
+                raw_url=str(raw_url or "").strip(),
+                target_cid=target_cid,
+                target_entry_id=target_entry_id,
+                table_row=self.table_row,
+                table_col=self.table_col,
+                heading=self.heading(),
             )
         )
 
@@ -572,6 +778,7 @@ def parse_detail(
     if isinstance(doc, list):
         art.schema = SCHEMA_ARRAY
         _parse_array(doc, ctx)
+        _extract_special_tables(doc, art)
     elif isinstance(doc, dict) and doc.get("__tjMeta"):
         art.schema = SCHEMA_TJMETA
         _parse_tjmeta(doc, ctx)
@@ -680,6 +887,13 @@ def _walk_nodes(
 
     if ntype in _HEADER_TYPES:
         text = rich_text(node.get("children")).strip()
+        if ntype == "header1":
+            if "队伍码" in text:
+                ctx.in_team_code_zone = True
+                return
+            ctx.in_team_code_zone = False
+        if ctx.in_team_code_zone:
+            return
         if text:
             ctx.preamble_open = False
             ctx.headings.append(text)
@@ -691,6 +905,9 @@ def _walk_nodes(
             ):
                 _walk_nodes(child, _ptr(_ptr(path, "children"), i), ctx,
                             field_key=field_key, side=side, entry_name=entry_name)
+        return
+
+    if ctx.in_team_code_zone:
         return
 
     if ntype == "illustrated-book":
@@ -805,13 +1022,14 @@ def _walk_nodes(
         url = node.get("src")
         if isinstance(url, str) and url.strip():
             # 实测存在 `<iframe src="//player.bilibili.com/...">` 这种外站嵌入：
-            # 它是嵌入引用，不是 CDN 媒体，登记成 embed 且不当作可发送文件
+            # 它是嵌入引用，不是 CDN 媒体，登记成 embed 且不当作可发送文件；
+            # 若命中白名单 player.bilibili.com，同时规范化成可点播的 B 站链接入 link_ref。
             stripped = url.strip()
             if stripped.lstrip().startswith("<"):
-                m_src = re.search(r'src="([^"]+)"', stripped)
-                target = m_src.group(1) if m_src else ""
-                # source_path 指向**原文 iframe 串**（可回读），url 是从中派生的引用：
-                # 派生关系写进 evidence，避免被当成 GameKee 图片地址使用
+                target = _extract_iframe_src(stripped)
+                if not target:
+                    m_src = re.search(r'src=["\']([^"\']+)["\']', stripped)
+                    target = m_src.group(1).strip() if m_src else ""
                 ctx.add_media(
                     target or stripped, _ptr(path, "src"), 0,
                     kind=KIND_EMBED,
@@ -823,6 +1041,15 @@ def _walk_nodes(
                     status=NEEDS_REVIEW,
                     node_path=path,
                 )
+                bili_url = normalize_bilibili_embed_url(target)
+                if bili_url:
+                    ctx.add_link(
+                        target,
+                        _ptr(path, "src"),
+                        anchor_text=ctx.heading() or ctx.art.display_title or "B站视频",
+                        link_kind="bilibili_video",
+                        canonical_url=bili_url,
+                    )
             else:
                 ctx.add_media(
                     stripped, _ptr(path, "src"), 0,
@@ -850,13 +1077,16 @@ def _walk_nodes(
         text = rich_text(node.get("children")).strip()
         if text:
             ctx.add_chunk(path, text, "link")
+        ctx.add_link(url, path, text)
         return
 
     if ntype == "mention-doc":
         content = node.get("content")
         if isinstance(content, str) and content.strip():
             ctx.add_chunk(path, content, "mention-doc")
-        _count_link(ctx, node.get("url"))
+        url = node.get("url")
+        _count_link(ctx, url)
+        ctx.add_link(url, path, content if isinstance(content, str) else "")
         return
 
     if ntype == "divider":
@@ -916,30 +1146,37 @@ def _walk_table(node: Dict[str, Any], path: str, ctx: _Ctx) -> None:
     evidence 供人工标注。
     """
     rows = node.get("children") or []
-    for ri, row in enumerate(rows):
-        if not isinstance(row, dict):
-            continue
-        cells = row.get("children") or []
-        row_texts: List[str] = []
-        for ci, cell in enumerate(cells):
-            if not isinstance(cell, dict):
+    prev_row, prev_col = ctx.table_row, ctx.table_col
+    try:
+        for ri, row in enumerate(rows):
+            if not isinstance(row, dict):
                 continue
-            children = cell.get("children")
-            text = rich_text(children).strip()
-            cpath = _ptr(_ptr(_ptr(path, "children"), ri), "children")
-            cpath = _ptr(cpath, ci)
-            if text:
-                row_texts.append(text)
-            # 单元格文字由 paragraph 分支自己登记，这里不重复 add_chunk；
-            # 纯图单元格交给 _add_rich_image 的 table-cell 分支标 needs_review
-            _walk_nodes(
-                children, _ptr(cpath, "children"), ctx,
-                field_key="table-cell" if not text else None,
-                side=None,
-                entry_name=text or None,
-            )
-        if row_texts:
-            ctx.add_chunk(_ptr(path, "children"), "\t".join(row_texts), "table-row")
+            rpath = _ptr(_ptr(path, "children"), ri)
+            cells = row.get("children") or []
+            row_texts: List[str] = []
+            for ci, cell in enumerate(cells):
+                if not isinstance(cell, dict):
+                    continue
+                children = cell.get("children")
+                text = rich_text(children).strip()
+                cpath = _ptr(_ptr(rpath, "children"), ci)
+                if text:
+                    row_texts.append(text)
+                ctx.table_row = ri
+                ctx.table_col = ci
+                # 单元格文字由 paragraph 分支自己登记，这里不重复 add_chunk；
+                # 纯图单元格交给 _add_rich_image 的 table-cell 分支标 needs_review
+                _walk_nodes(
+                    children, _ptr(cpath, "children"), ctx,
+                    field_key="table-cell" if not text else None,
+                    side=None,
+                    entry_name=text or None,
+                )
+            if row_texts:
+                ctx.add_chunk(rpath, "\t".join(row_texts), "table-row")
+    finally:
+        ctx.table_row = prev_row
+        ctx.table_col = prev_col
 
 
 def _walk_popover(node: Dict[str, Any], path: str, ctx: _Ctx, *, field_key: Optional[str]) -> None:
@@ -1307,12 +1544,15 @@ def _block_skill(bdata: Dict[str, Any], bpath: str, ctx: _Ctx) -> None:
                     "name": name or None,
                     "block_title": block_title or None,
                     "tab": group,
+                    "slot_index": si + 1,
                 },
+                ordinal_override=si + 1,
             )
         elif name:
             ctx.add_fact(
                 field_key, name, _ptr(epath, "name"),
-                extra={"name": name, "block_title": block_title or None, "tab": group},
+                extra={"name": name, "block_title": block_title or None, "tab": group, "slot_index": si + 1},
+                ordinal_override=si + 1,
             )
         else:
             ctx.note("missing_key", epath, "skill-info 条目既无 desc 也无 name")
@@ -1377,7 +1617,7 @@ def _block_tab(bdata: Dict[str, Any], bpath: str, ctx: _Ctx) -> None:
             if not isinstance(item, dict):
                 ctx.note("bad_page_shape", ipath, "页签媒体项既不是字符串也不是对象")
                 continue
-            for key, kind_hint in (("src", _url_class(tab_type)), ("cover", KIND_IMAGE)):
+            for key, _kind_hint in (("src", _url_class(tab_type)), ("cover", KIND_IMAGE)):
                 url = item.get(key)
                 if not isinstance(url, str) or not url.strip():
                     continue
@@ -1762,6 +2002,204 @@ def _walk_design(
     # `children` 这一层不能省：source_path 必须能按 JSON Pointer 回原文取到节点
     rec(doc.get("children"), _ptr(path, "children"))
     return texts
+
+
+# ---------------------------------------------------------------- 专题表格结构化抽取（712509 卡池 / 727328 CV）
+
+_YEAR_HINT_RE = re.compile(r"(20\d{2})\s*年?")
+_DATE_PART_RE = re.compile(r"^(?:(\d{2,4})\.)?(\d{1,2})\.(\d{1,2})$")
+_CV_ZH_RE = re.compile(r"^(?:中配|中文配音)\s*[:：]\s*(.+)$")
+_CV_JA_RE = re.compile(r"^(?:日配|日文配音)\s*[:：]\s*(.+)$")
+
+
+def _cell_paragraphs(cell: Dict[str, Any]) -> List[str]:
+    """抽取表格单元格内每个非空段落文本（避免人物名与秘纹名粘连）。"""
+    out: List[str] = []
+    for child in cell.get("children") or []:
+        if isinstance(child, dict):
+            text = rich_text(child.get("children") if "children" in child else child).strip()
+        else:
+            text = rich_text(child).strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def parse_pool_period(
+    raw_period: str, *, default_year: Optional[int] = None
+) -> Tuple[Optional[str], Optional[str]]:
+    """解析卡池时间区间字符串，校验合法日期、闰年、跨年与起止先后。
+
+    支持：
+    - `26.11.17-26.12.01` -> ('2026-11-17', '2026-12-01')
+    - `25.12.30-26.1.20`  -> ('2025-12-30', '2026-01-20')
+    - `26.10.6-26.10.27`  -> ('2026-10-06', '2026-10-27')
+    - 缺省年仅在 default_year 已由栏目/表头确认时补齐；非法日期或逆序返回 (None, None)。
+    """
+    raw = (raw_period or "").strip().replace("—", "-").replace("–", "-").replace("~", "-").replace("～", "-")
+    parts = [p.strip() for p in raw.split("-") if p.strip()]
+    if len(parts) != 2:
+        return None, None
+    m1 = _DATE_PART_RE.match(parts[0])
+    m2 = _DATE_PART_RE.match(parts[1])
+    if not m1 or not m2:
+        return None, None
+
+    def _full_year(y_raw: Optional[str], fallback: Optional[int]) -> Optional[int]:
+        if y_raw is None:
+            return fallback
+        y = int(y_raw)
+        if len(y_raw) == 2:
+            return 2000 + y
+        return y if 2000 <= y <= 2100 else None
+
+    y1 = _full_year(m1.group(1), default_year)
+    if y1 is None:
+        return None, None
+    m_start, d_start = int(m1.group(2)), int(m1.group(3))
+
+    y2 = _full_year(m2.group(1), y1 if m2.group(1) is None else None)
+    if y2 is None:
+        return None, None
+    m_end, d_end = int(m2.group(2)), int(m2.group(3))
+    if m2.group(1) is None and (m_end, d_end) < (m_start, d_start):
+        # 显式跨年如 12.30-1.20（同表年份内顺延一年）
+        y2 = y1 + 1
+
+    try:
+        dt_start = date(y1, m_start, d_start)
+        dt_end = date(y2, m_end, d_end)
+    except ValueError:
+        return None, None
+    if dt_end < dt_start:
+        return None, None
+    return dt_start.isoformat(), dt_end.isoformat()
+
+
+def _extract_special_tables(doc: List[Any], art: ParsedArticle) -> None:
+    """从已知结构化表提取精确关系：712509 卡池配套、727328 角色 CV。"""
+    def walk_tables(nodes: Any, path: str, section_label: str, year_hint: Optional[int]) -> None:
+        if not isinstance(nodes, list):
+            return
+        for i, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                continue
+            npath = _ptr(path, i)
+            ntype = node.get("type")
+            if ntype == "flod":
+                ftitle = (node.get("title") or "").strip()
+                m_yr = _YEAR_HINT_RE.search(ftitle)
+                next_year = int(m_yr.group(1)) if m_yr else year_hint
+                walk_tables(node.get("children") or [], _ptr(npath, "children"), ftitle or section_label, next_year)
+            elif ntype == "table":
+                _inspect_table_for_specials(node, npath, art, section_label, year_hint)
+
+    walk_tables(doc, "", "", None)
+
+
+def _inspect_table_for_specials(
+    table_node: Dict[str, Any],
+    tpath: str,
+    art: ParsedArticle,
+    section_label: str,
+    year_hint: Optional[int],
+) -> None:
+    rows = table_node.get("children") or []
+    if len(rows) < 2 or not isinstance(rows[0], dict):
+        return
+    header_cells = [rich_text(c.get("children")).strip() for c in (rows[0].get("children") or []) if isinstance(c, dict)]
+    header_joined = "|".join(header_cells)
+
+    # 1. 712509 卡池表：必须匹配三列表头「卡池图 | 旅人 / 秘纹名 | 卡池时间」，排除两列更新记录表
+    if (
+        len(header_cells) >= 3
+        and "卡池图" in header_cells[0]
+        and ("旅人" in header_cells[1] or "秘纹" in header_cells[1])
+        and "卡池时间" in header_cells[2]
+    ):
+        for ri, row in enumerate(rows[1:], start=1):
+            if not isinstance(row, dict):
+                continue
+            cells = row.get("children") or []
+            if len(cells) < 3:
+                continue
+            rpath = _ptr(_ptr(tpath, "children"), ri)
+            paras = _cell_paragraphs(cells[1]) if isinstance(cells[1], dict) else []
+            period_raw = " ".join(_cell_paragraphs(cells[2])) if isinstance(cells[2], dict) else ""
+            is_rerun = False
+            cleaned: List[str] = []
+            for token in paras:
+                t = token.strip()
+                if t in ("（复刻）", "(复刻)", "复刻"):
+                    is_rerun = True
+                    continue
+                if t.startswith(("（复刻）", "(复刻)")):
+                    is_rerun = True
+                    t = re.sub(r"^[（(]复刻[)）]\s*", "", t).strip()
+                if t:
+                    cleaned.append(t)
+            if len(cleaned) != 2:
+                art.notes.append(
+                    Note("pool_row_unparsed", rpath, f"卡池行旅人/秘纹段落数非 2: {paras!r}")
+                )
+                continue
+            start_d, end_d = parse_pool_period(period_raw, default_year=year_hint)
+            if period_raw and (start_d is None or end_d is None):
+                art.notes.append(
+                    Note("pool_date_unparsed", rpath, f"卡池日期无法精确解析: {period_raw!r}")
+                )
+            art.pool_pairs.append(
+                PoolPairRecord(
+                    character_name=cleaned[0],
+                    sigil_name=cleaned[1],
+                    raw_period=period_raw,
+                    start_date=start_d,
+                    end_date=end_d,
+                    is_rerun=is_rerun,
+                    source_path=rpath,
+                    section_label=section_label,
+                )
+            )
+        return
+
+    # 2. 727328 配音人员表：头图 | 角色名 | 角色cv
+    if (
+        len(header_cells) >= 3
+        and "角色名" in header_cells[1]
+        and "cv" in header_joined.lower()
+    ):
+        for ri, row in enumerate(rows[1:], start=1):
+            if not isinstance(row, dict):
+                continue
+            cells = row.get("children") or []
+            if len(cells) < 3:
+                continue
+            rpath = _ptr(_ptr(tpath, "children"), ri)
+            role_name = "".join(_cell_paragraphs(cells[1])).strip() if isinstance(cells[1], dict) else ""
+            cv_raw = "\n".join(_cell_paragraphs(cells[2])) if isinstance(cells[2], dict) else ""
+            if not role_name or not cv_raw:
+                continue
+            cv_zh: Optional[str] = None
+            cv_ja: Optional[str] = None
+            for line in re.split(r"[\r\n]+", cv_raw):
+                item = line.strip()
+                if not item:
+                    continue
+                m_zh = _CV_ZH_RE.match(item)
+                m_ja = _CV_JA_RE.match(item)
+                if m_zh:
+                    cv_zh = m_zh.group(1).strip()
+                elif m_ja:
+                    cv_ja = m_ja.group(1).strip()
+            if cv_zh or cv_ja:
+                art.cv_rows.append(
+                    CvRecord(
+                        role_name=role_name,
+                        cv_zh=cv_zh,
+                        cv_ja=cv_ja,
+                        source_path=rpath,
+                    )
+                )
 
 
 # ---------------------------------------------------------------- 便捷入口

@@ -19,14 +19,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 import json
 import re
 import sqlite3
 import unicodedata
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from what_db import fts_query
 import what_parse
+
+if TYPE_CHECKING:
+    import what_rag
 
 SENDABLE_KINDS = what_parse.SENDABLE_KINDS
 
@@ -403,7 +406,7 @@ def _multi_entity_note(
     只列**不同实体**；同一实体的多个别名命中不算多候选。
     """
     out = []
-    seen_entities: set = set()
+    seen_entities: Set[int] = set()
     for hit in hits:
         if hit["entity_id"] in seen_entities:
             continue
@@ -885,7 +888,7 @@ def _query_subject_catalog(
     """
     result = QueryResult("article", "ok", "", subject_name=name)
     result.also_named = _multi_entity_note(hits, conn) if len(hits) > 1 else []
-    seen: set = set()
+    seen: Set[int] = set()
     for hit in hits:
         if hit["content_id"] in seen:
             continue
@@ -1062,7 +1065,6 @@ def _finalize_article_result(
 ) -> None:
     """**先复核再截断**：假命中先被剔除，截断只作用在已复核通过的候选上。"""
     verified: List[Candidate] = []
-    title_hits: List[Candidate] = []
     for row in fts_rows:
         body = row["body"]
         if not _verify_body(body, literal, tokens):
@@ -1241,6 +1243,28 @@ def _query_media(
 
 
 # ---------------------------------------------------------------- mode=catalog
+
+
+def query_text(
+    conn: sqlite3.Connection,
+    query: str,
+    **kwargs: Any,
+) -> "what_rag.QueryReport":
+    """Stage 2/3 自然语言混合检索入口（转发至 what_rag.query_text）。"""
+    import what_rag
+
+    return what_rag.query_text(conn, query, **kwargs)
+
+
+def needs_semantic_search(
+    conn: sqlite3.Connection,
+    query: str,
+    **kwargs: Any,
+) -> Tuple[Optional["what_rag.QueryReport"], bool]:
+    """先跑硬护栏与确定性事实；需要进入开放语义检索时才返回 `(None, True)`。"""
+    import what_rag
+
+    return what_rag.needs_semantic_search(conn, query, **kwargs)
 
 
 def _query_catalog(
