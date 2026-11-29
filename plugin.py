@@ -5,6 +5,7 @@ GameKee 中文源（一图流攻略原图直发）+ ssleaderboard 排行榜图�
   - stellasora_what Tool  GameKee 客观资料查询（默认关闭，只返回有出处的文字证据）
   - /st_bb・/st_fe   Command  当期国服 Top100 图片榜单
   - /st_update      Command  强刷两榜 + 探查攻略源（操作员；what 开启时另起一路建库）
+  - /st_status      Command  查看插件版本、配置、攻略/榜单缓存及检索模式状态（操作员）
 
 安全：白名单/黑名单模式可配置（config.toml），群聊按群号、私聊按用户号鉴权；
 仅 QQ 平台（Hook 可见性 + 执行层双闸，未知平台保守拒绝）。
@@ -13,9 +14,10 @@ GameKee 中文源（一图流攻略原图直发）+ ssleaderboard 排行榜图�
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tuple, cast
+from urllib.parse import urlsplit
 import asyncio
 import base64
 import json
@@ -29,6 +31,8 @@ from maibot_sdk.types import HookMode, ToolParamType, ToolParameterInfo
 
 
 MAX_SESSION_CACHE_ENTRIES = 2000  # session 身份缓存硬上界（Hook 前置过滤用），防内存无界增长
+
+_CN_TZ = timezone(timedelta(hours=8))
 
 # 直发成品合并转发卡的节点署名；user_id 留空由适配器回落机器人自身账号
 _FORWARD_NICKNAME = "星塔旅人"
@@ -144,8 +148,9 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.5.0",
-        description="配置版本（1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
+        default="1.6.0",
+        description="配置版本（1.6.0=新增 [what] embedding_enabled 开关；"
+        "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
     )
@@ -245,6 +250,11 @@ class WhatConfig(PluginConfigBase):
         description="资料库时效提示阈值（小时）：已发布代距 last_verified 超过此值只在答复里"
         "提示「资料可能过时」，不触发任何自动更新",
     )
+    embedding_enabled: bool = Field(
+        default=True,
+        description="是否启用向量嵌入（hybrid 混合检索）：开启=建库与开放语义检索时使用宿主 llm.embed + FAISS；"
+        "关闭=仅使用确定性规则与 SQLite FTS5 词面检索（跳过向量化，零 embedding 调用）",
+    )
 
 
 class AliasEntry(PluginConfigBase):
@@ -336,6 +346,9 @@ class StellaSoraPlugin(MaiBotPlugin):
         self._what_update_progress: Dict[str, Any] = {}  # worker 线程写入的最新进度（重复触发时回报）
         self._what_probe_gate: Optional[asyncio.Event] = None  # 短探查优先闸门：探查段结束才放行长批
         self._what_component_state: Optional[bool] = None  # 已同步的组件启用态（None=未知，需重试）
+        self._what_unload_epoch: int = 0  # 仅卸载时自增：在途冷会话鉴权返回后立即中止后续流程
+        self._what_rag_epoch: int = 0  # 卸载/发新代自增代际：在途查询线程不得覆盖已清理的诊断状态
+        self._what_last_rag_status: Optional[Dict[str, Any]] = None  # 最近一次语义检索模式/回退诊断（不含问句）
 
     # ===== 生命周期 =====
 
@@ -385,6 +398,10 @@ class StellaSoraPlugin(MaiBotPlugin):
     def _what_enabled(self) -> bool:
         """资料查询是否开启（默认关闭：零 schema 暴露、零网络、零后台任务）。"""
         return bool(self.config.what.enabled)
+
+    def _what_embedding_enabled(self) -> bool:
+        """资料查询是否启用向量嵌入（关闭后跳过建库与查询侧 embedding，走纯词面）。"""
+        return bool(self.config.what.embedding_enabled)
 
     def _what_root(self) -> Path:
         """资料库根目录（data_dir/what，与 what_library 约定的唯一落盘位置）。"""
@@ -496,6 +513,9 @@ class StellaSoraPlugin(MaiBotPlugin):
         # 未收敛的句柄继续保留追踪（不取消、不提前释放租约），由工作线程退出后自行摘除
         self._what_retiring_futures = {f for f in self._what_retiring_futures if not f.done()}
         self._what_probe_gate = None
+        self._what_unload_epoch += 1
+        self._what_rag_epoch += 1
+        self._what_last_rag_status = None
         self._lb_render_cache = None
         # 清缓存会关 sqlite 连接/释放 FAISS 句柄：放线程池，不占事件循环
         await asyncio.to_thread(self._clear_what_runtime_caches)
@@ -1564,9 +1584,15 @@ class StellaSoraPlugin(MaiBotPlugin):
                 success=False,
                 error="资料查询未启用（[what] enabled=false）",
             )
+        # 在首次 await（冷会话平台鉴权）之前采集代际，覆盖整次调用生命周期
+        unload_epoch = self._what_unload_epoch
+        rag_epoch = self._what_rag_epoch
         if not await self._platform_allowed(**kwargs):
             msg = "该平台暂不支持星塔旅人资料查询。"
             return self._what_result(success=False, error=msg, content=msg)
+        if self._what_unload_epoch != unload_epoch:
+            msg = "插件已卸载，资料查询已中止。"
+            return self._what_result(success=False, error=msg, content=f"状态：unavailable｜说明：{msg}")
         if self._denied(**kwargs):
             msg = "当前聊天不在星塔旅人插件的允许范围内。"
             return self._what_result(success=False, error=msg, content=msg)
@@ -1597,12 +1623,15 @@ class StellaSoraPlugin(MaiBotPlugin):
             if pre_report is not None:
                 return self._what_result(success=True, content=pre_content)
 
-            # 2. 确需进入开放语义检索：按代元信息决定向量化，缺失即显式降级 lexical_only
+            # 2. 确需进入开放语义检索：按配置与代元信息决定向量化，关闭或缺失即显式降级 lexical_only
             dense_candidates: List[Tuple[int, float]] = []
             vec_mode_override: Optional[str] = None
             vec_degraded_override: Optional[str] = None
             expected_generation: Optional[str] = gen_meta["generation"]
-            if gen_meta["faiss_path"] is not None and self.ctx.llm.embed is not None:
+            if not self._what_embedding_enabled():
+                vec_mode_override = "lexical_only"
+                vec_degraded_override = "embedding_disabled"
+            elif gen_meta["faiss_path"] is not None and self.ctx.llm.embed is not None:
                 import what_embed
 
                 dense_candidates, vec_mode_override, vec_degraded_override = (
@@ -1617,7 +1646,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 vec_mode_override = "lexical_only"
                 vec_degraded_override = "embed_unavailable"
 
-            content_text = await asyncio.to_thread(
+            content_text, rag_meta = await asyncio.to_thread(
                 self._what_query_sync,
                 query,
                 dense_candidates=dense_candidates or None,
@@ -1625,6 +1654,8 @@ class StellaSoraPlugin(MaiBotPlugin):
                 search_mode_override=vec_mode_override,
                 degraded_reason_override=vec_degraded_override,
             )
+            if self._what_rag_epoch == rag_epoch:
+                self._what_last_rag_status = {**rag_meta, "at": time.time()}
         except Exception as exc:
             word, detail = self._what_classify_error(exc)
             self.ctx.logger.exception("what 查询失败: %s", detail)
@@ -1718,12 +1749,13 @@ class StellaSoraPlugin(MaiBotPlugin):
         expected_generation: Optional[str] = None,
         search_mode_override: Optional[str] = None,
         degraded_reason_override: Optional[str] = None,
-    ) -> str:
+    ) -> Tuple[str, Dict[str, Any]]:
         """同步查询体（只在 to_thread 内跑）：开库 → 同代校验 → 查询 → 清洗 → 关库。
 
         跨 await 代际校验：预检拿到 `expected_generation` 后可能已经切代，
         此时丢弃旧代的 FAISS chunk_id（避免张冠李戴），显式标为
         `generation_switched` 的 lexical_only 并如实报告降级原因。
+        线程内不直接写共享诊断状态，交由事件循环在成功后按代际记录。
         """
         import what_library
         import what_query
@@ -1749,6 +1781,11 @@ class StellaSoraPlugin(MaiBotPlugin):
                     if search_mode_override
                     else generation.degraded_reason
                 )
+            rag_meta: Dict[str, Any] = {
+                "generation": generation.name,
+                "mode": eff_mode,
+                "degraded_reason": eff_degraded,
+            }
             report = what_query.query_text(
                 conn,
                 query,
@@ -1762,17 +1799,20 @@ class StellaSoraPlugin(MaiBotPlugin):
                 ),
                 stale_note=self._what_stale_note(generation),
             )
-            return self._sanitize_what_content(report.content)
+            return self._sanitize_what_content(report.content), rag_meta
 
     @staticmethod
     def _what_format_time(stamp: Optional[str]) -> str:
-        """ISO 时间戳 → 展示用「YYYY-MM-DD HH:MM」（不可解析时原样透出）。"""
+        """ISO 时间戳 → 东八区展示用「YYYY-MM-DD HH:MM」（不可解析时原样透出）。"""
         if not stamp:
             return ""
         try:
-            return datetime.fromisoformat(stamp).strftime("%Y-%m-%d %H:%M")
+            dt = datetime.fromisoformat(stamp)
         except ValueError:
             return stamp
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_CN_TZ)
+        return dt.astimezone(_CN_TZ).strftime("%Y-%m-%d %H:%M")
 
     def _retire_what_future(self, fut: asyncio.Future[Any]) -> None:
         """追踪仍在退出中的协程或底层线程 Future，直至实际完成才移除。"""
@@ -2003,7 +2043,10 @@ class StellaSoraPlugin(MaiBotPlugin):
             )
             return
         self.ctx.logger.info("资料同步结果: %s", report.status)
-        if report.status != "published":
+        if report.status == "published":
+            self._what_rag_epoch += 1
+            self._what_last_rag_status = None
+        else:
             self.ctx.logger.warning(
                 "资料同步未发布: stage=%s done=%s/%s code=%s error=%s reasons=%s",
                 report.stage, report.done, report.total,
@@ -2080,28 +2123,42 @@ class StellaSoraPlugin(MaiBotPlugin):
                     error_code="cancelled",
                 )
 
-            import what_embed
+            if self._what_embedding_enabled():
+                import what_embed
 
-            vec_out = await what_embed.build_faiss_for_staging(
-                root=self._what_root(),
-                staging_dir=prep.staging_db.parent,
-                rag_items=prep.rag_items,
-                embed_fn=self.ctx.llm.embed,
-                stop_event=stop_event,
-            )
-            fp_dict = vec_out.fingerprint.as_dict() if vec_out.fingerprint else {}
+                vec_out = await what_embed.build_faiss_for_staging(
+                    root=self._what_root(),
+                    staging_dir=prep.staging_db.parent,
+                    rag_items=prep.rag_items,
+                    embed_fn=self.ctx.llm.embed,
+                    stop_event=stop_event,
+                )
+                fp_dict = vec_out.fingerprint.as_dict() if vec_out.fingerprint else {}
+                commit_kwargs: Dict[str, Any] = {
+                    "faiss_staging_path": vec_out.faiss_staging_path,
+                    "mode": vec_out.mode,
+                    "degraded_reason": vec_out.degraded_reason,
+                    "embed_fingerprint": fp_dict,
+                    "embed_reused": vec_out.reused,
+                    "embed_computed": vec_out.computed,
+                    "embed_failed": vec_out.failed,
+                }
+            else:
+                commit_kwargs = {
+                    "faiss_staging_path": None,
+                    "mode": "lexical_only",
+                    "degraded_reason": "embedding_disabled",
+                    "embed_fingerprint": {},
+                    "embed_reused": 0,
+                    "embed_computed": 0,
+                    "embed_failed": 0,
+                }
             return await asyncio.to_thread(
                 library.commit_prepared_with_lease,
                 prep,
                 should_stop=stop_event.is_set,
                 progress=self._what_progress_sink,
-                faiss_staging_path=vec_out.faiss_staging_path,
-                mode=vec_out.mode,
-                degraded_reason=vec_out.degraded_reason,
-                embed_fingerprint=fp_dict,
-                embed_reused=vec_out.reused,
-                embed_computed=vec_out.computed,
-                embed_failed=vec_out.failed,
+                **commit_kwargs,
             )
         finally:
             if acquired:
@@ -2131,7 +2188,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         else:
             position = f"停在{stage_cn}阶段"
         old_ready = bool(report.old_generation_ready)
-        previous_verified = report.previous_last_verified
+        previous_verified = StellaSoraPlugin._what_format_time(report.previous_last_verified)
         fallback = (
             "旧库仍为上次发布版本" if old_ready else "首次建库尚未完成"
         ) + (f"（资料截至 {previous_verified}）" if previous_verified else "")
@@ -2144,8 +2201,16 @@ class StellaSoraPlugin(MaiBotPlugin):
             ]
             if report.generation:
                 lines.append(f"· 发布代：{report.generation}")
-            if report.last_verified:
-                lines.append(f"· 资料截至 {report.last_verified}")
+            last_ver = StellaSoraPlugin._what_format_time(report.last_verified)
+            if last_ver:
+                lines.append(f"· 资料截至 {last_ver}")
+            if report.mode == "hybrid":
+                lines.append(
+                    f"· 检索模式：混合检索（hybrid，向量复用 {report.embed_reused} / 新算 {report.embed_computed}）"
+                )
+            else:
+                reason_text = f"，原因：{report.degraded_reason}" if report.degraded_reason else ""
+                lines.append(f"· 检索模式：仅词面回退（lexical_only{reason_text}）")
             return "\n".join(lines)
         if status == "cancelled":
             return f"资料库同步已取消（{position}）；{fallback}"
@@ -2359,6 +2424,317 @@ class StellaSoraPlugin(MaiBotPlugin):
             self.ctx.logger.error("排行榜发送失败: stream=%s", effective_stream_id)
             return False, "星塔旅人排行榜发送失败", 1
         return True, "星塔旅人排行榜已发送", 2
+
+    @Command(
+        "st_status",
+        description="查看星塔旅人插件运行状态（操作员）：版本与配置、WHAT 检索模式（混合检索/回退原因）、攻略索引与榜单缓存",
+        pattern=r"^/st_status(?:\s|$)",
+        permission="operator",
+    )
+    async def handle_status(self, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
+        """/st_status 入口：操作员诊断命令（不请求上游、不调用 embedding，磁盘探测进 to_thread）。"""
+        if not await self._platform_allowed(**kwargs):
+            return False, "该平台暂不支持星塔旅人状态查询。", 1
+        if self._denied(**kwargs):
+            return False, "当前聊天无权限执行星塔旅人状态查询。", 1
+
+        effective_stream_id = stream_id or self._resolve_stream_id(kwargs)
+        cfg = self.config
+        ac = cfg.access_control
+        if ac.mode == "whitelist":
+            ac_text = f"whitelist({len(ac.whitelist)})"
+        elif ac.mode == "blacklist":
+            ac_text = f"blacklist({len(ac.blacklist)})"
+        else:
+            ac_text = "off"
+        gk_chars = len(self._gamekee_index.get("characters") or []) if self._gamekee_index else 0
+        gk_sv = gamekee_index_schema_version(self._gamekee_index) if self._gamekee_index else 0
+        snapshot: Dict[str, Any] = {
+            "config_version": cfg.plugin.config_version,
+            "ac_text": ac_text,
+            "how_source": cfg.how.source,
+            "gamekee_enabled": self._gamekee_enabled(),
+            "lb_render": bool(cfg.leaderboard.render_images),
+            "lb_ttl": int(cfg.leaderboard.ttl_minutes),
+            "lb_proxy": cfg.leaderboard.proxy,
+            "what_on": self._what_enabled(),
+            "embed_on": self._what_embedding_enabled(),
+            "stale_hours": float(cfg.what.stale_warn_hours),
+            "what_root": self._what_root(),
+            "lb_dir": self._lb_data_dir(),
+            "runtime_dir": Path(self.ctx.paths.runtime_dir),
+            "has_embed_fn": self.ctx.llm.embed is not None,
+            "last_rag": dict(self._what_last_rag_status) if self._what_last_rag_status else None,
+            "gk_loaded": self._gamekee_index is not None,
+            "gk_chars": gk_chars,
+            "gk_sv": gk_sv,
+            "gk_state": dict(self._gamekee_state),
+            "gk_probe_running": self._gamekee_probe_task is not None and not self._gamekee_probe_task.done(),
+            "routes_busy": self._update_task is not None and not self._update_task.done(),
+            "what_busy": self._what_update_task is not None and not self._what_update_task.done(),
+            "what_retiring": self._what_retiring_busy(),
+            "what_progress": self._what_progress_text(),
+            "component_state": self._what_component_state,
+        }
+        status_text = await asyncio.to_thread(self._collect_status_sync, snapshot)
+        if effective_stream_id:
+            try:
+                sent = await self.ctx.send.text(status_text, effective_stream_id)
+            except Exception as exc:
+                self.ctx.logger.exception("状态报告发送异常: %s", exc)
+                return False, f"星塔旅人插件状态发送失败: {exc}", 1
+            if not sent:
+                return False, "星塔旅人插件状态发送失败", 1
+        return True, "星塔旅人插件状态已发送", 2
+
+    @staticmethod
+    def _mask_proxy_display(raw_proxy: str) -> str:
+        """脱敏展示代理配置（隐藏账号密码，兼容非法端口等异常 URL）。"""
+        proxy = raw_proxy.strip()
+        if not proxy:
+            return "直连（留空，不读环境变量）"
+        try:
+            parsed = urlsplit(proxy)
+            host = parsed.hostname or ""
+            port_num = parsed.port
+        except ValueError:
+            return "已配置（URL/端口格式异常）"
+        if not host:
+            return "已配置"
+        scheme = f"{parsed.scheme}://" if parsed.scheme else ""
+        port = f":{port_num}" if port_num is not None else ""
+        auth = "***@" if (parsed.username or parsed.password) else ""
+        return f"已配置（{scheme}{auth}{host}{port}）"
+
+    @staticmethod
+    def _format_relative_seconds(seconds: float) -> str:
+        """将秒数格式化为简洁的中文相对时长。"""
+        sec = max(0, int(seconds))
+        if sec < 60:
+            return f"{sec} 秒前"
+        if sec < 3600:
+            return f"{sec // 60} 分钟前"
+        if sec < 86400:
+            return f"{sec // 3600} 小时前"
+        return f"{sec // 86400} 天前"
+
+    def _collect_status_sync(self, snapshot: Dict[str, Any]) -> str:
+        """收集插件状态报告文本（只在 to_thread 内跑，不请求上游、不调用 embedding）。"""
+        import what_embed
+        import what_library
+
+        plugin_dir = Path(__file__).resolve().parent
+        manifest_path = plugin_dir / "_manifest.json"
+        try:
+            manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_ver = (
+                str(manifest_raw.get("version") or "未知")
+                if isinstance(manifest_raw, dict)
+                else "格式异常"
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            manifest_ver = f"未知({type(exc).__name__})"
+
+        # 1. GameKee / 猫猫球（how）
+        gk_state = snapshot["gk_state"]
+        gk_ver = float(gk_state.get("last_verified") or 0)
+        gk_fail = float(gk_state.get("last_failure_at") or 0)
+        gk_ver_str = (
+            datetime.fromtimestamp(gk_ver, _CN_TZ).strftime("%m-%d %H:%M") if gk_ver > 0 else "未探查"
+        )
+        gk_idx_str = (
+            f"已加载（{snapshot['gk_chars']} 小节，schema={snapshot['gk_sv']}，截至 {gk_ver_str}）"
+            if snapshot["gk_loaded"]
+            else f"未加载（上次校验：{gk_ver_str}）"
+        )
+        if not snapshot["gamekee_enabled"]:
+            gk_probe_str = "已停用（bili 单源）"
+        else:
+            gk_probe_str = "运行中" if snapshot["gk_probe_running"] else "未运行"
+        if gk_fail > gk_ver:
+            gk_fail_str = datetime.fromtimestamp(gk_fail, _CN_TZ).strftime("%m-%d %H:%M")
+            gk_idx_str += f"，上次失败于 {gk_fail_str}"
+
+        try:
+            bili_total = len(bili_load_manifest(plugin_dir).get("guides") or [])
+        except BiliGuideError as exc:
+            bili_total_str = f"清单读取失败({exc})"
+        else:
+            bili_total_str = f"{bili_total} 条"
+        bili_cache_root = Path(snapshot["runtime_dir"]) / "cache" / "bili_guides"
+        bili_cached = 0
+        bili_cached_err = ""
+        if bili_cache_root.is_dir():
+            try:
+                for child in bili_cache_root.iterdir():
+                    try:
+                        if child.is_dir() and (child / "meta.json").is_file():
+                            bili_cached += 1
+                    except OSError:
+                        continue
+            except OSError as exc:
+                bili_cached_err = f"目录不可读({type(exc).__name__})"
+        bili_cached_str = bili_cached_err or f"{bili_cached} 条"
+
+        # 2. 榜单缓存（不发上游请求，只看本地瘦身缓存）
+        lb_dir = Path(snapshot["lb_dir"])
+        lb_ttl_sec = int(snapshot["lb_ttl"]) * 60
+        lb_items: List[str] = []
+        if lb_dir.is_dir():
+            top_entries: List[Tuple[float, Path]] = []
+            try:
+                for tf in lb_dir.glob("*_top.json"):
+                    try:
+                        top_entries.append((tf.stat().st_mtime, tf))
+                    except OSError:
+                        continue
+            except OSError as exc:
+                lb_items.append(f"目录读取失败({type(exc).__name__})")
+            top_entries.sort(key=lambda pair: pair[0], reverse=True)
+            seen_prefixes: Set[str] = set()
+            for _mtime, tf in top_entries:
+                sid = tf.stem.removesuffix("_top")
+                pref = "bb" if sid.startswith("bb") else ("fe" if sid.startswith("fe") else "")
+                if not pref or pref in seen_prefixes:
+                    continue
+                seen_prefixes.add(pref)
+                try:
+                    payload = json.loads(tf.read_text(encoding="utf-8"))
+                    if not isinstance(payload, dict):
+                        lb_items.append(f"{sid}(格式异常)")
+                        continue
+                    ts = float(payload.get("timestamp") or 0)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+                    lb_items.append(f"{sid}(损坏)")
+                    continue
+                if ts > 0:
+                    age_s = max(0.0, time.time() - ts)
+                    fresh_tag = "有效" if (lb_ttl_sec > 0 and age_s <= lb_ttl_sec) else "已过期"
+                    lb_items.append(f"{sid}({self._format_relative_seconds(age_s)}，{fresh_tag})")
+                else:
+                    lb_items.append(f"{sid}(无时间戳)")
+        lb_cache_str = "、".join(lb_items) if lb_items else "暂无本地缓存"
+
+        # 3. 资料查询（what）与检索模式诊断
+        what_on = bool(snapshot["what_on"])
+        embed_on = bool(snapshot["embed_on"])
+        stale_hours = float(snapshot["stale_hours"])
+        comp_state = snapshot["component_state"]
+        comp_str = "已启用" if comp_state is True else ("已关闭" if comp_state is False else "未同步")
+        _np, _faiss, dep_reason = what_embed._probe_vector_deps()
+        deps_str = "正常" if dep_reason is None else f"缺失({dep_reason})"
+        embed_cap_str = "已挂载" if snapshot["has_embed_fn"] else "不可用(None)"
+
+        what_root = Path(snapshot["what_root"])
+        library = what_library.WhatLibrary(what_root)
+        gen_line = ""
+        mode_line = ""
+        rag_line = ""
+
+        try:
+            gen = library.current_generation_info()
+        except what_library.WhatLibraryUnavailable as exc:
+            gen_line = f"  - 资料库：不可用（{exc.reason}：{exc.detail}）"
+            if not embed_on:
+                mode_line = "  - 检索模式：已关闭向量嵌入（embedding_enabled=false），建库与检索将走仅词面"
+            elif dep_reason is not None or not snapshot["has_embed_fn"]:
+                blockers = [b for b in (dep_reason, None if snapshot["has_embed_fn"] else "embed_unavailable") if b]
+                mode_line = f"  - 检索模式：建库后将回退仅词面（原因：{', '.join(blockers)}）"
+            else:
+                mode_line = "  - 检索模式：待建库（向量依赖就绪，执行 /st_update 后判定混合检索或回退）"
+        except what_library.WhatLibraryError as exc:
+            gen_line = f"  - 资料库：状态异常（{exc}）"
+            mode_line = "  - 检索模式：不可用"
+        else:
+            ver_str = self._what_format_time(gen.last_verified or gen.built_at) or "未知"
+            age_h = gen.age_hours()
+            if stale_hours > 0 and age_h is not None and age_h > stale_hours:
+                fresh_str = f"已过时（约 {age_h:.1f}h > {int(stale_hours)}h）"
+            elif age_h is not None:
+                fresh_str = f"新鲜（约 {age_h:.1f}h）"
+            else:
+                fresh_str = "时效未知"
+            gen_line = (
+                f"  - 资料库：{gen.name}（{gen.articles} 篇，schema={gen.schema_version}，"
+                f"截至 {ver_str}，{fresh_str}）"
+            )
+
+            fp = what_embed.EmbedFingerprint.from_dict(gen.embed_fingerprint)
+            faiss_ok = bool(gen.faiss_path and gen.faiss_path.is_file())
+            last_rag = snapshot["last_rag"]
+            same_gen_rag = (
+                last_rag if (isinstance(last_rag, dict) and last_rag.get("generation") == gen.name) else None
+            )
+
+            if not embed_on:
+                mode_line = f"  - 检索模式：仅词面（配置已关闭 embedding_enabled=false；建库原模式={gen.mode}）"
+            elif gen.mode == "lexical_only":
+                reason = gen.degraded_reason or "未知"
+                mode_line = f"  - 检索模式：仅词面回退（lexical_only｜建库原因：{reason}）"
+            else:
+                live_blockers: List[str] = []
+                if dep_reason is not None:
+                    live_blockers.append(dep_reason)
+                if not faiss_ok:
+                    live_blockers.append("faiss_index_missing")
+                if not snapshot["has_embed_fn"]:
+                    live_blockers.append("embed_unavailable")
+                if same_gen_rag and same_gen_rag.get("mode") == "lexical_only" and same_gen_rag.get("degraded_reason"):
+                    live_blockers.append(f"最近查询回退:{same_gen_rag['degraded_reason']}")
+
+                if live_blockers:
+                    mode_line = (
+                        f"  - 检索模式：运行期已回退仅词面（lexical_only｜原建库 hybrid，阻塞：{', '.join(live_blockers)}）"
+                    )
+                else:
+                    fp_desc = f"模型 {fp.model_name}｜{fp.dim} 维" if fp else "指纹缺失"
+                    mode_line = f"  - 检索模式：混合检索（hybrid｜{fp_desc}｜FAISS 就绪）"
+
+            if same_gen_rag:
+                rag_mode = same_gen_rag.get("mode") or "unknown"
+                rag_reason = same_gen_rag.get("degraded_reason")
+                rag_age = self._format_relative_seconds(max(0.0, time.time() - float(same_gen_rag.get("at") or 0)))
+                reason_tag = f"，原因：{rag_reason}" if rag_reason else ""
+                rag_line = f"  - 最近语义检索（RAG）：{rag_mode}{reason_tag}（{rag_age}；结构化直查走 structured）"
+            else:
+                rag_line = "  - 最近语义检索（RAG）：本实例尚未触发（结构化直查走 structured）"
+
+        # 同步任务与最近失败状态
+        sync_parts: List[str] = []
+        if snapshot["routes_busy"]:
+            sync_parts.append("榜单/攻略探查进行中")
+        if snapshot["what_busy"]:
+            sync_parts.append(f"资料建库进行中（{snapshot['what_progress']}）")
+        elif snapshot["what_retiring"]:
+            sync_parts.append("旧资料建库线程收尾中")
+        state_path = what_root / what_library.STATE_NAME
+        last_sync_err = ""
+        if state_path.is_file():
+            try:
+                st = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(st, dict) and st.get("last_failure_at") and st.get("last_error"):
+                    fail_t = self._what_format_time(str(st["last_failure_at"]))
+                    last_sync_err = f"（最近失败 {fail_t}: {st['last_error']}）"
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                last_sync_err = f"（刷新状态读取失败: {type(exc).__name__}）"
+        sync_str = ("、".join(sync_parts) if sync_parts else "空闲") + last_sync_err
+
+        lines = [
+            f"星塔旅人插件状态（v{manifest_ver}｜配置 {snapshot['config_version']}）",
+            f"· 权限：{snapshot['ac_text']}｜平台：仅 QQ",
+            f"· 攻略（how）：source={snapshot['how_source']}｜GameKee {gk_idx_str}｜后台探查={gk_probe_str}",
+            f"  猫猫球清单={bili_total_str}（本地缓存 {bili_cached_str}）",
+            f"· 榜单：形态={'图片' if snapshot['lb_render'] else '文字'}｜"
+            f"TTL={snapshot['lb_ttl']} 分钟｜代理={self._mask_proxy_display(snapshot['lb_proxy'])}",
+            f"  本地缓存：{lb_cache_str}",
+            f"· 资料（what）：开关={'已开启' if what_on else '已关闭'}（组件态={comp_str}）｜"
+            f"向量嵌入={'开启' if embed_on else '关闭'}｜过时阈值={int(stale_hours)}h",
+            gen_line,
+            mode_line,
+            rag_line,
+            f"  - 运行环境：向量依赖={deps_str}｜宿主 llm.embed={embed_cap_str}｜同步任务={sync_str}",
+        ]
+        return "\n".join(ln for ln in lines if ln)
 
 
 def create_plugin() -> StellaSoraPlugin:

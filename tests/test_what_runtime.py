@@ -35,7 +35,9 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import types
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -326,6 +328,12 @@ class FakeRuntime:
                     raise state["error"]
                 yield FakeConn(), state["generation"]
 
+            def current_generation_info(self):
+                open_threads.append(threading.current_thread().name)
+                if state["error"] is not None:
+                    raise state["error"]
+                return state["generation"]
+
             def acquire_write_lease(self) -> bool:
                 """租约替身：与生产同形（同步返回 bool，插件经 to_thread 调用）。
 
@@ -390,6 +398,7 @@ class FakeRuntime:
         mod.WhatLibraryUnavailable = WhatLibraryUnavailable
         mod.WhatLibrary = WhatLibrary
         mod.RefreshResult = FakeRefreshResult
+        mod.STATE_NAME = "refresh-state.json"
         mod.STATUS_FAILED = "failed"
         mod.STATUS_PUBLISHED = "published"
         mod.STATUS_CANCELLED = "cancelled"
@@ -485,9 +494,11 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     check("W0h 工具预算随 metadata 上报", md.get("timeout_ms") == plug._TOOL_RPC_TIMEOUT_MS)
 
     cfg = plug.StellaSoraConfig()
-    check("W0i [what] 默认 enabled=False、stale_warn_hours=168",
-          cfg.what.enabled is False and cfg.what.stale_warn_hours == 168)
-    check("W0j config_version 保持 1.5.0（阶段 1 不改配置结构）", cfg.plugin.config_version == "1.5.0")
+    check("W0i [what] 默认 enabled=False、stale_warn_hours=168、embedding_enabled=True",
+          cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
+          and cfg.what.embedding_enabled is True)
+    check("W0j config_version 升级至 1.6.0（新增 [what] embedding_enabled）",
+          cfg.plugin.config_version == "1.6.0", cfg.plugin.config_version)
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
@@ -1503,6 +1514,257 @@ def _load_real_module(name: str):
     return module
 
 
+async def section_embedding_switch_and_status(runtime: FakeRuntime) -> None:
+    print("--- W8 embedding_enabled 开关与 /st_status 诊断 ---")
+    import what_embed
+
+    # 1. /st_status 装饰器契约
+    st_func = plug.StellaSoraPlugin.handle_status
+    st_info = getattr(st_func, "__maibot_component_info__", None)
+    st_meta = getattr(st_info, "metadata", None) or {}
+    check("W8a handle_status 声明 /st_status + operator 权限",
+          st_info is not None and getattr(st_info, "name", "") == "st_status"
+          and getattr(st_info, "command_pattern", "") == r"^/st_status(?:\s|$)"
+          and st_meta.get("permission") == "operator",
+          f"info={st_info} meta={st_meta}")
+
+    # 2. embedding_enabled=False：/st_update 不调 build_faiss，commit 标记 embedding_disabled
+    p, ctx = new_plugin(runtime, what_enabled=True)
+    p.config.what.embedding_enabled = False
+    p.config.leaderboard.proxy = "http://admin:s3cr3t@127.0.0.1:7890"
+    await p.on_load()
+    H._stop_bg(p)
+
+    build_calls: List[Any] = []
+    orig_build_faiss = what_embed.build_faiss_for_staging
+    orig_search_faiss = what_embed.search_faiss_for_query
+
+    async def spy_build_faiss(**kwargs):
+        build_calls.append(kwargs)
+        return await orig_build_faiss(**kwargs)
+
+    search_calls: List[Any] = []
+
+    async def spy_search_faiss(**kwargs):
+        search_calls.append(kwargs)
+        return [], "hybrid", None
+
+    what_embed.build_faiss_for_staging = spy_build_faiss
+    what_embed.search_faiss_for_query = spy_search_faiss
+    try:
+        stop_ev = threading.Event()
+        res_upd = await p._run_what_update_pipeline(stop_ev)
+        ck = runtime.library_state.get("commit_kwargs") or {}
+        check("W8b embedding_enabled=False 建库跳过向量化并标记 embedding_disabled",
+              getattr(res_upd, "status", None) == "published"
+              and build_calls == []
+              and ck.get("mode") == "lexical_only"
+              and ck.get("degraded_reason") == "embedding_disabled"
+              and ck.get("faiss_staging_path") is None,
+              f"ck={ck}")
+
+        # 3. 即使库代原为 hybrid 且有 faiss 文件，embedding_enabled=False 查询侧仍零 embedding 调用
+        with tempfile.TemporaryDirectory() as tmp_d:
+            faiss_file = Path(tmp_d) / "kb-test.faiss"
+            faiss_file.write_bytes(b"fake")
+            runtime.library_state["generation"] = FakeGeneration(
+                mode="hybrid",
+                faiss_path=faiss_file,
+                embed_fingerprint={"task_name": "embedding", "model_name": "qwen3-emb", "dim": 1024, "embed_epoch": "v1", "preprocess_version": 1},
+            )
+            ctx.llm.embed = lambda **kw: None
+            runtime.query_calls.clear()
+            q_res = await p.handle_what(query="星塔旅人开荒怎么搭配阵容", group_id="g1", platform="qq")
+            q_kw = runtime.query_calls[-1] if runtime.query_calls else {}
+            check("W8c embedding_enabled=False 查询跳过 FAISS/embed 并明确标 embedding_disabled",
+                  q_res.get("success") is True
+                  and search_calls == []
+                  and q_kw.get("search_mode") == "lexical_only"
+                  and q_kw.get("degraded_reason") == "embedding_disabled",
+                  f"q_kw={q_kw}")
+
+            # 4. /st_status 鉴权拒绝与代理脱敏 + 各状态输出验证
+            r_tg = await p.handle_status(stream_id="s_tg", group_id="g1", platform="telegram")
+            check("W8d /st_status 非QQ拒绝且零发送",
+                  r_tg[0] is False and r_tg[2] == 1 and not ctx.send.sent)
+
+            p.config.access_control.mode = "blacklist"
+            p.config.access_control.blacklist = ["g_blk"]
+            r_blk = await p.handle_status(stream_id="s_blk", group_id="g_blk", platform="qq")
+            check("W8e /st_status 黑名单拒绝且零发送",
+                  r_blk[0] is False and r_blk[2] == 1 and not ctx.send.sent)
+            p.config.access_control.mode = "off"
+
+            # 4a) embedding_enabled=False 态
+            ctx.send.sent.clear()
+            r_off = await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+            msg_off = ctx.send.sent[-1][1] if ctx.send.sent else ""
+            check("W8f /st_status 报告关闭嵌入 + 代理密码脱敏",
+                  r_off == (True, "星塔旅人插件状态已发送", 2)
+                  and "embedding_enabled=false" in msg_off
+                  and "向量嵌入=关闭" in msg_off
+                  and "s3cr3t" not in msg_off and "admin" not in msg_off and "***@127.0.0.1:7890" in msg_off,
+                  msg_off)
+
+            # 4b) embedding_enabled=True + hybrid + 依赖与 faiss 就绪
+            p.config.what.embedding_enabled = True
+            p._what_last_rag_status = None
+            ctx.send.sent.clear()
+            with unittest.mock.patch.object(what_embed, "_probe_vector_deps", return_value=(object(), object(), None)):
+                await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+            msg_hyb = ctx.send.sent[-1][1] if ctx.send.sent else ""
+            check("W8g /st_status 报告混合检索 hybrid + 模型/维度",
+                  "混合检索（hybrid" in msg_hyb and "qwen3-emb" in msg_hyb and "1024 维" in msg_hyb,
+                  msg_hyb)
+
+            # 4c) 运行期回退（如最近查询因 query_model_mismatch 回退）
+            p._what_last_rag_status = {
+                "generation": runtime.library_state["generation"].name,
+                "mode": "lexical_only",
+                "degraded_reason": "query_model_mismatch:qwen3-emb!=other",
+                "at": time.time(),
+            }
+            ctx.send.sent.clear()
+            with unittest.mock.patch.object(what_embed, "_probe_vector_deps", return_value=(object(), object(), None)):
+                await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+            msg_fb = ctx.send.sent[-1][1] if ctx.send.sent else ""
+            check("W8h /st_status 报告运行期回退与具体原因",
+                  "运行期已回退仅词面" in msg_fb and "query_model_mismatch:qwen3-emb!=other" in msg_fb,
+                  msg_fb)
+
+            # 4d) 建库期就是 lexical_only（如 embed_unavailable）
+            runtime.library_state["generation"] = FakeGeneration(mode="lexical_only", degraded_reason="embed_unavailable")
+            p._what_last_rag_status = None
+            ctx.send.sent.clear()
+            await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+            msg_lex = ctx.send.sent[-1][1] if ctx.send.sent else ""
+            check("W8i /st_status 报告建库回退 lexical_only 及原因",
+                  "仅词面回退（lexical_only｜建库原因：embed_unavailable）" in msg_lex,
+                  msg_lex)
+
+            # 4e) 坏代理端口与坏缓存 JSON（非对象 JSON）不得打断 /st_status
+            lb_dir = p._lb_data_dir()
+            lb_dir.mkdir(parents=True, exist_ok=True)
+            (lb_dir / "bb13_top.json").write_text("[]", encoding="utf-8")
+            bad_msgs: List[str] = []
+            for bad_proxy in ("http://user:pw@127.0.0.1:abc", "http://user:pw@127.0.0.1:99999"):
+                p.config.leaderboard.proxy = bad_proxy
+                ctx.send.sent.clear()
+                res_bad = await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+                if res_bad[0] is True and ctx.send.sent:
+                    bad_msgs.append(ctx.send.sent[-1][1])
+            check("W8j /st_status 容忍坏代理端口与非对象榜单缓存 JSON（逐项报异常且不抛错）",
+                  len(bad_msgs) == 2
+                  and all("URL/端口格式异常" in m and "bb13(格式异常)" in m and "pw" not in m for m in bad_msgs),
+                  str(bad_msgs))
+
+            # 4f) 查询失败不得污染 _what_last_rag_status；卸载期间在途查询也不得回写已清理状态
+            p._what_last_rag_status = None
+            orig_impl = runtime.query_text_impl
+            try:
+                def boom_query(q, kw):
+                    raise RuntimeError("rag exploded")
+
+                runtime.query_text_impl = boom_query
+                err_res = await p.handle_what(query="星塔旅人开荒怎么搭配阵容", group_id="g1", platform="qq")
+                check("W8k RAG 查询失败不污染 _what_last_rag_status",
+                      err_res.get("success") is False and p._what_last_rag_status is None,
+                      f"err_res={err_res} status={p._what_last_rag_status}")
+
+                entered_q = threading.Event()
+                release_q = threading.Event()
+
+                def slow_query(q, kw):
+                    entered_q.set()
+                    release_q.wait(5)
+                    return make_report("ok", subject="测试", facts=["- 命中"])
+
+                runtime.query_text_impl = slow_query
+                inflight = asyncio.create_task(
+                    p.handle_what(query="星塔旅人开荒怎么搭配阵容", group_id="g1", platform="qq")
+                )
+                for _ in range(200):
+                    if entered_q.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                await p.on_unload()
+                release_q.set()
+                await inflight
+                check("W8l 卸载后在途 RAG 查询收尾不得回写已清理的 _what_last_rag_status",
+                      p._what_last_rag_status is None,
+                      f"status={p._what_last_rag_status}")
+
+                # 4g) 在 await search_faiss_for_query（embedding）窗口内卸载，同样不得回写
+                runtime.query_text_impl = lambda q, kw: make_report("ok", subject="测试", facts=["- 命中"], search_mode="hybrid")
+                p.config.what.embedding_enabled = True
+                runtime.library_state["generation"] = FakeGeneration(
+                    mode="hybrid",
+                    faiss_path=faiss_file,
+                    embed_fingerprint={"task_name": "embedding", "model_name": "qwen3-emb", "dim": 1024, "embed_epoch": "v1", "preprocess_version": 1},
+                )
+                emb_entered = asyncio.Event()
+                emb_release = asyncio.Event()
+
+                async def blocking_search_faiss(**kwargs):
+                    emb_entered.set()
+                    await asyncio.wait_for(emb_release.wait(), timeout=5)
+                    return [(1, 0.9)], "hybrid", None
+
+                what_embed.search_faiss_for_query = blocking_search_faiss
+                p._what_last_rag_status = None
+                inflight_emb = asyncio.create_task(
+                    p.handle_what(query="星塔旅人开荒怎么搭配阵容", group_id="g1", platform="qq")
+                )
+                await asyncio.wait_for(emb_entered.wait(), timeout=5)
+                await p.on_unload()
+                emb_release.set()
+                await inflight_emb
+                check("W8m 等待 embedding 期间卸载，释放后不得回写 _what_last_rag_status",
+                      p._what_last_rag_status is None,
+                      f"status={p._what_last_rag_status}")
+
+                # 4h) 冷会话在平台鉴权（ctx.chat.get_all_streams）阻塞期间卸载，返回后直接中止且不回写
+                auth_entered = asyncio.Event()
+                auth_release = asyncio.Event()
+                orig_chat = ctx.chat
+
+                class BlockingChat:
+                    async def get_all_streams(self):
+                        auth_entered.set()
+                        await asyncio.wait_for(auth_release.wait(), timeout=5)
+                        return [{"session_id": "cold_sess", "platform": "qq", "group_id": "g1", "user_id": ""}]
+
+                ctx.chat = BlockingChat()
+                p._session_platform_cache.pop("cold_sess", None)
+                p._session_identity_cache.pop("cold_sess", None)
+                p._what_last_rag_status = None
+                runtime.preflight_calls.clear()
+                runtime.query_calls.clear()
+                try:
+                    inflight_cold = asyncio.create_task(
+                        p.handle_what(query="星塔旅人开荒怎么搭配阵容", session_id="cold_sess")
+                    )
+                    await asyncio.wait_for(auth_entered.wait(), timeout=5)
+                    await p.on_unload()
+                    auth_release.set()
+                    cold_res = await inflight_cold
+                    check("W8n 冷会话平台鉴权期间卸载：中止后续查库且不得回写 _what_last_rag_status",
+                          cold_res.get("success") is False
+                          and p._what_last_rag_status is None
+                          and not runtime.preflight_calls
+                          and not runtime.query_calls,
+                          f"cold_res={cold_res} status={p._what_last_rag_status}")
+                finally:
+                    ctx.chat = orig_chat
+            finally:
+                runtime.query_text_impl = orig_impl
+    finally:
+        what_embed.build_faiss_for_staging = orig_build_faiss
+        what_embed.search_faiss_for_query = orig_search_faiss
+        runtime.library_state["generation"] = FakeGeneration()
+        await p.on_unload()
+
+
 async def main_async() -> None:
     runtime = FakeRuntime()
     runtime.install()
@@ -1515,6 +1777,7 @@ async def main_async() -> None:
         await section_offload(runtime)
         await section_update(runtime)
         await section_contract_smoke(runtime)
+        await section_embedding_switch_and_status(runtime)
     finally:
         runtime.uninstall()
 

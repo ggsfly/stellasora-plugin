@@ -16,6 +16,7 @@ MaiBot 的星塔旅人（Stella Sora）攻略与排行榜插件。QQ 群里中�
 | `/st_bb` | 当期联合讨伐（Boss Blitz）国服 Top100 | 图片榜单（合并转发） |
 | `/st_fe` | 当期终焉绝响（Finale Echoing）国服 Top100 | 图片榜单（合并转发） |
 | `/st_update`（操作员） | 强刷两榜数据 + 探查 GameKee 攻略源更新（`[what]` 开启时另起一路建库） | 文本报告 |
+| `/st_status`（操作员） | 查看插件版本、配置、攻略/榜单缓存及 WHAT 检索模式（混合检索或回退原因） | 文本报告 |
 
 ### 特性
 
@@ -80,7 +81,7 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 
 ```toml
 [plugin]
-config_version = "1.5.0"
+config_version = "1.6.0"
 
 [access_control]
 mode = "off"          # off / whitelist / blacklist
@@ -102,6 +103,7 @@ source = "gamekee"    # gamekee=GameKee（含队伍码）/ bili=猫猫球 B站 /
 [what]
 enabled = false          # 开启后 stellasora_what 才进 planner 工具清单
 stale_warn_hours = 168   # 资料库超过此时长只在答复里提示「资料可能过时」，不自动更新
+embedding_enabled = true # 向量嵌入开关；关闭后跳过向量化，仅用词面检索与确定性规则
 
 [overrides.aliases]
 # 中文别名 → 索引角色名（如 春科→科洛妮丝新春、土→地）
@@ -113,7 +115,7 @@ stale_warn_hours = 168   # 资料库超过此时长只在答复里提示「资�
 
 ```toml
 [plugin]
-permission = ["qq:你的QQ号"]  # /st_update 仅操作员可触发
+permission = ["qq:你的QQ号"]  # /st_update、/st_status 仅操作员可触发
 ```
 
 ### 代理
@@ -147,6 +149,7 @@ permission = ["qq:你的QQ号"]  # /st_update 仅操作员可触发
 /st_bb            → 联合讨伐图片榜单
 /st_fe            → 终焉绝响图片榜单
 /st_update        → 强刷两榜 + 探查攻略源（操作员；what 开启时另起一路建库）
+/st_status        → 查看插件运行状态与 WHAT 混合检索/回退诊断（操作员）
 ```
 
 攻略图与队伍码同次发送：命中角色/属性所在页有几页带队伍码就附几个文本节点，页无码时静默跳过（当前六页均有码）。队伍码只属 GameKee 源；`bili` 源不发码，`all` 源两者都发。

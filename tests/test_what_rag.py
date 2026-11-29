@@ -84,6 +84,56 @@ class RealSnapshotRagTests(unittest.TestCase):
         self.assertIn("主位效果1", r.content)
         self.assertIn("辅位效果1", r.content)
         self.assertIn("714365.html", r.content)
+        # 晴之花特效（含技能名与激活条件分隔、初始等级说明）
+        self.assertIn("主位效果1《晴之花》", r.content)
+        self.assertIn("绝招之音 ≥Lv.10、水之音 ≥Lv.10", r.content)
+
+        # 优叶的专武与秘纹特效（含技能名、无「不是秘纹」矛盾警告、无英文 birthday）
+        r_pair = self.ask("优叶的专武和秘纹特效是什么")
+        self.assertEqual(r_pair.status, "ok")
+        self.assertIn("《帐幕下的酣梦》", r_pair.content)
+        self.assertIn("主位效果2《觅迹之击》", r_pair.content)
+        self.assertIn("技巧之音 ≥Lv.10、地之音 ≥Lv.10", r_pair.content)
+        self.assertNotIn("不是秘纹", r_pair.content)
+
+        r_sig = self.ask("优叶的秘纹特效是什么")
+        self.assertEqual(r_sig.status, "ok")
+        self.assertIn("《帐幕下的酣梦》", r_sig.content)
+        self.assertNotIn("不是秘纹", r_sig.content)
+
+        # 优叶一命与生日字段中文化 + 东八区截至时间
+        for tq in ("优叶一命什么效果", "优叶命座效果", "优叶星魂效果", "优叶天赋效果"):
+            r_tal = self.ask(tq)
+            self.assertEqual(r_tal.status, "ok", tq)
+            self.assertIn("第1天赋", r_tal.content, tq)
+            self.assertNotIn("不是秘纹", r_tal.content, tq)
+
+        # 未命中的结构化查询（越界命座 / 非秘纹实体问主位效果）：直接 not_found，不穿透 RAG
+        r_t99 = self.ask("优叶第99命效果")
+        self.assertEqual(r_t99.status, "not_found")
+        self.assertIn("没有第99天赋", r_t99.content)
+        self.assertIn("检索模式：structured", r_t99.content)
+        self.assertNotIn("[E1]", r_t99.content)
+
+        r_main = self.ask("优叶主位效果")
+        self.assertEqual(r_main.status, "not_found")
+        self.assertIn("没有秘纹主位效果", r_main.content)
+        self.assertIn("检索模式：structured", r_main.content)
+        self.assertNotIn("[E1]", r_main.content)
+
+        r_bday = self.ask("优叶的生日是什么时候")
+        self.assertEqual(r_bday.status, "ok")
+        self.assertIn("优叶 生日：3月5日", r_bday.content)
+        self.assertNotIn("birthday", r_bday.content)
+        self.assertIn("检索模式：structured", r_bday.content)
+
+        # 男魔王与不存在角色 CV：明确返回 not_found，不漏出整表 魔王(女) 与 OP/ED
+        for cvq in ("男魔王的CV是谁", "完全不存在的角色小鼠鼠的CV是谁"):
+            r_mcv = self.ask(cvq)
+            self.assertEqual(r_mcv.status, "not_found", cvq)
+            self.assertIn("727328.html", r_mcv.content, cvq)
+            self.assertNotIn("飯田ヒカル", r_mcv.content, cvq)
+
         # 怪物 翠煌之刃 弱点栏为纯图，如实告知原页只有图示，不编造属性名
         rm = self.ask("翠煌之刃弱点是什么")
         self.assertEqual(rm.status, "not_found")
@@ -612,6 +662,163 @@ class VectorDepsOptionalTests(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertIsNotNone(np_mod)
         self.assertIsNotNone(faiss_mod)
+
+
+class StructuredFormattingAndGuardTests(unittest.TestCase):
+    """不依赖外部快照：验证时区格式化、中文字段标签、秘纹分隔、防误报与缺失 CV 拦截。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "rag_unit.sqlite3"
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            what_db.create_schema(conn)
+            conn.executemany(
+                "INSERT INTO article(content_id,title,title_alt,availability,source_url,doc_role,entity_kind,entity_name,entity_name_src,raw_sha256) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (715315, "优叶", None, "ok", "https://www.gamekee.com/stellasora/715315.html", "entity_doc", "traveler", "优叶", "title", "h1"),
+                    (729250, "帐幕下的酣梦", None, "ok", "https://www.gamekee.com/stellasora/729250.html", "entity_doc", "sigil", "帐幕下的酣梦", "title", "h2"),
+                    (715266, "魔王(男)", None, "ok", "https://www.gamekee.com/stellasora/715266.html", "entity_doc", "npc", "魔王(男)", "title", "h3"),
+                    (727328, "各角色配音人员表", None, "ok", "https://www.gamekee.com/stellasora/727328.html", "table_doc", "article", "各角色配音人员表", "title", "h4"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,entry_id,source_path) "
+                "VALUES(?,?,?,?,?,?,?)",
+                [
+                    (1, "traveler:715315", "traveler", "优叶", 715315, None, "/"),
+                    (2, "sigil:729250", "sigil", "帐幕下的酣梦", 729250, None, "/"),
+                    (3, "npc:715266", "npc", "魔王(男)", 715266, None, "/"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
+                [
+                    ("优叶", "优叶", 1, "canonical", "global"),
+                    ("帐幕下的酣梦", "帐幕下的酣梦", 2, "canonical", "global"),
+                    ("男魔王", "男魔王", 3, "role_default", "role_default"),
+                    ("魔王(男)", "魔王(男)", 3, "canonical", "role_default"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO fact(entity_id,content_id,field_key,qualifier,ordinal,source_path,value_text,extra_json) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                [
+                    (1, 715315, "birthday", "", 1, "/0", "3月5日", '{"label":"生日"}'),
+                    (1, 715315, "affiliation", "", 1, "/0", "地理协会", '{"label":"所属"}'),
+                    (1, 715315, "skill.talent", "", 1, "/1", "任意角色触发地系印记后增伤5%。", '{"name":"天才测绘师"}'),
+                    (2, 729250, "sigil.main_effect", "", 1, "/3/0", "印记伤害提升30%。", '{"name":"帐幕下的酣梦"}'),
+                    (2, 729250, "sigil.main_effect", "", 2, "/3/1", "地系伤害提升4%。激活条件：技巧之音 ≥Lv.10地之音 ≥Lv.10", '{"name":"觅迹之击"}'),
+                    (2, 729250, "sigil.sub_effect", "", 1, "/4/0", "获得幸运之音2个。", '{"name":"幸运之音"}'),
+                ],
+            )
+            conn.execute(
+                "INSERT INTO pool_pair(character_name,character_cid,sigil_name,sigil_cid,raw_period,start_date,end_date,is_rerun,source_cid,source_path) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("优叶", 715315, "帐幕下的酣梦", 729250, "26.11.13-26.12.04", "2026-11-13", "2026-12-04", 0, 712509, "/0"),
+            )
+            conn.execute(
+                "INSERT INTO chunk(chunk_id,content_id,source_path,scope,heading,block_kind,body,seg) VALUES(1,729250,'/3/0','body','主位效果','skill-more-info','Lv1 30%','lv1 30')"
+            )
+            conn.execute("INSERT INTO jieba_vocab(term,freq) VALUES('优叶',5000)")
+            conn.execute(
+                "INSERT INTO rag_doc(doc_id,doc_key,doc_kind,entity_id,content_id,title,aliases_text,tree_path,summary,source_url) "
+                "VALUES(1,'art:727328','table_doc',NULL,727328,'各角色配音人员表','','','魔王（女）日配：飯田ヒカル','https://www.gamekee.com/stellasora/727328.html')"
+            )
+            conn.execute(
+                "INSERT INTO rag_chunk(chunk_id,doc_id,content_id,source_paths_json,heading_path,body,seg_tokens,chunk_hash,embed_text) "
+                "VALUES(1,1,727328,'[\"/\"]','各角色配音人员表','魔王（女） 日配：飯田ヒカル','魔王 日配 飯田ヒカル','hcv','魔王')"
+            )
+            conn.execute(
+                "INSERT INTO rag_fts(chunk_id,title_seg,aliases_seg,tree_seg,summary_seg,body_seg) "
+                "VALUES(1,'配音','','','','魔王 日配 飯田ヒカル')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        what_rag.clear_runtime_caches()
+        self.conn = what_db.open_db(str(self.db_path), readonly=True)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        what_rag.clear_runtime_caches()
+        self.tmp.cleanup()
+
+    def test_profile_labels_utc_conversion_and_single_url_dedup(self) -> None:
+        src = {"wiki": "2026-11-28T23:39:00.233762+00:00"}
+        r = what_rag.query_text(self.conn, "优叶的生日是什么时候", source_verified=src)
+        self.assertEqual(r.status, "ok")
+        self.assertIn("检索模式：structured", r.content)
+        self.assertIn("资料截至：2026-11-29 07:39", r.content)
+        self.assertIn("- 优叶 生日：3月5日", r.content)
+        self.assertNotIn("birthday", r.content)
+        self.assertEqual(r.content.count("https://www.gamekee.com/stellasora/715315.html"), 1)
+
+        r_aff = what_rag.query_text(self.conn, "优叶所属哪里", source_verified=src)
+        self.assertIn("- 优叶 所属：地理协会", r_aff.content)
+        self.assertNotIn("affiliation", r_aff.content)
+
+    def test_sigil_pair_with_and_without_zhuanwu_no_false_warning(self) -> None:
+        for q in ("优叶的专武和秘纹特效是什么", "优叶的秘纹特效是什么"):
+            r, need_vec = what_rag.needs_semantic_search(self.conn, q)
+            self.assertFalse(need_vec, q)
+            assert r is not None
+            self.assertEqual(r.status, "ok", q)
+            self.assertIn("主位效果1《帐幕下的酣梦》", r.content, q)
+            self.assertIn("主位效果2《觅迹之击》", r.content, q)
+            self.assertIn("激活条件：技巧之音 ≥Lv.10、地之音 ≥Lv.10", r.content, q)
+            self.assertIn("辅位效果1《幸运之音》", r.content, q)
+            self.assertIn("默认初始等级数值", r.content, q)
+            self.assertNotIn("不是秘纹", r.content, q)
+            self.assertNotIn("traveler", r.content, q)
+
+        for tq in ("优叶一命什么效果", "优叶命座效果", "优叶星魂效果", "优叶天赋效果"):
+            r_pre, need_vec = what_rag.needs_semantic_search(self.conn, tq)
+            self.assertFalse(need_vec, tq)
+            assert r_pre is not None
+            self.assertEqual(r_pre.status, "ok", tq)
+            self.assertIn("第1天赋「天才测绘师」", r_pre.content, tq)
+            self.assertNotIn("不是秘纹", r_pre.content, tq)
+
+        r_99, nv99 = what_rag.needs_semantic_search(self.conn, "优叶第99命效果")
+        self.assertFalse(nv99)
+        assert r_99 is not None
+        self.assertEqual(r_99.status, "not_found")
+        self.assertIn("没有第99天赋", r_99.content)
+        self.assertIn("检索模式：structured", r_99.content)
+
+        r_main, nv_main = what_rag.needs_semantic_search(self.conn, "优叶主位效果")
+        self.assertFalse(nv_main)
+        assert r_main is not None
+        self.assertEqual(r_main.status, "not_found")
+        self.assertIn("没有秘纹主位效果", r_main.content)
+        self.assertIn("检索模式：structured", r_main.content)
+
+        # 即便外部直接传 search_mode="structured" 进入 Step 10 RAG，也不得输出 检索模式：structured
+        r_rag = what_rag.query_text(self.conn, "星塔旅人测试闲聊未知词", search_mode="structured")
+        self.assertNotIn("检索模式：structured", r_rag.content)
+
+    def test_missing_cv_does_not_leak_other_character_table(self) -> None:
+        r = what_rag.query_text(self.conn, "男魔王的CV是谁")
+        self.assertEqual(r.status, "not_found")
+        self.assertIn("暂未收录 魔王(男) 的配音", r.content)
+        self.assertNotIn("飯田ヒカル", r.content)
+
+        r_pre, need_vec = what_rag.needs_semantic_search(self.conn, "完全不存在的角色小鼠鼠的CV是谁")
+        self.assertFalse(need_vec)
+        assert r_pre is not None
+        self.assertEqual(r_pre.status, "not_found")
+        self.assertIn("未查到该角色的配音", r_pre.content)
+        self.assertIn("727328.html", r_pre.content)
+        self.assertNotIn("飯田ヒカル", r_pre.content)
+
+        r_tbl, tbl_vec = what_rag.needs_semantic_search(self.conn, "星塔旅人配音表在哪看")
+        self.assertFalse(tbl_vec)
+        assert r_tbl is not None
+        self.assertEqual(r_tbl.status, "ok")
+        self.assertIn("727328.html", r_tbl.content)
 
 
 if __name__ == "__main__":

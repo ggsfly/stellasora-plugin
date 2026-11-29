@@ -121,6 +121,82 @@ _STRIP_FOR_PROBE_RE = re.compile(
 )
 
 
+_FIELD_DISPLAY_LABELS: Dict[str, str] = {
+    "birthday": "生日",
+    "affiliation": "所属",
+    "weapon": "武器",
+    "salary": "薪资",
+    "address": "地址",
+    "experience": "经验",
+    "profile.skill_note": "技能",
+    "sigil.main_effect": "主位效果",
+    "sigil.sub_effect": "辅位效果",
+    "skill.talent": "天赋",
+    "monster.weakness": "弱点",
+}
+
+_KIND_CN: Dict[str, str] = {
+    "traveler": "旅人",
+    "sigil": "秘纹",
+    "npc": "NPC",
+    "monster": "魔物",
+    "collection": "合集",
+    "article": "条目",
+}
+
+
+def _format_verified_time(stamp: Optional[str]) -> str:
+    """ISO 时间戳统一转为东八区 `YYYY-MM-DD HH:MM`（非 ISO 文本原样保留）。"""
+    raw = str(stamp or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return raw
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_CN_TZ)
+    return dt.astimezone(_CN_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def _detect_sigil_pair_intent(query: str, asks_effect: bool) -> bool:
+    """判断问句是否在查询旅人的卡池配套秘纹（玩家常称专武或直接问「某角色的秘纹特效」）。"""
+    if any(w in query for w in ("专武", "配套秘纹", "专属秘纹")):
+        return True
+    return "秘纹" in query and (
+        asks_effect or any(w in query for w in ("叫什么", "是什么", "是啥", "叫啥", "哪张", "哪个"))
+    )
+
+
+def _extract_structured_intents(
+    query: str, fields: Sequence[str], levels: Sequence[int]
+) -> Dict[str, Any]:
+    """统一抽取预检与查询共用的结构化意图标记（天赋/命座、CV、立绘、特效、专武）。"""
+    low = query.lower()
+    talent_ord = _detect_talent_ordinal(query)
+    asks_talent = talent_ord is not None or any(w in query for w in ("天赋", "命座", "星魂"))
+    asks_cv = any(w in low for w in ("声优", "配音", "cv", "中配", "日配"))
+    asks_cv_table = asks_cv and any(
+        w in low for w in ("配音表", "声优表", "cv表", "配音人员表", "全部cv", "所有声优", "有哪些声优")
+    )
+    asks_art = any(w in query for w in ("立绘", "皮肤", "差分", "外观", "图鉴"))
+    asks_effect = any(w in query for w in ("特效", "效果"))
+    asks_sigil_pair = _detect_sigil_pair_intent(query, asks_effect)
+    wants_structured = bool(
+        fields or levels or asks_talent or asks_cv or asks_sigil_pair or asks_art or asks_effect
+    )
+    return {
+        "talent_ord": talent_ord,
+        "asks_talent": asks_talent,
+        "asks_cv": asks_cv,
+        "asks_cv_table": asks_cv_table,
+        "asks_art": asks_art,
+        "asks_effect": asks_effect,
+        "asks_sigil_pair": asks_sigil_pair,
+        "wants_structured": wants_structured,
+    }
+
+
 @dataclass
 class QueryReport:
     status: str                 # ok / not_found / clarify / not_available / no_request
@@ -242,9 +318,14 @@ def _format_report(
     stale_note: str = "",
 ) -> str:
     mode_tag = search_mode if not degraded_reason else f"{search_mode}({degraded_reason})"
-    header = f"状态：{status}｜检索模式：{mode_tag}｜资料截至：{last_verified or '未知'}"
+    ver_text = _format_verified_time(last_verified) or "未知"
+    header = f"状态：{status}｜检索模式：{mode_tag}｜资料截至：{ver_text}"
     if stale_note:
         header += f"｜提示：{stale_note}"
+
+    uniq_urls = [u for u in dict.fromkeys(_sanitize_url(u) for u in urls) if u]
+    only_url = uniq_urls[0] if len(uniq_urls) == 1 else ""
+    inline_url_suffix = f"（{only_url}）" if only_url else ""
 
     lines: List[str] = [header]
     if subject:
@@ -252,8 +333,9 @@ def _format_report(
     for line in facts_lines:
         clean = _sanitize_line(line)
         if clean:
+            if inline_url_suffix and clean.endswith(inline_url_suffix):
+                clean = clean[: -len(inline_url_suffix)].rstrip()
             lines.append(clean)
-    uniq_urls = [u for u in dict.fromkeys(_sanitize_url(u) for u in urls) if u]
     if uniq_urls:
         lines.append("出处链接：" + " ｜ ".join(uniq_urls[:6]))
     for ex in excerpts:
@@ -495,6 +577,7 @@ def needs_semantic_search(
             "user_aliases": user_aliases,
             "source_verified": source_verified,
             "connections": connections,
+            "search_mode": "lexical_only",
             "last_verified": last_verified,
             "stale_note": stale_note,
         }
@@ -526,7 +609,7 @@ def needs_semantic_search(
     # 专题、直链与结构化事实若可确定回答，同样直接返回，无需向量召回
     topic_res = _query_curated_topics(
         conn, q, conn_cfg=conn_cfg, last_verified=(source_verified or {}).get("wiki") or last_verified,
-        search_mode="lexical_only", degraded_reason=None, stale_note=stale_note,
+        search_mode="structured", degraded_reason=None, stale_note=stale_note,
     )
     if topic_res is not None:
         return topic_res, False
@@ -546,28 +629,24 @@ def needs_semantic_search(
                     excerpts=[],
                     notes=[],
                     last_verified=(source_verified or {}).get("wiki") or last_verified,
-                    search_mode="lexical_only",
+                    search_mode="structured",
                     degraded_reason=None,
                 ),
-                search_mode="lexical_only",
+                search_mode="structured",
             ), False
         row = conn.execute("SELECT doc_role FROM article WHERE content_id=?", (cid,)).fetchone()
         if row and row["doc_role"] != "community_post":
             return _summarize_article_by_cid(
                 conn, cid, last_verified=(source_verified or {}).get("wiki") or last_verified,
-                search_mode="lexical_only", degraded_reason=None, stale_note=stale_note,
+                search_mode="structured", degraded_reason=None, stale_note=stale_note,
             ), False
 
-    talent_ord = _detect_talent_ordinal(q)
-    asks_cv = any(w in q.lower() for w in ("声优", "配音", "cv", "中配", "日配"))
-    asks_sigil_pair = any(w in q for w in ("专武", "配套秘纹", "专属秘纹"))
-    asks_art = any(w in q for w in ("立绘", "皮肤", "差分", "外观", "图鉴"))
-    asks_effect = any(w in q for w in ("特效", "效果"))
-    wants_structured = bool(
-        fields or levels or talent_ord is not None or asks_cv or asks_sigil_pair or asks_art or asks_effect
-    )
+    intents = _extract_structured_intents(q, fields, levels)
+    wants_structured = bool(intents["wants_structured"])
     entities, fuzzy_cands = _resolve_entities(conn, q, conn_cfg=conn_cfg, user_aliases=user_aliases)
     if not entities and fuzzy_cands and wants_structured:
+        return run_lexical({"connections": conn_cfg})
+    if not entities and intents["asks_cv"]:
         return run_lexical({"connections": conn_cfg})
     if entities and wants_structured:
         return run_lexical({"connections": conn_cfg})
@@ -644,6 +723,9 @@ def query_text(
     src_ver = dict(source_verified or {})
     wiki_ver = src_ver.get("wiki") or last_verified or ""
 
+    # 确定性规则/结构直查分支在未发生显式降级时标为 structured，避免误导成「混合检索回退」
+    det_mode = "structured" if (search_mode == "lexical_only" and not degraded_reason) else search_mode
+
     # 2. R15 口头查榜引导
     lb_cmds = conn_cfg.get("leaderboard_commands") or {}
     if any(w in q for w in ("多少分", "分数", "排名", "前百", "top100", "榜单", "排行榜", "第几名")) and not any(
@@ -659,11 +741,11 @@ def query_text(
                     excerpts=[],
                     notes=["不要猜测榜单分数，请提示用户使用对应指令"],
                     last_verified=wiki_ver,
-                    search_mode=search_mode,
+                    search_mode=det_mode,
                     degraded_reason=degraded_reason,
                     stale_note=stale_note,
                 )
-                return QueryReport(status="ok", content=content, search_mode=search_mode, degraded_reason=degraded_reason)
+                return QueryReport(status="ok", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 3. TQ10 未来卡池硬闸 & 历史卡池（712509）& TQ9 当前卡池
     if any(pk in q for pk in _POOL_KEYWORDS):
@@ -685,17 +767,17 @@ def query_text(
                 excerpts=[],
                 notes=["严格告知用户不知道/资料库未提供未来卡池排期，禁止把当前或历史卡池当成下期猜测"],
                 last_verified=src_ver.get("pool") or wiki_ver,
-                search_mode=search_mode,
+                search_mode=det_mode,
                 degraded_reason=degraded_reason,
             )
-            return QueryReport(status="not_available", content=content, search_mode=search_mode, degraded_reason=degraded_reason)
+            return QueryReport(status="not_available", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
         if asks_past and not asks_current:
             return _query_past_pools(
                 conn,
                 q,
                 cn_dt=cn_dt,
                 pool_verified=src_ver.get("pool") or wiki_ver,
-                search_mode=search_mode,
+                search_mode=det_mode,
                 degraded_reason=degraded_reason,
                 stale_note=stale_note,
             )
@@ -707,7 +789,7 @@ def query_text(
             server_id=server_id,
             pool_verified=src_ver.get("pool") or wiki_ver,
             include_future_missing=asks_future,
-            search_mode=search_mode,
+            search_mode=det_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
@@ -720,7 +802,7 @@ def query_text(
             current_ts=int(current_dt.timestamp()),
             default_server=server_id,
             cdk_verified=src_ver.get("cdk") or wiki_ver,
-            search_mode=search_mode,
+            search_mode=det_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
@@ -731,7 +813,7 @@ def query_text(
         q,
         conn_cfg=conn_cfg,
         last_verified=wiki_ver,
-        search_mode=search_mode,
+        search_mode=det_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
     )
@@ -748,10 +830,10 @@ def query_text(
             excerpts=[],
             notes=["严格告知用户使用配队攻略功能获取，严禁编造任何编成码"],
             last_verified=wiki_ver,
-            search_mode=search_mode,
+            search_mode=det_mode,
             degraded_reason=degraded_reason,
         )
-        return QueryReport(status="not_available", content=content, search_mode=search_mode, degraded_reason=degraded_reason)
+        return QueryReport(status="not_available", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 6. 精确 URL 直查（stellasora/<cid>.html）
     m_url = _GAMEKEE_URL_CID_RE.search(q)
@@ -769,10 +851,10 @@ def query_text(
                     excerpts=[],
                     notes=[],
                     last_verified=wiki_ver,
-                    search_mode=search_mode,
+                    search_mode=det_mode,
                     degraded_reason=degraded_reason,
                 ),
-                search_mode=search_mode,
+                search_mode=det_mode,
                 degraded_reason=degraded_reason,
             )
         row = conn.execute(
@@ -784,7 +866,7 @@ def query_text(
                 conn,
                 cid,
                 last_verified=wiki_ver,
-                search_mode=search_mode,
+                search_mode=det_mode,
                 degraded_reason=degraded_reason,
                 stale_note=stale_note,
             )
@@ -800,21 +882,22 @@ def query_text(
             excerpts=[],
             notes=[],
             last_verified=wiki_ver,
-            search_mode=search_mode,
+            search_mode=det_mode,
             degraded_reason=degraded_reason,
         )
-        return QueryReport(status="clarify", content=content, search_mode=search_mode, degraded_reason=degraded_reason)
+        return QueryReport(status="clarify", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 8. 实体解析与容错澄清（长标题/合集优先 → 显式/默认形态 → 定制别名 → rapidfuzz/pypinyin）
-    talent_ord = _detect_talent_ordinal(q)
-    asks_cv = any(w in q.lower() for w in ("声优", "配音", "cv", "中配", "日配"))
-    asks_sigil_pair = any(w in q for w in ("专武", "配套秘纹", "专属秘纹"))
-    asks_art = any(w in q for w in ("立绘", "皮肤", "差分", "外观", "图鉴"))
-    asks_effect = any(w in q for w in ("特效", "效果"))
+    intents = _extract_structured_intents(q, fields, levels)
+    talent_ord: Optional[int] = intents["talent_ord"]
+    asks_talent = bool(intents["asks_talent"])
+    asks_cv = bool(intents["asks_cv"])
+    asks_cv_table = bool(intents["asks_cv_table"])
+    asks_art = bool(intents["asks_art"])
+    asks_effect = bool(intents["asks_effect"])
+    asks_sigil_pair = bool(intents["asks_sigil_pair"])
     asks_voice = any(w in q for w in ("语音", "台词"))
-    wants_structured = bool(
-        fields or levels or talent_ord is not None or asks_cv or asks_sigil_pair or asks_art or asks_effect
-    )
+    wants_structured = bool(intents["wants_structured"])
 
     entities, fuzzy_cands = _resolve_entities(
         conn,
@@ -861,7 +944,8 @@ def query_text(
         cand_urls = []
         for fc in fuzzy_cands[:4]:
             url = _URL_TEMPLATE.format(content_id=fc["content_id"]) if fc.get("content_id") else ""
-            cand_lines.append(f"- {fc['canonical_name']}（{fc['kind']}）" + (f" {url}" if url else ""))
+            kind_lbl = _KIND_CN.get(fc["kind"], fc["kind"])
+            cand_lines.append(f"- {fc['canonical_name']}（{kind_lbl}）" + (f" {url}" if url else ""))
             if url:
                 cand_urls.append(url)
         content = _format_report(
@@ -872,11 +956,40 @@ def query_text(
             excerpts=[],
             notes=["请先向用户确认具体是指哪位角色/条目，严禁代替用户猜测数值"],
             last_verified=wiki_ver,
-            search_mode=search_mode,
+            search_mode=det_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
-        return QueryReport(status="clarify", content=content, urls=cand_urls, search_mode=search_mode, degraded_reason=degraded_reason)
+        return QueryReport(status="clarify", content=content, urls=cand_urls, search_mode=det_mode, degraded_reason=degraded_reason)
+
+    # 8.8 明确问某角色 CV 但未解析到实体或相似候选：不穿透到全表 RAG，直接显式返回未收录（显式索要总表时返回配音表页）
+    if not entities and asks_cv:
+        cv_table_cid = int((conn_cfg.get("special_pages") or {}).get("cv_table_cid") or 727328)
+        if asks_cv_table:
+            cv_row = conn.execute("SELECT 1 FROM article WHERE content_id=?", (cv_table_cid,)).fetchone()
+            if cv_row:
+                return _summarize_article_by_cid(
+                    conn,
+                    cv_table_cid,
+                    last_verified=wiki_ver,
+                    search_mode=det_mode,
+                    degraded_reason=degraded_reason,
+                    stale_note=stale_note,
+                )
+        cv_url = _URL_TEMPLATE.format(content_id=cv_table_cid)
+        content = _format_report(
+            status="not_found",
+            subject="配音（CV）查询",
+            facts_lines=[],
+            urls=[cv_url],
+            excerpts=[],
+            notes=["《各角色配音人员表》中未查到该角色的配音（CV）记录，请确认角色名是否准确"],
+            last_verified=wiki_ver,
+            search_mode=det_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+        return QueryReport(status="not_found", content=content, urls=[cv_url], search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 9. 实体命中的确定性结构查询（TQ1 / TQ2 / TQ6 / TQ7 / TQ11 / TQ12 / 立绘 / 面板 / 合集）
     if entities and wants_structured:
@@ -887,12 +1000,14 @@ def query_text(
             fields=fields,
             levels=levels,
             talent_ord=talent_ord,
+            asks_talent=asks_talent,
             asks_cv=asks_cv,
             asks_sigil_pair=asks_sigil_pair,
             asks_art=asks_art,
             asks_effect=asks_effect,
+            conn_cfg=conn_cfg,
             last_verified=wiki_ver,
-            search_mode=search_mode,
+            search_mode=det_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
@@ -904,12 +1019,13 @@ def query_text(
             conn,
             entities[0],
             last_verified=wiki_ver,
-            search_mode=search_mode,
+            search_mode=det_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
 
     # 10. 混合 RAG 召回（隔离 jieba + FTS5 BM25 + 可选向量 dense_candidates RRF）
+    rag_mode = "lexical_only" if search_mode == "structured" else search_mode
     return _query_rag_hybrid(
         conn,
         q,
@@ -920,7 +1036,7 @@ def query_text(
         asks_voice=asks_voice,
         dense_candidates=dense_candidates,
         last_verified=wiki_ver,
-        search_mode=search_mode,
+        search_mode=rag_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
     )
@@ -1106,7 +1222,8 @@ def _query_cdks(
         valid_lines.append(f"- {code}（{reward or '奖励见原页'}，{ddl}）")
 
     if not valid_lines:
-        valid_lines.append(f"截至 {ver_ts or '最近更新'}，{sname}暂无未过期的可用兑换码。")
+        ver_display = _format_verified_time(ver_ts) or "最近更新"
+        valid_lines.append(f"截至 {ver_display}，{sname}暂无未过期的可用兑换码。")
     content = _format_report(
         status="ok",
         subject=f"{sname}兑换码（仅随 /st_update 同步，未实时校验单账号可兑状态）",
@@ -1476,6 +1593,47 @@ def _detect_talent_ordinal(query: str) -> Optional[int]:
     return _parse_cn_or_int(raw)
 
 
+def _format_sigil_effect_text(text: str) -> str:
+    """在展示层为无分隔拼接的「激活条件」与各音符等级之间补全可读分隔符。"""
+    cleaned = re.sub(r"(?<=\S)(激活条件\s*[:：])", r" \1", str(text or ""))
+    return re.sub(r"(≥\s*Lv\.\s*\d+)(?=[\u4e00-\u9fffA-Za-z])", r"\1、", cleaned)
+
+
+def _append_sigil_effect_lines(
+    conn: sqlite3.Connection,
+    *,
+    sigil_entity_id: int,
+    sigil_cid: int,
+    prefix: str,
+    facts_lines: List[str],
+    notes: List[str],
+) -> None:
+    """展开秘纹的主位/辅位效果（带技能名），并在存在升级页签时注明初始等级口径。"""
+    seff = conn.execute(
+        "SELECT field_key, ordinal, value_text, extra_json FROM fact "
+        "WHERE entity_id=? AND field_key IN ('sigil.main_effect','sigil.sub_effect') "
+        "ORDER BY field_key, ordinal",
+        (sigil_entity_id,),
+    ).fetchall()
+    for ef in seff:
+        ex = json.loads(ef["extra_json"]) if ef["extra_json"] else {}
+        sname = str(ex.get("name") or "").strip()
+        elbl = "主位效果" if ef["field_key"] == "sigil.main_effect" else "辅位效果"
+        title_part = f"《{sname}》" if sname else ""
+        facts_lines.append(
+            f"{prefix}{elbl}{ef['ordinal']}{title_part}：{_format_sigil_effect_text(ef['value_text'])}"
+        )
+    if seff:
+        has_more = conn.execute(
+            "SELECT 1 FROM chunk WHERE content_id=? AND block_kind='skill-more-info' LIMIT 1",
+            (sigil_cid,),
+        ).fetchone()
+        if has_more:
+            more_note = "以上秘纹效果为Wiki默认初始等级数值；各升级等级数值见出处链接原页"
+            if more_note not in notes:
+                notes.append(more_note)
+
+
 def _query_structured_on_entities(
     conn: sqlite3.Connection,
     query: str,
@@ -1484,10 +1642,12 @@ def _query_structured_on_entities(
     fields: Sequence[str],
     levels: Sequence[int],
     talent_ord: Optional[int],
+    asks_talent: Optional[bool] = None,
     asks_cv: bool,
     asks_sigil_pair: bool,
     asks_art: bool,
     asks_effect: bool,
+    conn_cfg: Optional[Dict[str, Any]] = None,
     last_verified: str,
     search_mode: str,
     degraded_reason: Optional[str],
@@ -1498,6 +1658,14 @@ def _query_structured_on_entities(
     notes: List[str] = []
     cids: List[int] = []
     subjects: List[str] = []
+    any_paired_sigil = False
+    has_sigil_entity = any(e["kind"] == "sigil" for e in entities)
+    talent_requested = (
+        asks_talent
+        if asks_talent is not None
+        else (talent_ord is not None or any(w in query for w in ("天赋", "命座", "星魂")))
+    )
+    cv_table_cid = int(((conn_cfg or {}).get("special_pages") or {}).get("cv_table_cid") or 727328)
 
     for ent in entities:
         eid = ent["entity_id"]
@@ -1507,8 +1675,8 @@ def _query_structured_on_entities(
         if cid:
             cids.append(cid)
 
-        # 1) TQ12 第 N 天赋（N 命）
-        if talent_ord is not None or "天赋" in query:
+        # 1) TQ12 第 N 天赋（N 命 / 天赋 / 命座 / 星魂）
+        if talent_requested:
             if talent_ord is not None:
                 rows = conn.execute(
                     "SELECT ordinal, value_text, extra_json, content_id FROM fact "
@@ -1529,8 +1697,24 @@ def _query_structured_on_entities(
                 facts_lines.append(
                     f"- {cname} 第{r['ordinal']}天赋" + (f"「{tname}」" if tname else "") + f"：{r['value_text']}（{u}）"
                 )
-            if not rows and cid:
-                urls.append(_URL_TEMPLATE.format(content_id=cid))
+            if not rows:
+                if cid:
+                    urls.append(_URL_TEMPLATE.format(content_id=cid))
+                if talent_ord is not None:
+                    avail_rows = conn.execute(
+                        "SELECT DISTINCT ordinal FROM fact "
+                        "WHERE entity_id=? AND field_key='skill.talent' ORDER BY ordinal",
+                        (eid,),
+                    ).fetchall()
+                    avail_ords = [str(ar["ordinal"]) for ar in avail_rows]
+                    if avail_ords:
+                        notes.append(
+                            f"{cname} 没有第{talent_ord}天赋（共收录 {len(avail_ords)} 个天赋：{', '.join(avail_ords)}）"
+                        )
+                    else:
+                        notes.append(f"{cname} 暂未收录天赋/命座数据")
+                else:
+                    notes.append(f"{cname} 暂未收录天赋/命座数据")
 
         # 2) TQ11 声优（CV）
         if asks_cv:
@@ -1546,15 +1730,21 @@ def _query_structured_on_entities(
                     parts.append(f"{lbl}：{cr['value_text']}")
                     urls.append(_URL_TEMPLATE.format(content_id=cr["content_id"]))
                 facts_lines.append(f"- {cname} 配音｜" + " / ".join(parts))
+            else:
+                urls.append(_URL_TEMPLATE.format(content_id=cv_table_cid))
+                if cid:
+                    urls.append(_URL_TEMPLATE.format(content_id=cid))
+                notes.append(f"《各角色配音人员表》暂未收录 {cname} 的配音（CV）信息")
 
-        # 3) TQ6/TQ7 专武 / 卡池配套秘纹
-        if asks_sigil_pair and cid is not None:
+        # 3) TQ6/TQ7 专武 / 卡池配套秘纹（仅角色实体查询；秘纹自身交由下游 asks_effect 展开）
+        if asks_sigil_pair and cid is not None and ent["kind"] in ("traveler", "npc"):
             pairs = conn.execute(
                 "SELECT DISTINCT sigil_name, sigil_cid, raw_period, source_cid FROM pool_pair "
                 "WHERE character_cid=? ORDER BY pair_id",
                 (cid,),
             ).fetchall()
             if pairs:
+                any_paired_sigil = True
                 if cid:
                     urls.append(_URL_TEMPLATE.format(content_id=cid))
                 for pr in pairs:
@@ -1564,19 +1754,20 @@ def _query_structured_on_entities(
                     if s_url:
                         urls.append(s_url)
                     facts_lines.append(
-                        f"- {cname} 的卡池配套秘纹（玩家常称专武）：《{pr['sigil_name']}》（卡池 {pr['raw_period']}，出自《角色卡池一览》{p_url}）"
+                        f"- {cname}的卡池配套秘纹（玩家常称专武）：《{pr['sigil_name']}》（卡池 {pr['raw_period']}，出自《角色卡池一览》{p_url}）"
                     )
                     if pr["sigil_cid"]:
                         sig_eid_row = conn.execute("SELECT entity_id FROM entity WHERE content_id=?", (pr["sigil_cid"],)).fetchone()
                         if sig_eid_row:
-                            seff = conn.execute(
-                                "SELECT field_key, value_text FROM fact WHERE entity_id=? AND field_key IN ('sigil.main_effect','sigil.sub_effect') ORDER BY field_key, ordinal",
-                                (sig_eid_row["entity_id"],),
-                            ).fetchall()
-                            for ef in seff:
-                                elbl = "主位效果" if ef["field_key"] == "sigil.main_effect" else "辅位效果"
-                                facts_lines.append(f"  · 《{pr['sigil_name']}》{elbl}：{ef['value_text']}")
-            else:
+                            _append_sigil_effect_lines(
+                                conn,
+                                sigil_entity_id=sig_eid_row["entity_id"],
+                                sigil_cid=int(pr["sigil_cid"]),
+                                prefix="  · ",
+                                facts_lines=facts_lines,
+                                notes=notes,
+                            )
+            elif ent["kind"] == "traveler" or any(w in query for w in ("专武", "配套秘纹", "专属秘纹")):
                 notes.append(f"{cname} 在《角色卡池一览》（712509）中暂无配套UP秘纹记录")
 
         # 4) 立绘 / 图鉴入口（715262 等）
@@ -1595,24 +1786,30 @@ def _query_structured_on_entities(
                     f"- {cname} 立绘图鉴：共 {len(ac_rows)} 组 / {total} 张（{grp_str}）｜原页：{u}"
                 )
                 notes.append("只交付原页链接与分组统计，不直接发图")
-
-        # 5) TQ1 秘纹特效 / 效果（展开主位 + 辅位）；若实体为非秘纹且问特效/弱点等页面未载内容，显式说明
-        if asks_effect and not fields:
-            if ent["kind"] == "sigil":
-                seff = conn.execute(
-                    "SELECT field_key, ordinal, value_text FROM fact "
-                    "WHERE entity_id=? AND field_key IN ('sigil.main_effect','sigil.sub_effect') "
-                    "ORDER BY field_key, ordinal",
-                    (eid,),
-                ).fetchall()
-                if seff and cid:
-                    u = _URL_TEMPLATE.format(content_id=cid)
-                    urls.append(u)
-                    for ef in seff:
-                        elbl = "主位效果" if ef["field_key"] == "sigil.main_effect" else "辅位效果"
-                        facts_lines.append(f"- {cname} {elbl}{ef['ordinal']}：{ef['value_text']}")
             else:
-                notes.append(f"{cname} 属于 {ent['kind']}，不是秘纹；若询问的是秘纹或魔物信息请核对名称")
+                urls.append(_URL_TEMPLATE.format(content_id=cid))
+                notes.append(f"{cname} 暂未收录立绘图鉴分组信息")
+
+        # 5) TQ1 秘纹特效 / 效果（展开主位 + 辅位）；仅当未查到配套秘纹且非查询天赋时才提示非秘纹
+        if asks_effect and not fields:
+            if ent["kind"] == "sigil" and cid is not None:
+                u = _URL_TEMPLATE.format(content_id=cid)
+                urls.append(u)
+                _append_sigil_effect_lines(
+                    conn,
+                    sigil_entity_id=eid,
+                    sigil_cid=int(cid),
+                    prefix=f"- {cname} ",
+                    facts_lines=facts_lines,
+                    notes=notes,
+                )
+            elif (
+                not any_paired_sigil
+                and not has_sigil_entity
+                and not talent_requested
+            ):
+                kind_lbl = _KIND_CN.get(ent["kind"], ent["kind"])
+                notes.append(f"{cname} 属于{kind_lbl}，不是秘纹；若询问的是秘纹或魔物信息请核对名称")
 
         # 6) 明确字段 / 面板等级
         for fk in fields:
@@ -1659,23 +1856,48 @@ def _query_structured_on_entities(
                         "WHERE entity_id=? AND field_key=? AND qualifier IN ('level:1','level:90') ORDER BY qualifier",
                         (eid, fk),
                     ).fetchall()
-                    for sr in srows:
-                        ex = json.loads(sr["extra_json"]) if sr["extra_json"] else {}
-                        lbl = ex.get("label") or fk
-                        lv_s = sr["qualifier"].split(":", 1)[1]
-                        u = _URL_TEMPLATE.format(content_id=sr["content_id"])
-                        urls.append(u)
-                        facts_lines.append(f"- {cname} {lv_s}级{lbl}：{sr['value_text']}（{u}）")
+                    if srows:
+                        for sr in srows:
+                            ex = json.loads(sr["extra_json"]) if sr["extra_json"] else {}
+                            lbl = ex.get("label") or fk
+                            lv_s = sr["qualifier"].split(":", 1)[1]
+                            u = _URL_TEMPLATE.format(content_id=sr["content_id"])
+                            urls.append(u)
+                            facts_lines.append(f"- {cname} {lv_s}级{lbl}：{sr['value_text']}（{u}）")
+                    else:
+                        avail = _available_levels(conn, eid)
+                        flabel = _FIELD_DISPLAY_LABELS.get(fk, fk)
+                        if avail and avail != "无等级数据":
+                            notes.append(f"{cname} 暂未收录 1/90 级 {flabel} 数据（可用等级：{avail}）")
+                        else:
+                            notes.append(f"{cname} 暂未收录 {flabel} 面板数据")
+                        if cid:
+                            urls.append(_URL_TEMPLATE.format(content_id=cid))
             else:
                 frows = conn.execute(
-                    "SELECT ordinal, value_text, content_id FROM fact "
+                    "SELECT ordinal, value_text, extra_json, content_id FROM fact "
                     "WHERE entity_id=? AND field_key=? ORDER BY ordinal",
                     (eid, fk),
                 ).fetchall()
-                for fr in frows:
-                    u = _URL_TEMPLATE.format(content_id=fr["content_id"])
-                    urls.append(u)
-                    facts_lines.append(f"- {cname} {fk}：{fr['value_text']}（{u}）")
+                if frows:
+                    for fr in frows:
+                        ex = json.loads(fr["extra_json"]) if fr["extra_json"] else {}
+                        flabel = ex.get("label") or _FIELD_DISPLAY_LABELS.get(fk) or fk
+                        u = _URL_TEMPLATE.format(content_id=fr["content_id"])
+                        urls.append(u)
+                        facts_lines.append(f"- {cname} {flabel}：{fr['value_text']}（{u}）")
+                else:
+                    flabel = _FIELD_DISPLAY_LABELS.get(fk, fk)
+                    if fk in ("sigil.main_effect", "sigil.sub_effect") and ent["kind"] != "sigil":
+                        if not any_paired_sigil and not has_sigil_entity:
+                            kind_lbl = _KIND_CN.get(ent["kind"], ent["kind"])
+                            notes.append(
+                                f"{cname} 属于{kind_lbl}，没有秘纹{flabel}；若查询专武/配套秘纹请说明「专武」或提供秘纹名称"
+                            )
+                    else:
+                        notes.append(f"{cname} 暂未收录{flabel}信息")
+                    if cid:
+                        urls.append(_URL_TEMPLATE.format(content_id=cid))
 
     if not facts_lines and not notes:
         return None

@@ -7,8 +7,9 @@
 ### 主要功能
 
 - **资料查询（WHAT）**：新增默认关闭的 `stellasora_what`。开启并执行过 `/st_update` 建库后，按问题原文返回 GameKee 客观文字证据与完整出处（每行带 `gamekee.com/stellasora/<cid>.html`），不发图、不附队伍码、不停轮，交给 planner 用自然语言回复；纯感叹/抱怨直接收口为 `no_request`。
-- **检索链路（WHAT）**：SQLite FTS5 词面检索 + 宿主 `llm.embed` 向量召回 + FAISS 余弦混合排序（RRF 融合），外加一层确定性硬护栏（纯感叹、未来卡池、口头查榜、兑换码、专题、结构化字段/等级）——硬护栏命中的查询绝不触发远程 embedding。
-- **资料库更新（`/st_update`）**：按树/清单/详情/首页/`indexV2`/CDK 分阶段租约建库（`acquire_write_lease` → `prepare_staging_with_lease` → `build_faiss_for_staging` → `commit_prepared_with_lease` → `release_write_lease`），整批校验未通过则保留旧库；支持 v1→v2 迁移（v1 在线查询显式拒绝并提示重建）与指针回退。
+- **检索链路与嵌入开关（WHAT）**：SQLite FTS5 词面检索 + 宿主 `llm.embed` 向量召回 + FAISS 余弦混合排序（RRF 融合），外加确定性硬护栏（纯感叹、未来卡池、口头查榜、兑换码、专题、结构化字段/等级）——硬护栏命中的查询绝不触发远程 embedding；新增 `[what] embedding_enabled` 开关（`config_version 1.5.0 → 1.6.0`），支持用户自由关闭向量化。
+- **状态诊断指令（`/st_status`）**：新增操作员指令 `/st_status`，不请求上游且不调用 embedding，本地汇报插件版本/配置、资料库代际、当前检索模式（混合检索或建库/运行期/配置关闭回退及原因）、攻略源索引及榜单本地缓存状态。
+- **资料库更新（`/st_update`）**：按树/清单/详情/首页/`indexV2`/CDK 分阶段租约建库（`acquire_write_lease` → `prepare_staging_with_lease` → `build_faiss_for_staging` → `commit_prepared_with_lease` → `release_write_lease`），整批校验未通过则保留旧库；支持 v1→v2 迁移（v1 在线查询显式拒绝并提示重建）与指针回退；完成终报同步输出检索模式。
 
 ### 细节
 
@@ -19,6 +20,7 @@
 - **队伍码与泄码防护**：清洗逻辑改为 `what_rag` 的共享实现（`contains_team_code` / `url_contains_team_code` / `sanitize_content_text`），逐行丢弃含 36 位编成码（含 URL query/path 解码后）或 `队伍码：` 的行，插件侧只做转发，不再维护第二份正则与词表。
 - **事件循环**：`on_load` 的建目录/读状态/捡索引快照收拢进 `_init_storage_sync()` 经 `to_thread` 执行；榜单目录改为纯路径拼接 `_lb_data_dir()`，`mkdir` 只发生在初始化与写盘线程；卸载时在线程池里清理 `what_rag`/`what_embed` 的运行时缓存。
 - **单次查询开库次数**：预检与查询各自在 `to_thread` 内开关只读连接，跨 `await` 只携带 `expected_generation` 做代际校验（切代即丢弃旧代 FAISS 命中并标 `generation_switched`），语义查询路径由 3 次开库降为 2 次。
+- **结构化检索输出优化（WHAT）**：修复查角色专武/秘纹或天赋效果时误附加「属于 traveler，不是秘纹」矛盾提示；补全旅人「秘纹特效」直查配套秘纹；秘纹主/辅位效果展示补齐技能名、分隔「激活条件」各音符等级并注明初始等级口径；个人档案字段读取中文标签（不再输出 `birthday`/`affiliation` 等英文键）；`资料截至` 统一转为东八区 `YYYY-MM-DD HH:MM`；确定性直查标注 `检索模式：structured` 并对单来源 URL 去重；CV 表未收录角色直接显式返回未收录，避免漏入全表片段。
 - **测试**：`tests/test_what_runtime.py` 迁移到生产 v2 契约（`what_query.needs_semantic_search`/`query_text`、库侧租约 API、宿主环境复用与兼容范围断言、真实快照走 `what_rag._extract_fields_and_levels` + `what_query.run_query`）。
 
 ## [1.5.2] - 2026-11-23
