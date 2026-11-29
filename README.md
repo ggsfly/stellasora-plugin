@@ -179,9 +179,12 @@ python tools/bili_update.py --dry-run                     # 尝试列表扫描�
 ## 测试
 
 ```bash
-F:/MaiBot/.venv/Scripts/python.exe tests/test_all.py           # 全量
-F:/MaiBot/.venv/Scripts/python.exe tests/test_all.py G U V     # 指定节
+F:/MaiBot/.venv/Scripts/python.exe -X utf8 -B -m pytest -p no:cacheprovider tests -v     # 统一跑全量（test_all.py + test_what.py）
+F:/MaiBot/.venv/Scripts/python.exe -X utf8 -B tests/test_all.py G U V W                  # 指定节快速回归
+F:/MaiBot/.venv/Scripts/python.exe -X utf8 -B tests/test_what.py                          # 单独跑 what 内核单测
 ```
+
+> 说明：全量真实语料回归（`RealCorpusTests`、`GoldCorpusTests`、`RealSnapshotRagTests` 与 `W7e/W7f`）依赖本地 `.gitignore` 忽略的离线研究快照 `.zcode/what-research/20261125-full/` 与 `.zcode/what-research/20261125-offline-eval/gold.json`；在干净检出仓库中缺少该快照时，上述依赖快照的用例会自动跳过（`SKIP`），其余单测与插件接线测试仍全部执行。
 
 ## 许可
 

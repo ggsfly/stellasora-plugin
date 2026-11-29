@@ -29,6 +29,12 @@ import what_cards
 
 _CN_TZ = timezone(timedelta(hours=8))
 _URL_TEMPLATE = "https://www.gamekee.com/stellasora/{content_id}.html"
+_COMICS_PAGE_URL = "https://www.gamekee.com/stellasora/second/211512"
+_DEFAULT_COMICS_TRIGGERS = (
+    "官方漫画", "星塔旅人官方漫画", "星塔旅人漫画", "星塔漫画", "看漫画", "漫画板块",
+    "四格漫画", "官方四格", "加载漫画", "星塔巡游", "诺瓦涂鸦", "小禾小剧场",
+    "琥珀小剧场", "魔王酱小剧场", "魔王小剧场", "夏日魔王小剧场", "小剧场", "游戏鉴赏",
+)
 _URL_STRIP_RE = re.compile(r"https?://[^\s｜|]+")
 _TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{36}={0,2}")
 _NUM_TOKEN_RE = re.compile(r"\d+(?:,\d+)*(?:\.\d+)?(?:\s*[%％])?")
@@ -607,39 +613,25 @@ def needs_semantic_search(
         return run_lexical({"connections": conn_cfg})
 
     # 专题、直链与结构化事实若可确定回答，同样直接返回，无需向量召回
+    # 明确带了单篇 GameKee 文章 URL 时优先直查该条目，不让周围自然语言被专题抢走
+    url_res = _query_explicit_article_url(
+        conn,
+        q,
+        conn_cfg=conn_cfg,
+        last_verified=(source_verified or {}).get("wiki") or last_verified,
+        search_mode="structured",
+        degraded_reason=None,
+        stale_note=stale_note,
+    )
+    if url_res is not None:
+        return url_res, False
+
     topic_res = _query_curated_topics(
         conn, q, conn_cfg=conn_cfg, last_verified=(source_verified or {}).get("wiki") or last_verified,
         search_mode="structured", degraded_reason=None, stale_note=stale_note,
     )
     if topic_res is not None:
         return topic_res, False
-
-    m_url = _GAMEKEE_URL_CID_RE.search(q)
-    if m_url:
-        cid = int(m_url.group(1))
-        heart_key_cid = int((conn_cfg.get("special_pages") or {}).get("heart_key_cid") or 726575)
-        if cid == heart_key_cid and "心钥" not in q:
-            return QueryReport(
-                status="not_found",
-                content=_format_report(
-                    status="not_found",
-                    subject="",
-                    facts_lines=["该条心钥整理页面仅在明确查询「心钥」内容时开放检索。"],
-                    urls=[],
-                    excerpts=[],
-                    notes=[],
-                    last_verified=(source_verified or {}).get("wiki") or last_verified,
-                    search_mode="structured",
-                    degraded_reason=None,
-                ),
-                search_mode="structured",
-            ), False
-        row = conn.execute("SELECT doc_role FROM article WHERE content_id=?", (cid,)).fetchone()
-        if row and row["doc_role"] != "community_post":
-            return _summarize_article_by_cid(
-                conn, cid, last_verified=(source_verified or {}).get("wiki") or last_verified,
-                search_mode="structured", degraded_reason=None, stale_note=stale_note,
-            ), False
 
     intents = _extract_structured_intents(q, fields, levels)
     wants_structured = bool(intents["wants_structured"])
@@ -807,7 +799,20 @@ def query_text(
             stale_note=stale_note,
         )
 
-    # 5. TQ4 官方漫画 / TQ3 表情包 / R8 材料 / R11 外部工具专题快捷路由
+    # 5. 精确 URL 直查（stellasora/<cid>.html）：显式附带具体文章链接时优先直查该篇，不被主题词截走
+    url_res = _query_explicit_article_url(
+        conn,
+        q,
+        conn_cfg=conn_cfg,
+        last_verified=wiki_ver,
+        search_mode=det_mode,
+        degraded_reason=degraded_reason,
+        stale_note=stale_note,
+    )
+    if url_res is not None:
+        return url_res
+
+    # 6. TQ4 官方漫画与小剧场 / TQ3 表情包 / R8 材料 / R11 外部工具专题快捷路由
     topic_res = _query_curated_topics(
         conn,
         q,
@@ -820,7 +825,7 @@ def query_text(
     if topic_res is not None:
         return topic_res
 
-    # 5.5 裸问「队伍码」时明确拒发码并引导使用 stellasora_how，不被自身词面过滤误吞
+    # 6.5 裸问「队伍码」时明确拒发码并引导使用 stellasora_how，不被自身词面过滤误吞
     if "队伍码" in q and not any(k in q for k in ("水系", "火系", "地系", "风系", "光系", "暗系")):
         content = _format_report(
             status="not_available",
@@ -834,42 +839,6 @@ def query_text(
             degraded_reason=degraded_reason,
         )
         return QueryReport(status="not_available", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
-
-    # 6. 精确 URL 直查（stellasora/<cid>.html）
-    m_url = _GAMEKEE_URL_CID_RE.search(q)
-    if m_url:
-        cid = int(m_url.group(1))
-        heart_key_cid = int((conn_cfg.get("special_pages") or {}).get("heart_key_cid") or 726575)
-        if cid == heart_key_cid and "心钥" not in q:
-            return QueryReport(
-                status="not_found",
-                content=_format_report(
-                    status="not_found",
-                    subject="",
-                    facts_lines=["该条心钥整理页面仅在明确查询「心钥」内容时开放检索。"],
-                    urls=[],
-                    excerpts=[],
-                    notes=[],
-                    last_verified=wiki_ver,
-                    search_mode=det_mode,
-                    degraded_reason=degraded_reason,
-                ),
-                search_mode=det_mode,
-                degraded_reason=degraded_reason,
-            )
-        row = conn.execute(
-            "SELECT content_id, title, title_alt, source_url, doc_role FROM article WHERE content_id=?",
-            (cid,),
-        ).fetchone()
-        if row and row["doc_role"] != "community_post":
-            return _summarize_article_by_cid(
-                conn,
-                cid,
-                last_verified=wiki_ver,
-                search_mode=det_mode,
-                degraded_reason=degraded_reason,
-                stale_note=stale_note,
-            )
 
     # 7. 多等级防交叉配对检查
     fields, levels = _extract_fields_and_levels(q)
@@ -1018,6 +987,7 @@ def query_text(
         return _query_collection_entity(
             conn,
             entities[0],
+            conn_cfg=conn_cfg,
             last_verified=wiki_ver,
             search_mode=det_mode,
             degraded_reason=degraded_reason,
@@ -1239,6 +1209,74 @@ def _query_cdks(
     return QueryReport(status="ok", content=content, urls=[page_url], search_mode=search_mode, degraded_reason=degraded_reason)
 
 
+def _query_explicit_article_url(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    conn_cfg: Dict[str, Any],
+    last_verified: str,
+    search_mode: str,
+    degraded_reason: Optional[str],
+    stale_note: str,
+) -> Optional[QueryReport]:
+    """直查问题里显式附带的 `gamekee.com/stellasora/<cid>.html` 单篇文章。"""
+    m_url = _GAMEKEE_URL_CID_RE.search(query)
+    if not m_url:
+        return None
+    cid = int(m_url.group(1))
+    heart_key_cid = int((conn_cfg.get("special_pages") or {}).get("heart_key_cid") or 726575)
+    if cid == heart_key_cid and "心钥" not in query:
+        return QueryReport(
+            status="not_found",
+            content=_format_report(
+                status="not_found",
+                subject="",
+                facts_lines=["该条心钥整理页面仅在明确查询「心钥」内容时开放检索。"],
+                urls=[],
+                excerpts=[],
+                notes=[],
+                last_verified=last_verified,
+                search_mode=search_mode,
+                degraded_reason=degraded_reason,
+            ),
+            search_mode=search_mode,
+            degraded_reason=degraded_reason,
+        )
+    row = conn.execute("SELECT doc_role FROM article WHERE content_id=?", (cid,)).fetchone()
+    if row and row["doc_role"] != "community_post":
+        return _summarize_article_by_cid(
+            conn,
+            cid,
+            last_verified=last_verified,
+            search_mode=search_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+    return None
+
+
+def _official_comics_topic(conn_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """取 `topic_collections` 中的 `official_comics` 条目，未配置时返回空映射。"""
+    for topic in conn_cfg.get("topic_collections") or []:
+        if isinstance(topic, dict) and topic.get("topic_id") == "official_comics":
+            return topic
+    return {}
+
+
+def _official_comics_url(topic: Dict[str, Any]) -> str:
+    """`official_comics` 的 GameKee 游戏鉴赏总入口地址。"""
+    return str(topic.get("url") or _COMICS_PAGE_URL)
+
+
+def _official_comics_entry_ids(topic: Dict[str, Any]) -> Set[int]:
+    """`official_comics` 六个栏目的 entry_id（星塔巡游/诺瓦涂鸦/小禾小剧场/琥珀小剧场/魔王酱小剧场/加载漫画）。"""
+    entry_ids: Set[int] = set()
+    for pe in topic.get("primary_entries") or []:
+        if isinstance(pe, dict) and pe.get("entry_id") is not None:
+            entry_ids.add(int(pe["entry_id"]))
+    return entry_ids
+
+
 def _query_curated_topics(
     conn: sqlite3.Connection,
     query: str,
@@ -1286,30 +1324,40 @@ def _query_curated_topics(
             )
             return QueryReport(status="ok", content=content, matched_cids=[emoji_cid], urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
-    # 2) TQ4 官方漫画（仅在不是特指某人如密涅瓦时）
-    if any(t in query for t in ("官方漫画", "星塔旅人漫画", "星塔漫画", "看漫画", "漫画板块")) or (
-        "漫画" in query and not any(k in query for k in ("密涅瓦", "加载漫画", "少女漫画"))
-    ):
-        doc = conn.execute("SELECT * FROM rag_doc WHERE doc_key='card:topic:official_comics'").fetchone()
-        if doc:
-            chunk = conn.execute("SELECT body FROM rag_chunk WHERE doc_id=? LIMIT 1", (doc["doc_id"],)).fetchone()
-            body_lines = (chunk["body"] if chunk else "").splitlines()
-            urls = re.findall(r"https?://[^\s）)]+", chunk["body"] if chunk else "")
-            if doc["source_url"] and doc["source_url"] not in urls:
-                urls.insert(0, doc["source_url"])
-            content = _format_report(
-                status="ok",
-                subject="星塔旅人漫画板块（GameKee 游戏鉴赏）",
-                facts_lines=body_lines,
-                urls=urls,
-                excerpts=[],
-                notes=["主要可看「星塔巡游」和「诺瓦涂鸦」两个栏目，「加载漫画」为补充条目"],
-                last_verified=last_verified,
-                search_mode=search_mode,
-                degraded_reason=degraded_reason,
-                stale_note=stale_note,
-            )
-            return QueryReport(status="ok", content=content, urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
+    # 2) TQ4 官方漫画与小剧场（GameKee 游戏鉴赏页；复用实体规范化以剥离带空格/全半角的「涂鸦彩虹」，并排除人物特指）
+    comics_topic = _official_comics_topic(conn_cfg)
+    comics_url = _official_comics_url(comics_topic)
+    raw_triggers = comics_topic.get("triggers")
+    comics_triggers = [
+        nt
+        for nt in (
+            what_cards.norm_key(str(t))
+            for t in (raw_triggers if isinstance(raw_triggers, list) and raw_triggers else _DEFAULT_COMICS_TRIGGERS)
+        )
+        if nt
+    ]
+    comics_probe = what_cards.norm_key(query).replace("涂鸦彩虹", "")
+    comics_hit = (
+        any(t in comics_probe for t in comics_triggers)
+        or ("诺瓦" in comics_probe and "涂鸦" in comics_probe)
+        or ("漫画" in comics_probe and not any(k in comics_probe for k in ("密涅瓦", "少女漫画")))
+    )
+    if comics_hit:
+        content = _format_report(
+            status="ok",
+            subject="星塔旅人官方漫画与小剧场（GameKee 游戏鉴赏）",
+            facts_lines=[
+                f"官方漫画、加载漫画、星塔巡游、诺瓦涂鸦、小禾小剧场、琥珀小剧场、魔王酱小剧场等均可直接在该网页查看：{comics_url}"
+            ],
+            urls=[comics_url],
+            excerpts=[],
+            notes=[f"请直接向用户发送该网页地址：{comics_url}"],
+            last_verified=last_verified,
+            search_mode=search_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+        return QueryReport(status="ok", content=content, urls=[comics_url], search_mode=search_mode, degraded_reason=degraded_reason)
 
     # 3) R8 养成材料（只返回对应原页链接，不加啰嗦尾句）
     if any(w in query for w in ("养成材料", "突破材料", "升阶材料", "升级材料", "材料表")):
@@ -1932,12 +1980,34 @@ def _query_collection_entity(
     conn: sqlite3.Connection,
     ent: Dict[str, Any],
     *,
+    conn_cfg: Dict[str, Any],
     last_verified: str,
     search_mode: str,
     degraded_reason: Optional[str],
     stale_note: str,
 ) -> QueryReport:
     eid = ent["entity_id"]
+    comics_topic = _official_comics_topic(conn_cfg)
+    comics_url = _official_comics_url(comics_topic)
+    entry_id = ent.get("entry_id")
+    # 官方漫画/小剧场栏目合集：与专题路由一致，统一直达 GameKee 游戏鉴赏总入口
+    if entry_id is not None and int(entry_id) in _official_comics_entry_ids(comics_topic):
+        content = _format_report(
+            status="ok",
+            subject=f"目录合集：{ent['canonical_name']}（官方漫画与小剧场）",
+            facts_lines=[
+                f"{ent['canonical_name']} 是 GameKee「游戏鉴赏」下的官方漫画/小剧场栏目，"
+                f"官方漫画、加载漫画、星塔巡游、诺瓦涂鸦、小禾小剧场、琥珀小剧场、魔王酱小剧场等均可直接在该网页查看：{comics_url}"
+            ],
+            urls=[comics_url],
+            excerpts=[],
+            notes=[f"请直接向用户发送该网页地址：{comics_url}"],
+            last_verified=last_verified,
+            search_mode=search_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+        return QueryReport(status="ok", content=content, urls=[comics_url], search_mode=search_mode, degraded_reason=degraded_reason)
     doc = conn.execute("SELECT * FROM rag_doc WHERE entity_id=? AND doc_kind='collection_card'", (eid,)).fetchone()
     if not doc:
         return QueryReport(status="not_found", content=f"状态：not_found｜对象：{ent['canonical_name']}", search_mode=search_mode)

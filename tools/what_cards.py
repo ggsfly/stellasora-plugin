@@ -637,9 +637,16 @@ def project_rag_documents(
         topic_extra = topic_by_entry.get(entry_id)
         topic_aliases: List[str] = list(aliases_by_eid.get(eid, []))
         extra_note = ""
+        source_url = first_url or f"https://www.gamekee.com/stellasora/second/{entry_id}"
         if topic_extra:
             topic_aliases.extend(topic_extra.get("triggers") or [])
+            topic_url = str(topic_extra.get("url") or "").strip()
+            if not topic_url and topic_extra.get("topic_id") == "official_comics":
+                topic_url = "https://www.gamekee.com/stellasora/second/211512"
             extra_note = f"\n所属主题：{topic_extra.get('title', '')}（{topic_extra.get('note', '')}）"
+            if topic_url:
+                extra_note += f"\n总入口地址：{topic_url}"
+                source_url = topic_url
         body = (
             f"目录合集：{col['canonical_name']}（共 {len(children)} 篇）{extra_note}\n"
             + "\n".join(child_lines)
@@ -653,7 +660,7 @@ def project_rag_documents(
             aliases_list=topic_aliases,
             tree_path=col_path,
             summary=f"合集《{col['canonical_name']}》共 {len(children)} 篇",
-            source_url=first_url or f"https://www.gamekee.com/stellasora/second/{entry_id}",
+            source_url=source_url,
             chunks=[("合集目录", body, json.dumps(["/"], ensure_ascii=False))],
         )
 
@@ -663,8 +670,12 @@ def project_rag_documents(
             continue
         tid = topic.get("topic_id")
         if tid == "official_comics":
-            lines: List[str] = ["星塔旅人漫画可查看 GameKee「游戏鉴赏」下的主要栏目："]
-            rep_url = "https://www.gamekee.com/stellasora"
+            comics_url = str(topic.get("url") or "https://www.gamekee.com/stellasora/second/211512")
+            lines: List[str] = [
+                f"星塔旅人官方漫画与小剧场总入口（GameKee 游戏鉴赏）：{comics_url}",
+                f"官方漫画、加载漫画、星塔巡游、诺瓦涂鸦、小禾小剧场、琥珀小剧场、魔王酱小剧场等均可直接在该网页查看：{comics_url}",
+                "各栏目（游戏鉴赏下的独立板块）：",
+            ]
             for pe in topic.get("primary_entries") or []:
                 en_id = int(pe["entry_id"])
                 en_row = conn.execute("SELECT path FROM entry WHERE entry_id=?", (en_id,)).fetchone()
@@ -680,8 +691,6 @@ def project_rag_documents(
                 if sub:
                     s0 = sub[0]
                     s_url = s0["source_url"] or f"https://www.gamekee.com/stellasora/{s0['content_id']}.html"
-                    if rep_url == "https://www.gamekee.com/stellasora":
-                        rep_url = s_url
                     sample_str = f"（共 {len(sub)} 篇，代表：{s0['title']} {s_url}）"
                 lines.append(f"- {pe['name']}板块{sample_str}")
             for scid in topic.get("secondary_content_ids") or []:
@@ -695,7 +704,7 @@ def project_rag_documents(
                 aliases_list=topic.get("triggers") or [],
                 tree_path="/游戏鉴赏/官方漫画",
                 summary=topic.get("note") or "",
-                source_url=rep_url,
+                source_url=comics_url,
                 chunks=[("官方漫画板块", "\n".join(lines), json.dumps(["/"], ensure_ascii=False))],
             )
 
