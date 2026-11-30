@@ -2484,18 +2484,63 @@ async def run_section_s() -> None:
         )
         n_sent = len(ctx.send.sent)
         n_fwd = len(ctx.send.forwarded)
-        bad_arg = await p.handle_lb_bb(stream_id="stream_s15", group_id="id_ok", args="火星服", platform="qq")
+        bad_arg = await p.handle_lb_bb(
+            stream_id="stream_s15", group_id="id_ok",
+            matched_groups={"args": "火星服"}, platform="qq")
         check("S16 未知区服发出提示且不取数/不发送",
               bad_arg[0] is True and len(ctx.send.sent) == n_sent + 1
               and "不认识这个服务器" in ctx.send.sent[-1][1]
               and len(ctx.send.forwarded) == n_fwd and not seen_regions,
               f"res={bad_arg} sent={len(ctx.send.sent) - n_sent} resolve={seen_regions}")
         multi_arg = await p.handle_lb_bb(
-            stream_id="stream_s16", group_id="id_ok", args="日服 韩服", platform="qq")
+            stream_id="stream_s16", group_id="id_ok",
+            matched_groups={"args": "日服 韩服"}, platform="qq")
         check("S16b 多服参数提示分两条发送",
               multi_arg[0] is True and "只能查询一个服务器" in ctx.send.sent[-1][1]
               and len(ctx.send.forwarded) == n_fwd,
               f"res={multi_arg}")
+
+        # S16c 派发层回归：区服参数只存在于宿主的命名捕获组里。
+        # 宿主派发命令注入的是 text/stream_id/matched_groups 等固定字段
+        # （component_query.invoke_args），没有顶层 args；handler 声明 args 形参
+        # 时参数会被静默丢弃、永远回落国服，而 S15 直接测解析函数绕过了这一层。
+        # 这里用真实装饰器 pattern 的 groupdict、按宿主注入形状调用绑定方法，
+        # 只在投递入口 spy (mode, region)，其余链路原样走。
+        seen_dispatch: list = []
+        orig_deliver = p._deliver_lb_board
+        plug.resolve_current_board = (
+            lambda mode, lb_dir=None, proxy_url=None, region="cn", cache=None: ("bb", "bb13"))
+        plug.load_board_for_render = (
+            lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                slim["regions"]["cn"], "【联合讨伐 S13】", 0.0))
+
+        async def _spy_deliver(mode, stream_id, region="cn", **kw):
+            seen_dispatch.append((mode, region))
+            return await orig_deliver(mode, stream_id, region, **kw)
+
+        cases = (
+            ("/st_bb en", "bb", "en"),
+            ("/st_bb 国际服", "bb", "en"),
+            ("/st_fe 日服", "fe", "jp"),
+            ("/st_bb", "bb", "cn"),
+            ("/st_fe 美服", "fe", "en"),
+        )
+        p._deliver_lb_board = _spy_deliver
+        try:
+            for idx, (raw, mode, _expect_region) in enumerate(cases):
+                handler = p.handle_lb_fe if mode == "fe" else p.handle_lb_bb
+                pattern = re.compile(handler.__maibot_component_info__.command_pattern)
+                m = pattern.match(raw)
+                await handler(
+                    text=raw, stream_id=f"stream_s16c_{idx}", group_id="id_ok",
+                    platform="qq", user_id="u1", is_local_operator=False,
+                    matched_groups=m.groupdict(),
+                )
+        finally:
+            del p.__dict__["_deliver_lb_board"]
+        check("S16c 命令区服参数经 matched_groups 抵达投递层（不回落国服）",
+              seen_dispatch == [("bb", "en"), ("bb", "en"), ("fe", "jp"), ("bb", "cn"), ("fe", "en")],
+              f"dispatch={seen_dispatch}")
     finally:
         plug.resolve_current_board = orig_resolve
         plug.load_board_for_render = orig_load

@@ -2419,9 +2419,21 @@ class StellaSoraPlugin(MaiBotPlugin):
                     "可加区服参数（国服/日服/国际服/韩服/台服/全球），不填默认国服",
         pattern=r"^/st_bb(?:\s+(?P<args>.+))?$",
     )
-    async def handle_lb_bb(self, args: str = "", stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
-        """查询当期联合讨伐排行榜（所有人可用，受黑白名单约束）。"""
-        return await self._handle_lb_board("bb", args=args, stream_id=stream_id, **kwargs)
+    async def handle_lb_bb(
+        self,
+        stream_id: str = "",
+        *,
+        matched_groups: Optional[Dict[str, Optional[str]]] = None,
+        **kwargs: Any,
+    ) -> Tuple[bool, str, int]:
+        """查询当期联合讨伐排行榜（所有人可用，受黑白名单约束）。
+
+        区服参数只存在于宿主正则的命名捕获组：宿主派发命令时注入的是
+        text/stream_id/matched_groups 等固定字段（component_query.invoke_args），
+        不会把捕获组展开成同名形参，声明 args 形参只能永远拿到默认空值。
+        """
+        return await self._handle_lb_board(
+            "bb", stream_id=stream_id, matched_groups=matched_groups, **kwargs)
 
     @Command(
         "st_fe",
@@ -2429,9 +2441,16 @@ class StellaSoraPlugin(MaiBotPlugin):
                     "可加区服参数（国服/日服/国际服/韩服/台服/全球），不填默认国服",
         pattern=r"^/st_fe(?:\s+(?P<args>.+))?$",
     )
-    async def handle_lb_fe(self, args: str = "", stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
+    async def handle_lb_fe(
+        self,
+        stream_id: str = "",
+        *,
+        matched_groups: Optional[Dict[str, Optional[str]]] = None,
+        **kwargs: Any,
+    ) -> Tuple[bool, str, int]:
         """查询当期终焉绝响排行榜（所有人可用，受黑白名单约束）。"""
-        return await self._handle_lb_board("fe", args=args, stream_id=stream_id, **kwargs)
+        return await self._handle_lb_board(
+            "fe", stream_id=stream_id, matched_groups=matched_groups, **kwargs)
 
     # 榜单工具（stellasora_leaderboard）与 /st_bb・/st_fe 共用 _deliver_lb_board：用户问到哪个榜，
     # 就把整榜直发到当前聊天，回执不带名次文本；因此 planner 只需单独调用、无需另行回复。
@@ -2591,14 +2610,20 @@ class StellaSoraPlugin(MaiBotPlugin):
         return ""
 
     async def _handle_lb_board(
-        self, mode: str, args: str = "", stream_id: str = "", **kwargs: Any
+        self,
+        mode: str,
+        stream_id: str = "",
+        *,
+        matched_groups: Optional[Dict[str, Optional[str]]] = None,
+        **kwargs: Any,
     ) -> Tuple[bool, str, int]:
         """排行榜双命令入口：鉴权+平台 → 参数解析 → 发送目标 → 共用投递体。
 
-        kwargs 必须从命令 handler 透传（宿主注入的 group_id/user_id 为 _denied
-        依据，漏传即空身份导致白名单模式全拒）。宿主对命令返回值只记日志不发送
-        （self-send 约定），返回值仅作执行摘要；因此参数错误必须自己 send.text，
-        只 return 的话用户在群里什么也看不到。
+        区服参数取自宿主正则的命名捕获组（matched_groups["args"]，无参数时为
+        None），没有独立形参可用。kwargs 必须从命令 handler 透传（宿主注入的
+        group_id/user_id 为 _denied 依据，漏传即空身份导致白名单模式全拒）。宿主
+        对命令返回值只记日志不发送（self-send 约定），返回值仅作执行摘要；因此
+        参数错误必须自己 send.text，只 return 的话用户在群里什么也看不到。
 
         命令只收单个区服（多服请分开发或让 planner 用自然语言一次问）：
         一条命令刷出两三份整榜的观感太差，而工具侧能一次带多个区服。
@@ -2610,7 +2635,8 @@ class StellaSoraPlugin(MaiBotPlugin):
         if not effective_stream_id:
             return False, "缺少发送目标（stream_id）。", 1
 
-        region, problem = self._parse_lb_region_arg(args)
+        raw_args = matched_groups.get("args") if matched_groups is not None else None
+        region, problem = self._parse_lb_region_arg(raw_args)
         if problem is not None:
             # 解析失败发生在取数/渲染/写去重之前，只发一条提示
             failure = await self._send_lb_text(problem, effective_stream_id, "排行榜参数提示")
