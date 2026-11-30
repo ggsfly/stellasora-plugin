@@ -1860,7 +1860,7 @@ def run_section_r() -> None:
             }
             fresh_payload = {"regions": json.loads(json.dumps(regions))}
             orig_load_top2 = lbmod.load_top
-            lbmod.load_top = lambda d, sid: (None, float("inf"))  # 强制走"上游"分支
+            lbmod.load_top = lambda d, sid: (None, None)  # 强制走"上游"分支
             counter = {"n": 0}
 
             def fresh_fetch_counted(d, sid, proxy_url=None, force_update=False):
@@ -1943,7 +1943,7 @@ def run_section_r() -> None:
                 # R4g 同一请求内终态 memo：首服 404 后，次服不得因重试而"突然有数据"
                 lbmod.fetch_leaderboard_board = (
                     lambda d, sid, proxy_url=None, force_update=False: (None, "not_found"))
-                lbmod.load_top = lambda d, sid: (None, float("inf"))
+                lbmod.load_top = lambda d, sid: (None, None)
                 shared_req: dict = {}
                 first_err = ""
                 try:
@@ -1967,7 +1967,7 @@ def run_section_r() -> None:
                       f"first={first_err} second={second_err}")
 
                 # R4h 跨分钟：同一份共享快照被两个区服消费时，"更新于"必须指向同一时刻
-                lbmod.load_top = lambda d, sid: (None, float("inf"))
+                lbmod.load_top = lambda d, sid: (None, None)
                 lbmod.fetch_leaderboard_board = (
                     lambda d, sid, proxy_url=None, force_update=False: ({"regions": {
                         k: {"total": 1, "last_refresh": "1",
@@ -1994,6 +1994,37 @@ def run_section_r() -> None:
                           f"at1={at1:.1f} at2={at2:.1f} shown={shown1}/{shown2}")
                 finally:
                     lbmod.time.time = orig_time_mod
+
+                # R4i 陈旧降级时，刷新失败花掉的等待不得算进抓取时刻
+                slow_dir = Path(tempfile.mkdtemp(prefix="stellasora_slow_"))
+                stamp_real = time.time() - 3600
+                (slow_dir / "bb96_top.json").write_text(
+                    json.dumps({"timestamp": int(stamp_real), "data": {"regions": {
+                        k: {"total": 1, "last_refresh": "1", "top": [
+                            {"rank": 1, "id": "1", "name": k, "score": 1}]}
+                        for k in ("cn", "jp")}}}, ensure_ascii=False), encoding="utf-8")
+                lbmod.load_top = orig_load_top2
+
+                def slow_fail(d, sid, proxy_url=None, force_update=False):
+                    # 模拟一次耗时 65 秒才失败的刷新
+                    clock_slow[0] += 65
+                    return None, "error"
+
+                clock_slow = [time.time()]
+                orig_time_slow = lbmod.time.time
+                lbmod.time.time = lambda: clock_slow[0]
+                lbmod.fetch_leaderboard_board = slow_fail
+                try:
+                    slow_shared: dict = {}
+                    _sd1, _sh, sat1 = lbmod.load_board_for_render(
+                        "bb", "bb96", 10, slow_dir, region="cn", cache=slow_shared)
+                    _sd2, _sh2, sat2 = lbmod.load_board_for_render(
+                        "bb", "bb96", 10, slow_dir, region="jp", cache=slow_shared)
+                    check("R4i 陈旧降级沿用落盘时间戳（刷新耗时不计入抓取时刻）",
+                          abs(sat1 - int(stamp_real)) < 1 and sat1 == sat2,
+                          f"stamp={int(stamp_real)} at1={sat1:.0f} at2={sat2:.0f}")
+                finally:
+                    lbmod.time.time = orig_time_slow
             finally:
                 lbmod.load_top = orig_load_top2
                 # 必须复原 board 抓取桩：R4 起本节把 fetch_leaderboard_board 换成了

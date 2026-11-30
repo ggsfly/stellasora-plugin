@@ -121,27 +121,33 @@ def board_fingerprint(cn_data: Dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def load_top(leaderboard_dir: Path, sid: str) -> Tuple[Optional[Dict[str, Any]], float]:
-    """读取 {sid}_top.json 瘦身缓存，返回 (data, 距上次拉取的秒数)。
+def load_top(
+    leaderboard_dir: Path, sid: str
+) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
+    """读取 {sid}_top.json 瘦身缓存，返回 (data, 落盘时的绝对抓取时刻)。
 
-    无文件 / 结构损坏 / 时间戳缺失一律返回 (None, inf)——由调用方决定重拉。
+    无文件 / 结构损坏 / 时间戳缺失一律返回 (None, None)——由调用方决定重拉。
+
+    第二项是**时间戳本身**而不是"距今秒数"：调用方若要判断新鲜度，应自己拿当前
+    时钟与之比较，并在一次判定内只读一次时钟。返回 age 会让"读盘"与"比较"
+    分处两个时刻，陈旧降级路径上更会把后续失败的等待时间算进抓取时刻。
     """
     f = leaderboard_dir / f"{sid}_top.json"
     if not f.is_file():
-        return None, float("inf")
+        return None, None
     try:
         payload = json.loads(f.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         logger.warning("榜单瘦身缓存损坏（按缺失处理，触发重拉）: %s: %s", f.name, exc)
-        return None, float("inf")
+        return None, None
     except OSError as exc:
         logger.warning("榜单瘦身缓存不可读（按缺失处理）: %s: %s", f.name, exc)
-        return None, float("inf")
+        return None, None
     data = payload.get("data")
     if not isinstance(data, dict) or not isinstance(data.get("regions"), dict):
-        return None, float("inf")
+        return None, None
     ts = float(payload.get("timestamp") or 0)
-    return data, (time.time() - ts) if ts > 0 else float("inf")
+    return (data, ts) if ts > 0 else (None, None)
 
 
 def extract_board_top(raw: Any) -> Optional[Dict[str, Any]]:
@@ -426,11 +432,15 @@ def _fetch_board_snapshot(
     - {"data", "fetched_at", "stale"}：数据 + **绝对抓取时刻** + 本次是否降级。
     fetched_at 是绝对时间而非 age：同一份快照被多个区服消费时，各服渲染出的
     "更新于"必须指向同一个时刻，用 age 会在跨分钟时各自漂移。
+    磁盘路径的 fetched_at 直接用落盘时间戳（不再减时钟）：陈旧降级时既不能把
+    刷新失败的等待算进抓取时刻，也不能因读盘与比较相隔而偏几秒。
     """
     ttl_seconds = max(0, int(ttl_minutes)) * 60
-    data, age = load_top(leaderboard_dir, sid)
-    if data is not None and age <= ttl_seconds:
-        return {"data": data, "fetched_at": time.time() - age, "stale": False}
+    data, stamp = load_top(leaderboard_dir, sid)
+    # 新鲜度判定只读一次时钟：两次取时钟会让"刚好过期/刚好新鲜"的边界漂移
+    now = time.time()
+    if data is not None and stamp is not None and now - stamp <= ttl_seconds:
+        return {"data": data, "fetched_at": stamp, "stale": False}
     slim, status = fetch_leaderboard_board(
         leaderboard_dir, sid, proxy_url=proxy_url, force_update=True
     )
@@ -438,11 +448,12 @@ def _fetch_board_snapshot(
         return {"data": slim, "fetched_at": time.time(), "stale": False}
     if status == "not_found":
         return {"error": f"{header} 当期未开榜（上游尚未发布榜单数据）。"}
-    if data is None:
+    if data is None or stamp is None:
         return {"error": f"{header} 榜单拉取失败，请稍后再试。"}
     # 拉取失败但有历史缓存：这份缓存可能本就缺某个分区，
     # 此时不能断言"上游未提供"，只能报本次拉取失败。
-    return {"data": data, "fetched_at": time.time() - age, "stale": True}
+    # 抓取时刻仍是落盘时的那个，刷新失败花掉的等待时间不得算进去。
+    return {"data": data, "fetched_at": stamp, "stale": True}
 
 
 def load_board_for_render(
