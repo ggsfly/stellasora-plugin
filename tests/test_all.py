@@ -4028,6 +4028,7 @@ class FakeReport:
     ) -> None:
         self.status = status
         self.content = content
+        self.evidence_text = content
         self.search_mode = search_mode
         self.degraded_reason = degraded_reason
         self.matched_cids: List[int] = list(matched_cids or [])
@@ -4046,9 +4047,9 @@ def make_report(
     search_mode: str = "lexical_only",
     degraded_reason: Optional[str] = None,
     stale_note: str = "",
-) -> FakeReport:
-    """用**真实** what_rag 格式化器造报告内容（插件侧只剩清洗，格式化归 what_rag）。"""
-    content = what_rag._format_report(
+) -> what_rag.QueryReport:
+    """用真实报告构造器同时覆盖旧展示正文和完整证据。"""
+    return what_rag._build_report(
         status=status,
         subject=subject,
         facts_lines=list(facts),
@@ -4059,13 +4060,6 @@ def make_report(
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
-    )
-    return FakeReport(
-        status=status,
-        content=content,
-        search_mode=search_mode,
-        degraded_reason=degraded_reason,
-        urls=list(urls),
     )
 
 
@@ -4309,7 +4303,8 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     check("W0d what 描述明示无队伍码、不发图、纯感叹不调用及与 how 单轮互斥",
           all(
               k in what_desc
-              for k in ("不包含队伍码", "不直接发图片", "严禁同一轮同时调用", "优先只调用 stellasora_how")
+              for k in ("不包含队伍码", "不发图片", "严禁同一轮同时调用", "优先只调用 stellasora_how",
+                        "不要与 reply 同批调用", "原样写入 reply 的 chat_anlyze", "被动回复器")
           ),
           what_desc[:120])
     check("W0e how 描述明示单轮互斥与重叠优先 how",
@@ -4327,8 +4322,8 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     check("W0i [what] 默认 enabled=False、stale_warn_hours=168、embedding_enabled=True",
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
           and cfg.what.embedding_enabled is True)
-    check("W0j config_version 升级至 1.6.0（新增 [what] embedding_enabled）",
-          cfg.plugin.config_version == "1.6.0", cfg.plugin.config_version)
+    check("W0j config_version 升级至 1.6.1（新增 [what] reply_mode）",
+          cfg.plugin.config_version == "1.6.1" and cfg.what.reply_mode == "replyer", cfg.plugin.config_version)
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
@@ -4441,7 +4436,7 @@ async def section_intent(runtime: FakeRuntime) -> None:
     p, ctx = new_plugin(runtime, what_enabled=True)
     await p.on_load()
     _stop_bg(p)
-    base_kwargs = {"group_id": "g1", "platform": "qq"}
+    base_kwargs = {"group_id": "g1", "platform": "qq", "stream_id": "stream_w3"}
 
     res = await p.handle_what(query="   ", **base_kwargs)
     check("W3a 空 query：success=False + 可引导示例，不查库不发送",
@@ -4453,7 +4448,7 @@ async def section_intent(runtime: FakeRuntime) -> None:
     runtime.query_calls.clear()
     res = await p.handle_what(query="优叶90级攻击", **base_kwargs)
     sent = runtime.query_calls[-1] if runtime.query_calls else {}
-    check("W3b 无 stream_id 也可查库（预检后进入语义检索、保留原问）",
+    check("W3b 预检后进入语义检索、保留原问",
           res.get("success") is True
           and sent.get("query") == "优叶90级攻击"
           and not ctx.send.sent and not ctx.send.forwarded,
@@ -4503,12 +4498,28 @@ async def section_intent(runtime: FakeRuntime) -> None:
     await p.on_unload()
 
 
+async def _resolve_what_test_reply(p, result, session_id):
+    """用真实回复 Hook 消费工具回执里的引用，验证回复器实际获得的证据。"""
+    match = plug._WHAT_REF_RE.search(result.get("content", ""))
+    if match is None:
+        return ""
+    reply = await p._inject_what_evidence(
+        session_id=session_id, reply_tool_args={"chat_anlyze": match[0]},
+    )
+    return reply["modified_kwargs"]["extra_prompt"]
+
+
 async def section_states(runtime: FakeRuntime) -> None:
     print("--- W4 零发送回执与证据清洗 ---")
     p, ctx = new_plugin(runtime, what_enabled=True)
     await p.on_load()
     _stop_bg(p)
     kwargs = {"group_id": "g1", "stream_id": "stream_w4", "platform": "qq"}
+    p._session_identity_cache["stream_w4"] = ("g1", "")
+    p._session_platform_cache["stream_w4"] = "qq"
+
+    async def injected(result):
+        return await _resolve_what_test_reply(p, result, "stream_w4")
 
     # 正常命中：零发送、零停轮，返回含数值与完整 URL 的紧凑文本
     runtime.query_text_impl = lambda q, kw: make_report(
@@ -4518,13 +4529,14 @@ async def section_states(runtime: FakeRuntime) -> None:
         urls=["https://www.gamekee.com/stellasora/715315.html"],
     )
     res = await p.handle_what(query="优叶90级攻击", **kwargs)
-    content = str(res.get("content", ""))
+    content = await injected(res)
     check("W4a ok 命中：success=True、零发送、零停轮、含状态/截至/数值/URL",
           res.get("success") is True
           and "stop_after_execution" not in res
           and not ctx.send.sent and not ctx.send.forwarded
           and "状态：ok" in content and "资料截至：" in content
-          and "7484" in content and "https://www.gamekee.com/stellasora/715315.html" in content,
+          and "7484" in content and "https://www.gamekee.com/stellasora/715315.html" in content
+          and "7484" not in res["content"],
           content[:140])
 
     # 过期提示（stale_note 由插件按 [what] stale_warn_hours 注入预检/查询）
@@ -4546,11 +4558,12 @@ async def section_states(runtime: FakeRuntime) -> None:
         urls=["https://www.gamekee.com/stellasora/702557.html"],
     )
     res_clarify = await p.handle_what(query="乙叶", **kwargs)
+    clarify_evidence = await injected(res_clarify)
     check("W4c clarify：success=True、零发送、零停轮、含候选链接",
           res_clarify.get("success") is True
           and "stop_after_execution" not in res_clarify
-          and "状态：clarify" in str(res_clarify.get("content", ""))
-          and "https://www.gamekee.com/stellasora/702557.html" in str(res_clarify.get("content", ""))
+          and "状态：clarify" in clarify_evidence
+          and "https://www.gamekee.com/stellasora/702557.html" in clarify_evidence
           and not ctx.send.sent and not ctx.send.forwarded)
 
     # 队伍码（含连字符前缀的无标签 36 位码）逐行清洗、媒体只给页面链接
@@ -4562,12 +4575,13 @@ async def section_states(runtime: FakeRuntime) -> None:
             f"队伍码：{raw_code}",
             f"推荐编队-{raw_code}",
             f"推荐编队/{raw_code}",
+            f"资料链接 https://example.org/read#share={raw_code}",
             "保留正常攻略正文",
         ],
         urls=["https://www.gamekee.com/stellasora/714580.html"],
     )
     res_filter = await p.handle_what(query=f"查编队-{raw_code}", **kwargs)
-    c_filter = str(res_filter.get("content", ""))
+    c_filter = await injected(res_filter)
     check("W4d 连字符 36 位码与「队伍码：」行整行丢弃、正常正文保留",
           "队伍码" not in c_filter
           and raw_code not in c_filter
@@ -4583,7 +4597,7 @@ async def section_states(runtime: FakeRuntime) -> None:
         urls=["https://www.gamekee.com/stellasora/715262.html"],
     )
     res_media = await p.handle_what(query="魔王泳装立绘", **kwargs)
-    c_media = str(res_media.get("content", ""))
+    c_media = await injected(res_media)
     check("W4i 媒体只给页面入口（不含 CDN 字节/链接）",
           res_media.get("success") is True
           and "https://www.gamekee.com/stellasora/715262.html" in c_media
@@ -4621,8 +4635,8 @@ async def section_states(runtime: FakeRuntime) -> None:
     res_cross2 = await p.handle_what(query="优叶90级攻击和80级生命值", **kwargs)
     check("W4l 多等级复合请求明确返回 clarify 提示拆问，不返回交叉配对",
           res_cross1.get("success") is True and res_cross2.get("success") is True
-          and "状态：clarify" in str(res_cross1.get("content", ""))
-          and "状态：clarify" in str(res_cross2.get("content", ""))
+          and "状态：clarify" in await injected(res_cross1)
+          and "状态：clarify" in await injected(res_cross2)
           and runtime.query_calls == [],
           f"c1={res_cross1.get('content')} calls={runtime.query_calls}")
     runtime.needs_vec_impl = None
@@ -4636,11 +4650,13 @@ async def section_states(runtime: FakeRuntime) -> None:
         urls=["https://www.gamekee.com/stellasora/715315.html"],
     )
     res_huge = await p.handle_what(query="优叶90级攻击 " + ("填充背景词" * 400), **kwargs)
-    c_huge = str(res_huge.get("content", ""))
-    check("W4k 超长内容不挤掉状态、核心数值与完整 URL，长度受检索层上限约束",
+    c_huge = await injected(res_huge)
+    check("W4k 超长查询：回复器收到状态、核心数值与完整 URL，工具回执保持短小",
           "状态：ok" in c_huge and "7484" in c_huge
           and "https://www.gamekee.com/stellasora/715315.html" in c_huge
-          and len(c_huge) <= what_rag._CONTENT_LIMIT,
+          and "背景说明行 " * 399 in c_huge
+          and len(c_huge) > what_rag._CONTENT_LIMIT
+          and len(res_huge["content"]) <= what_rag._CONTENT_LIMIT,
           f"len={len(c_huge)} content={c_huge[:160]}")
     runtime.query_text_impl = None
 
@@ -4722,6 +4738,61 @@ async def section_states(runtime: FakeRuntime) -> None:
     runtime.library_state["error"] = None
 
     await p.on_unload()
+
+
+async def section_what_delivery(runtime: FakeRuntime) -> None:
+    p, ctx = new_plugin(runtime, what_enabled=True)
+    await p.on_load()
+    _stop_bg(p)
+    chat = {"session_id": "w4_delivery", "stream_id": "w4_delivery", "platform": "qq", "group_id": "g1"}
+    session = chat["session_id"]
+    p._session_identity_cache[session] = ("g1", "")
+    p._session_platform_cache[session] = "qq"
+    evidence = "前置事实\n" + "原文  21.5%\n" * 500 + "末尾事实及出处"
+    report = FakeReport(content="裁剪旧文本")
+    report.evidence_text = evidence
+    runtime.needs_vec_impl = lambda _query, _kw: (report, False)
+    try:
+        result = await p.handle_what(query="优叶的天赋", **chat)
+        ref = plug._WHAT_REF_RE.search(result["content"])
+        args = {"chat_anlyze": ref[0]}
+        other = await p._inject_what_evidence(session_id="another", reply_tool_args=args)
+        first = await p._inject_what_evidence(
+            session_id=session, reply_tool_args=args, extra_prompt="已有要求", max_retries=1,
+        )
+        modified = first["modified_kwargs"]
+        retry = await p._inject_what_evidence(
+            session_id=session, reply_tool_args=modified["reply_tool_args"], retry_count=1, max_retries=1,
+        )
+        consumed = await p._inject_what_evidence(session_id=session, reply_tool_args=args)
+        check("W4r 引用仅在本会话可用，回复及重试均收到完整证据且不直发",
+              result["success"] is True and "末尾事实" not in result["content"]
+              and "末尾事实" not in other["modified_kwargs"]["extra_prompt"]
+              and modified["extra_prompt"].startswith("已有要求\n\n")
+              and modified["extra_prompt"].endswith(evidence)
+              and retry["modified_kwargs"]["extra_prompt"].endswith(evidence)
+              and "末尾事实" not in consumed["modified_kwargs"]["extra_prompt"]
+              and not ctx.send.sent and not ctx.send.forwarded)
+
+        p.config.what.reply_mode = "direct"
+        direct = await p.handle_what(query="优叶的天赋", **chat)
+        check("W4s 直发一次合并转发，使用完整证据且确认后才停轮",
+              direct.get("stop_after_execution") is True and len(ctx.send.forwarded) == 1
+              and ctx.send.forwarded[0][1][0]["segments"][0]["content"] == evidence
+              and not p._what_evidence_refs and not ctx.send.sent)
+        with unittest.mock.patch.object(ctx.send, "forward", new_callable=unittest.mock.AsyncMock) as forward:
+            forward.return_value = False
+            failed = await p.handle_what(query="优叶的天赋", **chat)
+            check("W4t 发送未确认不假报成功、不重发、不回传资料",
+                  forward.await_count == 1 and failed["success"] is False
+                  and "stop_after_execution" not in failed and "末尾事实" not in str(failed))
+        count = len(ctx.send.forwarded)
+        no_request = await p.handle_what(query="翠煌之刃太难打了吧~", **chat)
+        check("W4u 直发模式纯感叹仍零发送", "no_request" in no_request["content"]
+              and len(ctx.send.forwarded) == count)
+    finally:
+        runtime.needs_vec_impl = None
+        await p.on_unload()
 
 
 async def section_offload(runtime: FakeRuntime) -> None:
@@ -5415,7 +5486,7 @@ async def section_embedding_switch_and_status(runtime: FakeRuntime) -> None:
             )
             ctx.llm.embed = lambda **kw: None
             runtime.query_calls.clear()
-            q_res = await p.handle_what(query="星塔旅人开荒怎么搭配阵容", group_id="g1", platform="qq")
+            q_res = await p.handle_what(query="星塔旅人开荒怎么搭配阵容", group_id="g1", platform="qq", stream_id="w8")
             q_kw = runtime.query_calls[-1] if runtime.query_calls else {}
             check("W8c embedding_enabled=False 查询跳过 FAISS/embed 并明确标 embedding_disabled",
                   q_res.get("success") is True
@@ -5732,6 +5803,7 @@ async def run_what_runtime() -> None:
         await section_hot_switch(runtime)
         await section_intent(runtime)
         await section_states(runtime)
+        await section_what_delivery(runtime)
         await section_offload(runtime)
         await section_update(runtime)
         try:

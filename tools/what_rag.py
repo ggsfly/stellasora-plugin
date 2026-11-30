@@ -217,6 +217,7 @@ class QueryReport:
     degraded_reason: Optional[str] = None
     matched_cids: List[int] = field(default_factory=list)
     urls: List[str] = field(default_factory=list)
+    evidence_text: str = ""     # sanitized selected evidence, without display caps
 
 
 def norm_key(text: str) -> str:
@@ -242,7 +243,12 @@ def url_contains_team_code(url: str) -> bool:
         dseg = unquote(seg).strip()
         if _TEAM_CODE_EXACT_RE.fullmatch(dseg):
             return True
-    return False
+    # 正文扫描会先移除整个 URL，直发前也必须检查保留的外部链接锚点。
+    fragment = unquote(sp.fragment)
+    return bool(_TEAM_CODE_EXACT_RE.search(fragment)) or any(
+        _TEAM_CODE_EXACT_RE.fullmatch(part.partition("=")[2].strip())
+        for part in fragment.split("&")
+    )
 
 
 def contains_team_code(text: Any) -> bool:
@@ -328,6 +334,7 @@ def _format_report(
     search_mode: str,
     degraded_reason: Optional[str] = None,
     stale_note: str = "",
+    full_evidence: bool = False,
 ) -> str:
     mode_tag = search_mode if not degraded_reason else f"{search_mode}({degraded_reason})"
     ver_text = _format_verified_time(last_verified) or "未知"
@@ -349,15 +356,19 @@ def _format_report(
                 clean = clean[: -len(inline_url_suffix)].rstrip()
             lines.append(clean)
     if uniq_urls:
-        lines.append("出处链接：" + " ｜ ".join(uniq_urls[:6]))
+        lines.append("出处链接：" + " ｜ ".join(uniq_urls if full_evidence else uniq_urls[:6]))
     for ex in excerpts:
-        clean = _sanitize_line(ex)
+        clean = sanitize_content_text(ex) if full_evidence else _sanitize_line(ex)
         if clean:
             lines.append(clean)
     for note in notes:
         clean = _sanitize_line(note)
         if clean:
             lines.append(f"注意：{clean}")
+
+    if full_evidence:
+        # Also screen the header and subject, which legacy presentation leaves untouched.
+        return sanitize_content_text("\n".join(lines))
 
     # 整行裁剪：始终保住状态头、前几行事实与完整出处链接
     kept: List[str] = []
@@ -369,6 +380,44 @@ def _format_report(
         kept.append(ln)
         used += cost
     return "\n".join(kept)
+
+
+def _build_report(
+    *,
+    status: str,
+    subject: str,
+    facts_lines: Sequence[str],
+    urls: List[str],
+    excerpts: Sequence[str],
+    notes: Sequence[str],
+    last_verified: str,
+    search_mode: str,
+    degraded_reason: Optional[str] = None,
+    stale_note: str = "",
+    matched_cids: Optional[List[int]] = None,
+    evidence_facts: Optional[Sequence[str]] = None,
+    evidence_urls: Optional[Sequence[str]] = None,
+    evidence_excerpts: Optional[Sequence[str]] = None,
+) -> QueryReport:
+    shared = dict(
+        status=status, subject=subject, notes=notes, last_verified=last_verified,
+        search_mode=search_mode, degraded_reason=degraded_reason, stale_note=stale_note,
+    )
+    return QueryReport(
+        status=status,
+        content=_format_report(facts_lines=facts_lines, urls=urls, excerpts=excerpts, **shared),
+        search_mode=search_mode,
+        degraded_reason=degraded_reason,
+        matched_cids=matched_cids if matched_cids is not None else [],
+        urls=urls,
+        evidence_text=_format_report(
+            facts_lines=facts_lines if evidence_facts is None else evidence_facts,
+            urls=urls if evidence_urls is None else evidence_urls,
+            excerpts=excerpts if evidence_excerpts is None else evidence_excerpts,
+            full_evidence=True,
+            **shared,
+        ),
+    )
 
 
 def _parse_cn_or_int(raw: str) -> Optional[int]:
@@ -671,19 +720,14 @@ def query_text(
     """stage-2/3 统一只读文本检索入口。"""
     q = (query or "").strip()
     if not q:
-        return QueryReport(
+        return _build_report(
             status="not_found",
-            content=_format_report(
-                status="not_found",
-                subject="",
-                facts_lines=["查询词为空"],
-                urls=[],
-                excerpts=[],
-                notes=[],
-                last_verified=last_verified,
-                search_mode=search_mode,
-                degraded_reason=degraded_reason,
-            ),
+            subject="",
+            facts_lines=["查询词为空"],
+            urls=[],
+            excerpts=[],
+            notes=[],
+            last_verified=last_verified,
             search_mode=search_mode,
             degraded_reason=degraded_reason,
         )
@@ -691,7 +735,7 @@ def query_text(
     # 安全过滤：仅当输入不是本地磁盘路径/可疑任意抓取指令时正常检索；
     # 允许识别合法 gamekee.com/stellasora/<cid>.html
     if re.match(r"^[A-Za-z]:[/\\]|^/(?:etc|usr|var|home|root|tmp)/", q):
-        content = _format_report(
+        return _build_report(
             status="not_found",
             subject="",
             facts_lines=["仅支持星塔旅人游戏百科查询，不支持访问本地文件路径。"],
@@ -702,15 +746,13 @@ def query_text(
             search_mode=search_mode,
             degraded_reason=degraded_reason,
         )
-        return QueryReport(status="not_found", content=content, search_mode=search_mode, degraded_reason=degraded_reason)
 
     # 1. TQ8 纯感叹护栏
     if is_non_request_exclamation(q):
+        content = "状态：no_request｜说明：用户只是在感叹或抱怨，没有提出资料查询请求。请勿输出任何星塔旅人资料，也无需回复。"
         return QueryReport(
-            status="no_request",
-            content="状态：no_request｜说明：用户只是在感叹或抱怨，没有提出资料查询请求。请勿输出任何星塔旅人资料，也无需回复。",
-            search_mode=search_mode,
-            degraded_reason=degraded_reason,
+            status="no_request", content=content, search_mode=search_mode,
+            degraded_reason=degraded_reason, evidence_text=content,
         )
 
     conn_cfg = connections if connections is not None else what_cards.load_connections()
@@ -731,7 +773,7 @@ def query_text(
     ):
         for kw, cmd in lb_cmds.items():
             if kw in q:
-                content = _format_report(
+                return _build_report(
                     status="ok",
                     subject=f"{kw}榜单",
                     facts_lines=[f"当期名次与分数可直接问我（排行榜查询），也可发送指令：{cmd}（可加区服，如“{cmd} 日服”）"],
@@ -743,7 +785,6 @@ def query_text(
                     degraded_reason=degraded_reason,
                     stale_note=stale_note,
                 )
-                return QueryReport(status="ok", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 3. TQ10 未来卡池硬闸 & 历史卡池（712509）& TQ9 当前卡池
     if any(pk in q for pk in _POOL_KEYWORDS):
@@ -757,7 +798,7 @@ def query_text(
         else:
             asks_current = any(ck in q_low for ck in _CURRENT_POOL_HINTS)
         if asks_future and not asks_current:
-            content = _format_report(
+            return _build_report(
                 status="not_available",
                 subject="下期/未来卡池",
                 facts_lines=["当前知识库未收录可确认的下一期或未来复刻卡池排期，资料库没有未来卡池预告。"],
@@ -768,7 +809,6 @@ def query_text(
                 search_mode=det_mode,
                 degraded_reason=degraded_reason,
             )
-            return QueryReport(status="not_available", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
         if asks_past and not asks_current:
             return _query_past_pools(
                 conn,
@@ -833,7 +873,7 @@ def query_text(
 
     # 6.5 裸问「队伍码」时明确拒发码并引导使用 stellasora_how，不被自身词面过滤误吞
     if "队伍码" in q and not any(k in q for k in ("水系", "火系", "地系", "风系", "光系", "暗系")):
-        content = _format_report(
+        return _build_report(
             status="not_available",
             subject="游戏内编成码/配队码",
             facts_lines=["本资料问答工具不提供游戏内编成码（需要一图流配队或编成码请改用 stellasora_how 工具）。"],
@@ -844,12 +884,11 @@ def query_text(
             search_mode=det_mode,
             degraded_reason=degraded_reason,
         )
-        return QueryReport(status="not_available", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 7. 多等级防交叉配对检查
     fields, levels = _extract_fields_and_levels(q)
     if len(levels) >= 2:
-        content = _format_report(
+        return _build_report(
             status="clarify",
             subject="",
             facts_lines=["同一问句包含多个等级条件，请拆分为单条问题分别查询（如先查「优叶90级攻击」，再查「乙叶80级攻击」）。"],
@@ -860,7 +899,6 @@ def query_text(
             search_mode=det_mode,
             degraded_reason=degraded_reason,
         )
-        return QueryReport(status="clarify", content=content, search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 8. 实体解析与容错澄清（长标题/合集优先 → 显式/默认形态 → 定制别名 → rapidfuzz/pypinyin）
     intents = _extract_structured_intents(q, fields, levels)
@@ -923,7 +961,7 @@ def query_text(
             cand_lines.append(f"- {fc['canonical_name']}（{kind_lbl}）" + (f" {url}" if url else ""))
             if url:
                 cand_urls.append(url)
-        content = _format_report(
+        return _build_report(
             status="clarify",
             subject="未精确命中对象（以下为拼写或读音相近候选）",
             facts_lines=cand_lines,
@@ -935,7 +973,6 @@ def query_text(
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
-        return QueryReport(status="clarify", content=content, urls=cand_urls, search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 8.8 明确问某角色 CV 但未解析到实体或相似候选：不穿透到全表 RAG，直接显式返回未收录（显式索要总表时返回配音表页）
     if not entities and asks_cv:
@@ -952,7 +989,7 @@ def query_text(
                     stale_note=stale_note,
                 )
         cv_url = _URL_TEMPLATE.format(content_id=cv_table_cid)
-        content = _format_report(
+        return _build_report(
             status="not_found",
             subject="配音（CV）查询",
             facts_lines=[],
@@ -964,7 +1001,6 @@ def query_text(
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
-        return QueryReport(status="not_found", content=content, urls=[cv_url], search_mode=det_mode, degraded_reason=degraded_reason)
 
     # 9. 实体命中的确定性结构查询（TQ1 / TQ2 / TQ6 / TQ7 / TQ11 / TQ12 / 立绘 / 面板 / 合集）
     if entities and wants_structured:
@@ -1084,7 +1120,7 @@ def _query_current_pools(
     else:
         status = "ok"
 
-    content = _format_report(
+    return _build_report(
         status=status,
         subject=f"{sname}当前卡池（判定日期 {today_iso}）",
         facts_lines=facts_lines,
@@ -1096,7 +1132,6 @@ def _query_current_pools(
         degraded_reason=degraded_reason,
         stale_note=stale_note,
     )
-    return QueryReport(status=status, content=content, urls=[pool_url], search_mode=search_mode, degraded_reason=degraded_reason)
 
 
 def _query_past_pools(
@@ -1132,7 +1167,7 @@ def _query_past_pools(
     status = "ok" if facts_lines else "not_found"
     if not facts_lines:
         facts_lines.append(f"在 {today_iso} 之前未查到已结束的历史卡池记录。")
-    content = _format_report(
+    return _build_report(
         status=status,
         subject=f"近期往期/历史卡池（截至 {today_iso} 已结束）",
         facts_lines=facts_lines,
@@ -1144,7 +1179,6 @@ def _query_past_pools(
         degraded_reason=degraded_reason,
         stale_note=stale_note,
     )
-    return QueryReport(status=status, content=content, urls=[pool_url], search_mode=search_mode, degraded_reason=degraded_reason)
 
 
 def _query_cdks(
@@ -1165,7 +1199,7 @@ def _query_cdks(
     ).fetchall()
     page_url = f"https://www.gamekee.com/stellasora/redemptionCode/{sid}"
     if not rows:
-        content = _format_report(
+        return _build_report(
             status="not_found",
             subject=f"{sname}兑换码",
             facts_lines=[f"当前快照中未记录 {sname} 的兑换码数据（仅随 /st_update 同步）。"],
@@ -1177,7 +1211,6 @@ def _query_cdks(
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
-        return QueryReport(status="not_found", content=content, urls=[page_url], search_mode=search_mode, degraded_reason=degraded_reason)
 
     valid_lines: List[str] = []
     seen_codes: Set[str] = set()
@@ -1200,7 +1233,7 @@ def _query_cdks(
     if not valid_lines:
         ver_display = _format_verified_time(ver_ts) or "最近更新"
         valid_lines.append(f"截至 {ver_display}，{sname}暂无未过期的可用兑换码。")
-    content = _format_report(
+    return _build_report(
         status="ok",
         subject=f"{sname}兑换码（仅随 /st_update 同步，未实时校验单账号可兑状态）",
         facts_lines=valid_lines,
@@ -1212,7 +1245,6 @@ def _query_cdks(
         degraded_reason=degraded_reason,
         stale_note=stale_note,
     )
-    return QueryReport(status="ok", content=content, urls=[page_url], search_mode=search_mode, degraded_reason=degraded_reason)
 
 
 def _query_explicit_article_url(
@@ -1232,19 +1264,14 @@ def _query_explicit_article_url(
     cid = int(m_url.group(1))
     heart_key_cid = int((conn_cfg.get("special_pages") or {}).get("heart_key_cid") or 726575)
     if cid == heart_key_cid and "心钥" not in query:
-        return QueryReport(
+        return _build_report(
             status="not_found",
-            content=_format_report(
-                status="not_found",
-                subject="",
-                facts_lines=["该条心钥整理页面仅在明确查询「心钥」内容时开放检索。"],
-                urls=[],
-                excerpts=[],
-                notes=[],
-                last_verified=last_verified,
-                search_mode=search_mode,
-                degraded_reason=degraded_reason,
-            ),
+            subject="",
+            facts_lines=["该条心钥整理页面仅在明确查询「心钥」内容时开放检索。"],
+            urls=[],
+            excerpts=[],
+            notes=[],
+            last_verified=last_verified,
             search_mode=search_mode,
             degraded_reason=degraded_reason,
         )
@@ -1316,7 +1343,7 @@ def _query_curated_topics(
                 matched_links = list(links)
             fact_lines = [f"- {lk['anchor_text']}：{lk['url']}" for lk in matched_links[:5] if lk["anchor_text"]]
             urls = [arow["source_url"], *(lk["url"] for lk in matched_links[:3])]
-            content = _format_report(
+            return _build_report(
                 status="ok",
                 subject="众筹表情包（二创）",
                 facts_lines=fact_lines,
@@ -1327,8 +1354,8 @@ def _query_curated_topics(
                 search_mode=search_mode,
                 degraded_reason=degraded_reason,
                 stale_note=stale_note,
+                matched_cids=[emoji_cid],
             )
-            return QueryReport(status="ok", content=content, matched_cids=[emoji_cid], urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
     # 2) TQ4 官方漫画与小剧场（GameKee 游戏鉴赏页；复用实体规范化以剥离带空格/全半角的「涂鸦彩虹」，并排除人物特指）
     comics_topic = _official_comics_topic(conn_cfg)
@@ -1349,7 +1376,7 @@ def _query_curated_topics(
         or ("漫画" in comics_probe and not any(k in comics_probe for k in ("密涅瓦", "少女漫画")))
     )
     if comics_hit:
-        content = _format_report(
+        return _build_report(
             status="ok",
             subject="星塔旅人官方漫画与小剧场（GameKee 游戏鉴赏）",
             facts_lines=[
@@ -1363,7 +1390,6 @@ def _query_curated_topics(
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
-        return QueryReport(status="ok", content=content, urls=[comics_url], search_mode=search_mode, degraded_reason=degraded_reason)
 
     # 3) R8 养成材料（只返回对应原页链接，不加啰嗦尾句）
     if any(w in query for w in ("养成材料", "突破材料", "升阶材料", "升级材料", "材料表")):
@@ -1375,7 +1401,7 @@ def _query_curated_topics(
             mcid = int(sp.get("char_material_cid") or 725257)
             label = "角色养成材料类型表"
         url = _URL_TEMPLATE.format(content_id=mcid)
-        content = _format_report(
+        return _build_report(
             status="ok",
             subject=label,
             facts_lines=[f"可查看 GameKee 的《{label}》：{url}"],
@@ -1386,8 +1412,8 @@ def _query_curated_topics(
             search_mode=search_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
+            matched_cids=[mcid],
         )
-        return QueryReport(status="ok", content=content, matched_cids=[mcid], urls=[url], search_mode=search_mode, degraded_reason=degraded_reason)
 
     # 4) R11 外部工具站点（心链 HeartLibrary / 剧情两站 / 立绘压缩包备用网站）
     if any(w in q_low for w in ("心链", "heartlibrary")):
@@ -1405,7 +1431,7 @@ def _query_curated_topics(
                 lines.append(f"- {ar['title']}：{ar['source_url']}")
                 urls.append(ar["source_url"])
         if lines:
-            content = _format_report(
+            return _build_report(
                 status="ok",
                 subject="星塔旅人剧情工具入口",
                 facts_lines=lines,
@@ -1416,8 +1442,8 @@ def _query_curated_topics(
                 search_mode=search_mode,
                 degraded_reason=degraded_reason,
                 stale_note=stale_note,
+                matched_cids=[728768, 723255],
             )
-            return QueryReport(status="ok", content=content, matched_cids=[728768, 723255], urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
     return None
 
@@ -1443,7 +1469,7 @@ def _external_tool_report(
     for lk in links[:6]:
         lines.append(f"- {lk['anchor_text'] or '直达链接'}：{lk['url']}")
         urls.append(lk["url"])
-    content = _format_report(
+    return _build_report(
         status="ok",
         subject=label,
         facts_lines=lines,
@@ -1454,8 +1480,8 @@ def _external_tool_report(
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
+        matched_cids=[cid],
     )
-    return QueryReport(status="ok", content=content, matched_cids=[cid], urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
 
 # ---------------------------------------------------------------- 实体解析与容错
@@ -1974,9 +2000,11 @@ def _query_structured_on_entities(
     if not facts_lines and not notes:
         return None
     status = "ok" if facts_lines else "not_found"
+    evidence_urls = None
     if not urls and cids:
-        urls = [_URL_TEMPLATE.format(content_id=c) for c in cids[:3]]
-    content = _format_report(
+        evidence_urls = [_URL_TEMPLATE.format(content_id=c) for c in cids]
+        urls = evidence_urls[:3]
+    return _build_report(
         status=status,
         subject=" / ".join(dict.fromkeys(subjects)),
         facts_lines=facts_lines,
@@ -1987,8 +2015,9 @@ def _query_structured_on_entities(
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
+        matched_cids=cids,
+        evidence_urls=evidence_urls,
     )
-    return QueryReport(status=status, content=content, matched_cids=cids, urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
 
 def _available_levels(conn: sqlite3.Connection, entity_id: int) -> List[int]:
@@ -2016,7 +2045,7 @@ def _query_collection_entity(
     entry_id = ent.get("entry_id")
     # 官方漫画/小剧场栏目合集：与专题路由一致，统一直达 GameKee 游戏鉴赏总入口
     if entry_id is not None and int(entry_id) in _official_comics_entry_ids(comics_topic):
-        content = _format_report(
+        return _build_report(
             status="ok",
             subject=f"目录合集：{ent['canonical_name']}（官方漫画与小剧场）",
             facts_lines=[
@@ -2031,10 +2060,13 @@ def _query_collection_entity(
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
-        return QueryReport(status="ok", content=content, urls=[comics_url], search_mode=search_mode, degraded_reason=degraded_reason)
     doc = conn.execute("SELECT * FROM rag_doc WHERE entity_id=? AND doc_kind='collection_card'", (eid,)).fetchone()
     if not doc:
-        return QueryReport(status="not_found", content=f"状态：not_found｜对象：{ent['canonical_name']}", search_mode=search_mode)
+        content = f"状态：not_found｜对象：{ent['canonical_name']}"
+        return QueryReport(
+            status="not_found", content=content, search_mode=search_mode,
+            evidence_text=sanitize_content_text(content),
+        )
     chunk = conn.execute("SELECT body FROM rag_chunk WHERE doc_id=? LIMIT 1", (doc["doc_id"],)).fetchone()
     body = chunk["body"] if chunk else ""
     urls = [doc["source_url"]]
@@ -2049,7 +2081,7 @@ def _query_collection_entity(
         ):
             vlines.append(f"相关视频（{lr['content_id']}.html）：{lr['url']}")
             urls.append(lr["url"])
-    content = _format_report(
+    return _build_report(
         status="ok",
         subject=f"目录合集：{ent['canonical_name']}",
         facts_lines=[*body.splitlines()[:12], *vlines[:6]],
@@ -2060,8 +2092,9 @@ def _query_collection_entity(
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
+        matched_cids=child_cids,
+        evidence_facts=[*body.splitlines(), *vlines],
     )
-    return QueryReport(status="ok", content=content, matched_cids=child_cids, urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
 
 def _summarize_article_by_cid(
@@ -2075,7 +2108,8 @@ def _summarize_article_by_cid(
 ) -> QueryReport:
     ar = conn.execute("SELECT title, title_alt, source_url, tree_path FROM article WHERE content_id=?", (cid,)).fetchone()
     if not ar:
-        return QueryReport(status="not_found", content="状态：not_found｜说明：未收录该条目", search_mode=search_mode)
+        content = "状态：not_found｜说明：未收录该条目"
+        return QueryReport(status="not_found", content=content, search_mode=search_mode, evidence_text=content)
     title = ar["title"] or ar["title_alt"] or f"条目{cid}"
     links = conn.execute(
         "SELECT link_kind, anchor_text, url FROM link_ref WHERE content_id=? AND link_kind IN ('bilibili_video','external') ORDER BY link_id",
@@ -2095,7 +2129,7 @@ def _summarize_article_by_cid(
         (cid,),
     ).fetchall()
     excerpts = [f"[{rc['heading_path'] or title}] {clip_safe(rc['body'], 280)}" for rc in rchunks]
-    content = _format_report(
+    return _build_report(
         status="ok",
         subject=f"{title}（ID:{cid}）",
         facts_lines=fact_lines,
@@ -2106,8 +2140,9 @@ def _summarize_article_by_cid(
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
+        matched_cids=[cid],
+        evidence_excerpts=[f"[{rc['heading_path'] or title}] {rc['body']}" for rc in rchunks],
     )
-    return QueryReport(status="ok", content=content, matched_cids=[cid], urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
 
 # ---------------------------------------------------------------- 混合 RAG 召回
@@ -2203,7 +2238,7 @@ def _query_rag_hybrid(
                     urls.append(u)
                     facts_lines.append(f"- 相近条目：{fc['canonical_name']}（{u}）")
             notes.append("未找到完全匹配条目，以上为相近候选")
-        content = _format_report(
+        return _build_report(
             status="not_found",
             subject="",
             facts_lines=facts_lines,
@@ -2215,10 +2250,10 @@ def _query_rag_hybrid(
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
-        return QueryReport(status="not_found", content=content, urls=urls, search_mode=search_mode, degraded_reason=degraded_reason)
 
     ranked_chunk_ids = [cid for cid, _ in sorted(rrf.items(), key=lambda x: -x[1])]
     selected_excerpts: List[str] = []
+    evidence_excerpts: List[str] = []
     urls: List[str] = []
     matched_cids: List[int] = []
     doc_chunk_counts: Dict[int, int] = {}
@@ -2252,7 +2287,9 @@ def _query_rag_hybrid(
                 urls.append(lr["url"])
         urls.append(row["source_url"])
         head = row["heading_path"] or row["title"]
-        selected_excerpts.append(f"[E{len(selected_excerpts)+1}] {row['title']}｜{head}：{clip_safe(row['body'])}")
+        prefix = f"[E{len(selected_excerpts)+1}] {row['title']}｜{head}："
+        selected_excerpts.append(prefix + clip_safe(row['body']))
+        evidence_excerpts.append(prefix + str(row['body']))
         if len(selected_excerpts) >= 5:
             break
 
@@ -2265,11 +2302,13 @@ def _query_rag_hybrid(
                 f"SELECT content_id, heading, body FROM chunk WHERE content_id IN ({ph}) AND block_kind='voice-text' LIMIT 4",
                 e_cids,
             ):
-                selected_excerpts.append(f"[语音] {vr['heading']}：{clip_safe(vr['body'], 200)}")
+                prefix = f"[语音] {vr['heading']}："
+                selected_excerpts.append(prefix + clip_safe(vr['body'], 200))
+                evidence_excerpts.append(prefix + str(vr['body']))
                 urls.append(_URL_TEMPLATE.format(content_id=vr["content_id"]))
 
     status = "ok" if selected_excerpts else "not_found"
-    content = _format_report(
+    return _build_report(
         status=status,
         subject=" / ".join(e["canonical_name"] for e in entities[:3]) if entities else "",
         facts_lines=[],
@@ -2280,12 +2319,6 @@ def _query_rag_hybrid(
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
-    )
-    return QueryReport(
-        status=status,
-        content=content,
         matched_cids=matched_cids,
-        urls=urls,
-        search_mode=search_mode,
-        degraded_reason=degraded_reason,
+        evidence_excerpts=evidence_excerpts,
     )
