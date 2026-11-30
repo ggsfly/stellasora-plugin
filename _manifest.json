@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "version": "1.6.0",
   "name": "星塔旅人攻略查询",
-  "description": "星塔旅人（Stella Sora）攻略与排行榜插件：QQ 群中文提问返回一图流攻略原图（GameKee wiki / B站猫猫球，可按 [how] source 切换或双源同查，GameKee 附队伍码）；stellasora_what 资料查询默认关闭，操作员 /st_update 建库后按问题返回 GameKee 客观文字证据与完整出处，不发图、不附队伍码、不停轮，由 planner 用自然语言回复；/st_bb・/st_fe 渲染当期联合讨伐/终焉绝响国服 Top100 图片榜单（名次不补零、分数完整对齐）；/st_update 强刷两榜并探查攻略源更新；/st_status 查看插件状态与检索模式诊断。数据源：GameKee + B站@铃儿的猫猫球 + ssleaderboard。",
+  "description": "星塔旅人（Stella Sora）攻略与排行榜插件（QQ 群/私聊）：how 返回一图流攻略原图（GameKee wiki / B站猫猫球，可切换或双源同查，GameKee 附队伍码）；WHAT 资料查询默认关闭，启用后由操作员 /st_update 独立建库，按问题返回带出处的 GameKee 客观文字证据；当期国服整榜提供 /st_bb・/st_fe 命令与自然语言工具 stellasora_leaderboard 两个入口，可发图或纯文字；操作员 /st_update 更新数据、/st_status 查看状态。数据源：GameKee + B站@铃儿的猫猫球 + ssleaderboard。",
   "author": {
     "name": "ggsfly",
     "url": "https://github.com/ggsfly"

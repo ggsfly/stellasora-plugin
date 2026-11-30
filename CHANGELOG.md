@@ -2,27 +2,28 @@
 
 本文件记录插件的显著变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [1.6.0] - 2026-11-29
+## [1.6.0] - 未发布
 
 ### 主要功能
 
-- **资料查询（WHAT）**：新增默认关闭的 `stellasora_what`。开启并执行过 `/st_update` 建库后，按问题原文返回 GameKee 客观文字证据与完整出处（每行带 `gamekee.com/stellasora/<cid>.html`），不发图、不附队伍码、不停轮，交给 planner 用自然语言回复；纯感叹/抱怨直接收口为 `no_request`。
-- **检索链路与嵌入开关（WHAT）**：SQLite FTS5 词面检索 + 宿主 `llm.embed` 向量召回 + FAISS 余弦混合排序（RRF 融合），外加确定性硬护栏（纯感叹、未来卡池、口头查榜、兑换码、专题、结构化字段/等级）——硬护栏命中的查询绝不触发远程 embedding；新增 `[what] embedding_enabled` 开关（`config_version 1.5.0 → 1.6.0`），支持用户自由关闭向量化。
-- **状态诊断指令（`/st_status`）**：新增操作员指令 `/st_status`，不请求上游且不调用 embedding，本地汇报插件版本/配置、资料库代际、当前检索模式（混合检索或建库/运行期/配置关闭回退及原因）、攻略源索引及榜单本地缓存状态。
-- **资料库更新（`/st_update`）**：按树/清单/详情/首页/`indexV2`/CDK 分阶段租约建库（`acquire_write_lease` → `prepare_staging_with_lease` → `build_faiss_for_staging` → `commit_prepared_with_lease` → `release_write_lease`），整批校验未通过则保留旧库；支持 v1→v2 迁移（v1 在线查询显式拒绝并提示重建）与指针回退；完成终报同步输出检索模式。
+- **资料查询（WHAT）**：新增默认关闭的 `stellasora_what`。启用并经操作员 `/st_update` 建库后，按问题原文返回 GameKee 客观文字证据与出处链接（独立“出处”行，可含多个链接；拒答与引导类回复不一定带链接），不发图、不附队伍码、不停轮，由 planner 用自然语言回复；纯感叹/抱怨直接收口为 `no_request`；实时排名不在其范围，识别到查榜请求时请用户使用榜单入口。
+- **混合检索（WHAT）**：SQLite FTS5 词面检索 + 宿主 `llm.embed` 向量召回 + FAISS 混合排序；确定性问法（纯感叹、未来卡池、口头查榜、兑换码、专题、结构化字段/等级）不请求向量 API；新增 `[what] embedding_enabled` 开关可关闭向量；向量不可用时在回复中明确报告仅词面检索。
+- **自然语言榜单（榜单）**：新增工具 `stellasora_leaderboard`（`mode=bb|fe`），QQ 群/私聊用户自然语言问榜时由 planner 调用，直发当期国服整榜；与 `/st_bb`・`/st_fe` 共用图/文开关、合并转发与缓存，同一聊天流同一榜约 10 秒内短去重。
+- **运维指令**：`/st_update` 在 WHAT 开启时另起一路资料建库并在终报中报告检索模式；新增操作员指令 `/st_status`，不请求上游、不调用 embedding，本地汇报插件版本/配置、资料库代际、检索模式及降级原因、攻略索引与榜单缓存状态。
 
 ### 细节
 
-- **攻略查询（HOW）**：移除对不存在的 `stop` 工具的文案指引，保留原有停轮语义（直发成功/未找到提示均以 `stop_after_execution` 结束本轮）。
-- **能力声明与运行边界**：按顶层平台作用域契约对齐 SDK/Host 兼容基线，补齐 `component.enable`/`component.disable`/`llm.embed` 能力声明，`[what]` 开关可经组件能力热切换而不重启。
-- **环境复用与向量降级**：直接复用 MaiBot 1.4.8+ 宿主内置环境（不额外携带 `requirements*.txt`）；缺可选 `numpy`/`faiss-cpu`（或无可用 embed 模型）时显式降级 `lexical_only` 并报告 `numpy_unavailable`/`faiss_unavailable`，词面检索与硬护栏不受影响。
-- **建库取消竞态**：资料同步流水线改用 `asyncio.shield` 等待，外层取消不再把 `CancelledError` 注入正在写盘的工人；租约仅在 `acquired` 为真时由 `finally` 释放，且 acquire 后 / prepare 后各追加一次取消检查，做到取消时既不提前释放也不泄漏。
-- **队伍码与泄码防护**：清洗逻辑改为 `what_rag` 的共享实现（`contains_team_code` / `url_contains_team_code` / `sanitize_content_text`），逐行丢弃含 36 位编成码（含 URL query/path 解码后）或 `队伍码：` 的行，插件侧只做转发，不再维护第二份正则与词表。
-- **事件循环**：`on_load` 的建目录/读状态/捡索引快照收拢进 `_init_storage_sync()` 经 `to_thread` 执行；榜单目录改为纯路径拼接 `_lb_data_dir()`，`mkdir` 只发生在初始化与写盘线程；卸载时在线程池里清理 `what_rag`/`what_embed` 的运行时缓存。
-- **单次查询开库次数**：预检与查询各自在 `to_thread` 内开关只读连接，跨 `await` 只携带 `expected_generation` 做代际校验（切代即丢弃旧代 FAISS 命中并标 `generation_switched`），语义查询路径由 3 次开库降为 2 次。
-- **结构化检索输出优化（WHAT）**：修复查角色专武/秘纹或天赋效果时误附加「属于 traveler，不是秘纹」矛盾提示；补全旅人「秘纹特效」直查配套秘纹；秘纹主/辅位效果展示补齐技能名、分隔「激活条件」各音符等级并注明初始等级口径；个人档案字段读取中文标签（不再输出 `birthday`/`affiliation` 等英文键）；`资料截至` 统一转为东八区 `YYYY-MM-DD HH:MM`；确定性直查标注 `检索模式：structured` 并对单来源 URL 去重；CV 表未收录角色直接显式返回未收录，避免漏入全表片段。
-- **状态诊断修复**：`/st_status` 在 GameKee 索引已加载（远程主机常态）时把索引对象传给了无参的 `gamekee.index_schema_version()`，抛 `TypeError` 导致整条命令失败；改为读取索引自身落盘的 `schema_version`，并与代码期望值分开展示——旧索引会标为「schema=N（期望 M，待重建）」。
-- **测试**：`tests/test_what_runtime.py` 迁移到生产 v2 契约（`what_query.needs_semantic_search`/`query_text`、库侧租约 API、宿主环境复用与兼容范围断言、真实快照走 `what_rag._extract_fields_and_levels` + `what_query.run_query`）。
+- **资料查询（WHAT）**：结构化直查覆盖角色专武、天赋、秘纹效果，个人档案输出中文字段标签，`资料截至` 统一为东八区 `YYYY-MM-DD HH:MM`，单来源链接去重；修复专武/秘纹查询误附“不是秘纹”矛盾提示，CV 表未收录角色显式返回未收录。
+- **资料查询（WHAT）**：官方漫画/小剧场等合集统一指向 GameKee 游戏鉴赏入口 `second/211512`；问句显式附带单篇 GameKee 链接时优先直查该篇，不被主题词抢走。
+- **资料库建库（WHAT）**：整批校验通过后才发布新代，失败或取消保留已有代；内部迁移备份不是在线可读的回退，v1 库仍须通过 `/st_update` 重建后才可查询；含 36 位编成码或“队伍码：”的行不进入证据。
+- **攻略查询（HOW）**：问句点名分篇（如“直伤篇”）时，仅精确匹配带 `·` 分篇标记的小节，不再误发整篇；直发成功/未找到提示仍结束本轮。
+- **权限与组件（SDK）**：WHAT 组件可按 `[what]` 开关热切换（`component.enable`/`component.disable`），无需重启；QQ 平台与黑白名单在工具暴露与执行层双重校验。
+- **状态诊断**：GameKee 索引已加载时，`/st_status` 同时展示索引实际 schema 与代码期望 schema，索引更旧且不符时标为待重建；快照 schema 被写坏（非整数/负数）时标为损坏/缺失而不是让整条命令失败；缺少发送目标时如实返回失败，不再假报已发送。
+- **运行**：插件加载初始化与卸载清理中的关键同步 I/O 改入线程执行，避免阻塞事件循环；GameKee 探查状态落盘与攻略图读取/编码同样移出事件循环。
+- **榜单**：榜单工具与命令的发送回执会被核验，投递失败不再误报成功；工具并入 planner 工具授权剔除清单，未授权聊天零 schema 暴露；渲染复用指纹纳入昵称，避免同一分钟内改名仍复用旧图。
+- **资料查询（WHAT）**：口头查榜不再只引导指令，同时提示可直接用自然语言问榜。
+- **精简**：去掉两处仅做转发的泄码判定包装（生产已统一走 `what_rag` 共享实现）与无人调用的状态同步落盘函数；无变化探查不再重复构造队伍码节点；planner 工具 Hook 在清单不含本插件工具时直接放行，不再每轮做会话身份反查。
+- **测试**：测试集合并为 `tests/test_all.py` 与 `tests/test_what.py` 两个文件，统一接入 pytest；新增榜单工具节（组件契约、Hook 暴露、整榜不裁剪、回执核验、同流去重与容量淘汰、取消语义）。
 
 ## [1.5.2] - 2026-11-23
 
