@@ -112,11 +112,32 @@ class GuideResult:
         return bool(self.nodes)
 
 
+@dataclass(frozen=True)
+class _LbDelivery:
+    """一次榜单投递的最终结果（命令/工具/去重等待者共享同一份）。
 
-# planner 工具剔除清单（Hook 前置过滤）：1.5.0 起本清单只含 how。
+    - ok=True 仅表示榜单或查询提示已被宿主确认发出（或命中已确认发出的去重）；
+    - kind：board 整榜 / notice 未开榜等查询提示 / render_notice 渲染失败提示 /
+      dedup 同流近期已处理 / error 其余失败。
+    """
+
+    ok: bool
+    text: str
+    level: int
+    kind: str
+
+
+_LEADERBOARD_TOOL = "stellasora_leaderboard"
+_LB_MODES: Tuple[str, ...] = ("bb", "fe")
+
+# 同一聊天流同一榜的重复请求抑制窗口（秒）：命令与工具共用，只在确认发出后开始计时
+_LB_DEDUP_SECONDS = 10.0
+_LB_DEDUP_MAX_ENTRIES = 128
+
+# planner 工具剔除清单（Hook 前置过滤）：how 与榜单工具。
 # what 默认关闭，它是否暴露由 [what] enabled 决定，故不并入本清单——并入会让
 # 「授权聊天里 what 关闭时」和「未授权聊天里剔除全部插件工具」两种语义混成一个集合。
-_TOOL_NAMES: FrozenSet[str] = frozenset({"stellasora_how"})
+_TOOL_NAMES: FrozenSet[str] = frozenset({"stellasora_how", _LEADERBOARD_TOOL})
 _WHAT_TOOL = "stellasora_what"
 _PLUGIN_TOOL_NAMES: FrozenSet[str] = _TOOL_NAMES | {_WHAT_TOOL}
 
@@ -124,6 +145,17 @@ _PLUGIN_TOOL_NAMES: FrozenSet[str] = _TOOL_NAMES | {_WHAT_TOOL}
 _WORD_READ_FAIL = "读取失败"
 _WORD_NO_LIBRARY = "请先执行 /st_update"
 _WORD_BUILDING = "建库中"
+
+
+def _download_image_b64(src: str, cache_dir: Path, prefer_webp: bool) -> str:
+    """下载单张攻略图并转 base64（整体在线程池执行，编码不占事件循环）。"""
+    data = gamekee_download_image(src, cache_dir, prefer_webp)
+    return base64.b64encode(data).decode("ascii")
+
+
+def _read_file_b64(path: Path) -> str:
+    """读取本地缓存图并转 base64（整体在线程池执行，编码不占事件循环）。"""
+    return base64.b64encode(path.read_bytes()).decode("ascii")
 
 
 def _what_reason_text(reasons: Any, *, limit: int = 3) -> str:
@@ -177,7 +209,7 @@ class AccessControlConfig(PluginConfigBase):
 
 
 class LeaderboardConfig(PluginConfigBase):
-    """排行榜命令（/st_lb）配置。"""
+    """排行榜（/st_bb・/st_fe 命令与 stellasora_leaderboard 工具共用）配置。"""
 
     __ui_label__ = "排行榜"
     __ui_icon__ = "trophy"
@@ -185,13 +217,14 @@ class LeaderboardConfig(PluginConfigBase):
 
     ttl_minutes: int = Field(
         default=10,
-        description="排行榜瘦身缓存有效期（分钟）：有效期内 /st_bb・/st_fe 零网络直读本地缓存；"
-        "上游约每 5 分钟滚动更新一次，0=每次触发都重新拉取",
+        description="排行榜正文瘦身缓存有效期（分钟），对 /st_bb・/st_fe 与 stellasora_leaderboard 工具通用："
+        "有效期内直读本地缓存，不重复拉榜单正文（赛季指针通常仍会向上游查询）；"
+        "上游约每 5 分钟滚动更新一次，0=每次非去重调用都强制刷新榜单正文",
     )
     render_images: bool = Field(
         default=True,
-        description="/st_bb・/st_fe 发送形态：开启=渲染图片榜单（合并转发）；"
-        "关闭=纯文字榜单（1.4.x 旧版合并转发格式：每 25 名一节点）",
+        description="/st_bb・/st_fe 与 stellasora_leaderboard 工具共用的发送形态：开启=渲染图片榜单（合并转发）；"
+        "关闭=纯文字榜单（合并转发，每 25 名一节点）",
     )
     proxy: str = Field(
         default="",
@@ -332,6 +365,11 @@ class StellaSoraPlugin(MaiBotPlugin):
         # 榜单渲染复用：key=(sid, 数据指纹) → 分页 PNG base64 列表。精确时间戳让
         # 同数据渲染出同图，TTL 内重复 /st_bb 直接复用上次结果。只留最近一次。
         self._lb_render_cache: Optional[Tuple[str, List[str]]] = None
+        # 榜单投递去重（命令与工具共用，键 = (真实 stream_id, mode)，不含用户 ID）：
+        # 在飞任务让并发请求等同一笔最终发送结果；确认发出后写 monotonic 截止，
+        # 窗口内的重复请求零取数/零渲染/零发送。仅内存，卸载即清。
+        self._lb_inflight: Dict[Tuple[str, str], asyncio.Task[_LbDelivery]] = {}
+        self._lb_recent: Dict[Tuple[str, str], float] = {}
         # 上一次生效的攻略来源：宿主先更新配置再调 on_config_update，
         # 旧值只能靠实例自己记，用于判断"是否需要启停 P2 任务"。
         self._last_how_source: str = ""
@@ -516,6 +554,14 @@ class StellaSoraPlugin(MaiBotPlugin):
         self._what_rag_epoch += 1
         self._what_last_rag_status = None
         self._lb_render_cache = None
+        # 在飞的榜单投递随卸载取消并等待收敛，防止卸载后继续取数/发送
+        lb_tasks = [t for t in self._lb_inflight.values() if not t.done()]
+        for lb_task in lb_tasks:
+            lb_task.cancel()
+        if lb_tasks:
+            await asyncio.gather(*lb_tasks, return_exceptions=True)
+        self._lb_inflight.clear()
+        self._lb_recent.clear()
         # 清缓存会关 sqlite 连接/释放 FAISS 句柄：放线程池，不占事件循环
         await asyncio.to_thread(self._clear_what_runtime_caches)
         self.ctx.logger.info("星塔旅人插件已卸载")
@@ -1585,6 +1631,8 @@ class StellaSoraPlugin(MaiBotPlugin):
             "仅在用户明确询问或请求查找资料时调用；纯感叹、抱怨和日常闲聊不要调用。"
             "严禁同一轮同时调用 stellasora_how 与 stellasora_what；"
             "若问一图流攻略、队伍码或裸问「XX怎么配队」，优先只调用 stellasora_how。"
+            "排行榜名次/分数/前百排名不在本工具范围（归 stellasora_leaderboard 或 /st_bb・/st_fe），"
+            "本工具只答机制与资料。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -1897,20 +1945,6 @@ class StellaSoraPlugin(MaiBotPlugin):
         if isinstance(exc, what_library.WhatLibraryError):
             return _WORD_READ_FAIL, str(exc)
         return _WORD_READ_FAIL, f"{type(exc).__name__}: {exc}"
-
-    @staticmethod
-    def _contains_team_code(text: Any) -> bool:
-        """单行/字段是否夹带编成码：转发至 what_rag 的共享实现（含 URL 参数解码）。"""
-        import what_rag
-
-        return what_rag.contains_team_code(text)
-
-    @staticmethod
-    def _url_contains_team_code(url: str) -> bool:
-        """URL 的 query 参数（保留原始 `+` 并 unquote）与 path 各段是否携带 36 位编成码。"""
-        import what_rag
-
-        return what_rag.url_contains_team_code(url)
 
     @classmethod
     def _sanitize_what_content(cls, text: Any) -> str:
@@ -2363,29 +2397,185 @@ class StellaSoraPlugin(MaiBotPlugin):
         """查询当期终焉绝响排行榜国服 Top100（所有人可用，受黑白名单约束）。"""
         return await self._handle_lb_board("fe", stream_id=stream_id, **kwargs)
 
+    # 榜单工具（stellasora_leaderboard）与 /st_bb・/st_fe 共用 _deliver_lb_board：用户问到哪个榜，
+    # 就把整榜直发到当前聊天，回执不带名次文本；因此 planner 只需单独调用、无需另行回复。
+    # 冷路径含赛季指针 + 约 20MB 榜单正文 + 渲染 + 发送，宿主默认 60s 工具预算偏紧，
+    # 故与 how/what 一致显式上报 _TOOL_RPC_TIMEOUT_MS。这只是上报的预算、不是端到端
+    # 保证：宿主侧超时后本次调用失败，已在飞的那笔投递不受取消影响仍会跑完，
+    # 同流重复调用会等同一笔结果而不是再拉一次。
+    @Tool(
+        _LEADERBOARD_TOOL,
+        description="直接发送星塔旅人当期国服排行榜；仅在用户查榜时单独调用，不另回复。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": list(_LB_MODES),
+                    "description": "bb 联合讨伐；fe 终焉绝响",
+                },
+            },
+            "required": ["mode"],
+            "additionalProperties": False,
+        },
+        platforms="qq",
+        visibility="visible",
+        timeout_ms=_TOOL_RPC_TIMEOUT_MS,
+    )
+    async def handle_leaderboard(self, mode: Any = "", **kwargs: Any) -> Dict[str, Any]:
+        """榜单自然语言入口：先鉴权，再校验 mode 与发送流，最后走与命令相同的投递体。
+
+        校验顺序决定副作用边界：平台/名单/参数/流任一不满足都发生在去重状态与
+        榜单取数之前，未授权聊天即使命中去重也只会收到拒绝，不会取数、渲染或发送；
+        平台未知时可能先发一次会话反查 RPC（与其它入口同口径）。mode 只接受枚举值，
+        不从自然语言猜榜；失败不带 stop_after_execution，由 planner 自行告知用户。
+        """
+        denial = await self._lb_access_denial(**kwargs)
+        if denial:
+            return self._lb_tool_error(denial)
+        if not isinstance(mode, str) or mode.strip().lower() not in _LB_MODES:
+            return self._lb_tool_error(
+                'mode 必须是 "bb"（联合讨伐）或 "fe"（终焉绝响）之一；用户没说清是哪个榜时先问用户，不要猜。'
+            )
+        stream_id = self._resolve_stream_id(kwargs)
+        if not stream_id:
+            return self._lb_tool_error("缺少发送目标（stream_id）。")
+
+        outcome = await self._deliver_lb_board(mode.strip().lower(), stream_id)
+        if not outcome.ok:
+            return self._lb_tool_error(outcome.text)
+        if outcome.kind == "dedup":
+            content = "同一聊天近期已处理该排行榜请求，无需另回复，也不要重复调用。"
+        elif outcome.kind == "board":
+            content = (
+                "排行榜已直接发送到聊天，用户已经可以看到完整内容。"
+                "你不需要也不应该再调用 reply 工具，本轮无需再回复。"
+            )
+        else:
+            content = (
+                "排行榜查询提示已发送到聊天。你不需要也不应该再调用 reply 工具，本轮无需再回复。"
+            )
+        return {
+            "name": _LEADERBOARD_TOOL,
+            "success": True,
+            "content": content,
+            "stop_after_execution": True,
+        }
+
+    @staticmethod
+    def _lb_tool_error(message: str) -> Dict[str, Any]:
+        """榜单工具失败回执：success=False 让宿主记为失败，文案只陈述原因不催重试。"""
+        return {"name": _LEADERBOARD_TOOL, "success": False, "error": message, "content": message}
+
+    async def _lb_access_denial(self, **kwargs: Any) -> str:
+        """榜单入口的平台 + 黑白名单鉴权：放行返回空串，否则返回用户可见的拒绝文案。"""
+        if not await self._platform_allowed(**kwargs):
+            return "该平台暂不支持星塔旅人排行榜查询。"
+        if self._denied(**kwargs):
+            return "当前聊天无权限执行星塔旅人排行榜查询。"
+        return ""
+
     async def _handle_lb_board(self, mode: str, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
-        """排行榜双命令共用体：鉴权+平台 → 拉数据 → 按 render_images 开关分流输出。
+        """排行榜双命令入口：鉴权+平台 → 发送目标 → 共用投递体。
 
         kwargs 必须从命令 handler 透传（宿主注入的 group_id/user_id 为 _denied
         依据，漏传即空身份导致白名单模式全拒）。宿主对命令返回值只记日志不发送
-        （self-send 约定），返回值仅作执行摘要。数据层异常（指针缺失/未开榜/
-        拉取失败）走短文本。开关只切换输出形态（render_images=True 图片榜 /
-        False 文字榜），不切换取数与错误处理；渲染失败提示失败不回退文字榜
-        （错误完整暴露，不滥兜底）。
+        （self-send 约定），返回值仅作执行摘要。
         """
-        if not await self._platform_allowed(**kwargs):
-            return False, "该平台暂不支持星塔旅人排行榜查询。", 1
-        if self._denied(**kwargs):
-            return False, "当前聊天无权限执行星塔旅人排行榜查询。", 1
-
+        denial = await self._lb_access_denial(**kwargs)
+        if denial:
+            return False, denial, 1
         effective_stream_id = stream_id or self._resolve_stream_id(kwargs)
+        if not effective_stream_id:
+            return False, "缺少发送目标（stream_id）。", 1
+        outcome = await self._deliver_lb_board(mode, effective_stream_id)
+        return outcome.ok, outcome.text, outcome.level
+
+    def _lb_now(self) -> float:
+        """去重窗口时钟（单调时钟，不受系统改时影响；独立成方法便于测试注入）。"""
+        return time.monotonic()
+
+    def _prune_lb_recent(self, now: float) -> None:
+        """清理已过期的去重截止（查询与写入前都调用，保证表只含窗口内的键）。"""
+        for key in [k for k, deadline in self._lb_recent.items() if deadline <= now]:
+            del self._lb_recent[key]
+
+    def _remember_lb_sent(self, key: Tuple[str, str]) -> None:
+        """榜单/提示被宿主确认发出后开启去重窗口；表满时丢弃最早到期的键。"""
+        now = self._lb_now()
+        self._prune_lb_recent(now)
+        if len(self._lb_recent) >= _LB_DEDUP_MAX_ENTRIES:
+            del self._lb_recent[min(self._lb_recent, key=self._lb_recent.__getitem__)]
+        self._lb_recent[key] = now + _LB_DEDUP_SECONDS
+
+    async def _deliver_lb_board(self, mode: str, stream_id: str) -> _LbDelivery:
+        """同一 (stream_id, mode) 的榜单投递：窗口内直接确认，在飞中等同一笔结果。
+
+        检查与登记之间没有 await，并发请求只会有一个创建投递任务；等待者经
+        shield 等待，自身被取消不会取消投递本身。失败结果不写窗口，下一次独立请求可重发。
+        取消只能让被取消的协程不再从这里进入下游，已交给宿主或已在线程池里跑的
+        那部分工作无法召回。
+        """
+        key = (stream_id, mode)
+        self._prune_lb_recent(self._lb_now())
+        if key in self._lb_recent:
+            return _LbDelivery(True, "该榜单请求近期已处理，已跳过重复请求", 2, "dedup")
+        task = self._lb_inflight.get(key)
+        joined = task is not None
+        if task is None:
+            task = asyncio.create_task(self._run_lb_delivery(key, mode, stream_id))
+            self._lb_inflight[key] = task
+        outcome = await asyncio.shield(task)
+        if joined and outcome.ok:
+            # 并发等待者拿到的是同一笔投递结果：保留真实结果文案（整榜 / 未开榜提示），
+            # 只标注与先到请求合并，避免把"提示已发出"误报成"整榜已发送"。
+            return _LbDelivery(True, f"已与并发请求合并同一笔投递：{outcome.text}", 2, "dedup")
+        return outcome
+
+    async def _run_lb_delivery(self, key: Tuple[str, str], mode: str, stream_id: str) -> _LbDelivery:
+        """投递任务体：成功确认后先写去重窗口，再摘除在飞态（等待者此后不会漏判）。"""
+        try:
+            outcome = await self._fetch_and_send_lb_board(mode, stream_id)
+            if outcome.ok:
+                self._remember_lb_sent(key)
+            return outcome
+        finally:
+            if self._lb_inflight.get(key) is asyncio.current_task():
+                del self._lb_inflight[key]
+
+    async def _send_lb_text(self, text: str, stream_id: str, label: str) -> Optional[str]:
+        """发送榜单侧短文本；成功返回 None，失败（异常或宿主返回未发送）返回原因文案。
+
+        失败用 Optional 而非空串哨兵：无消息的异常（如 `RuntimeError()`）`str(exc)`
+        为空，空串哨兵会把"没发出去"误判成成功，让假成功连带写进去重窗口。
+        """
+        try:
+            sent = await self.ctx.send.text(text, stream_id)
+        except Exception as exc:
+            self.ctx.logger.exception("%s发送异常: %s", label, exc)
+            return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        if not sent:
+            self.ctx.logger.error("%s发送失败: stream=%s", label, stream_id)
+            return "宿主返回未发送"
+        return None
+
+    async def _fetch_and_send_lb_board(self, mode: str, stream_id: str) -> _LbDelivery:
+        """取数 → 按 render_images 开关分流输出 → 发送，返回最终结果。
+
+        数据层异常（指针缺失/未开榜/拉取失败）走短文本。开关只切换输出形态
+        （render_images=True 图片榜 / False 文字榜），不切换取数与错误处理；
+        渲染失败提示失败不回退文字榜（错误完整暴露，不滥兜底）。
+
+        失败文案是固定的用户可见短句：原始异常只进插件日志。返回值同时供命令
+        执行摘要与 planner 工具回执使用，异常细节不该出现在其中。
+        """
         ttl = int(self.config.leaderboard.ttl_minutes)
         render_images = bool(self.config.leaderboard.render_images)
         # 榜单代理只作用于 ssleaderboard 上游（空串=强制直连，不读环境变量）
         board_proxy = self.config.leaderboard.proxy
         lb_dir = self._lb_data_dir()
         try:
-            # 1. 指针 + 数据（同步网络/磁盘重活进线程池；异常消息即用户可见文案）
+            # 1. 指针 + 数据（同步网络/磁盘重活进线程池）
             prefix, sid = await asyncio.to_thread(
                 resolve_current_board, mode, lb_dir, proxy_url=board_proxy
             )
@@ -2393,73 +2583,76 @@ class StellaSoraPlugin(MaiBotPlugin):
                 load_board_for_render, prefix, sid, ttl, lb_dir, proxy_url=board_proxy
             )
         except ValueError as exc:
-            return False, str(exc), 1
+            self.ctx.logger.error("排行榜数据异常: %s", exc)
+            return _LbDelivery(False, "星塔旅人排行榜数据异常，请稍后再试", 1, "error")
         except BoardUnavailable as exc:
             notice = str(exc)
             self.ctx.logger.info("排行榜不可用: %s", notice)
-            try:
-                await self.ctx.send.text(notice, effective_stream_id)
-            except Exception as send_exc:
-                self.ctx.logger.exception("排行榜提示发送异常: %s", send_exc)
-                return False, f"星塔旅人排行榜提示发送失败: {send_exc}", 1
-            return True, "星塔旅人排行榜提示已发送", 2
+            failure = await self._send_lb_text(notice, stream_id, "排行榜提示")
+            if failure is not None:
+                return _LbDelivery(False, f"星塔旅人排行榜提示发送失败: {failure}", 1, "error")
+            return _LbDelivery(True, "星塔旅人排行榜提示已发送", 2, "notice")
         except Exception as exc:
             self.ctx.logger.exception("排行榜查询异常: %s", exc)
-            return False, f"星塔旅人排行榜查询失败: {exc}", 1
+            return _LbDelivery(False, "星塔旅人排行榜查询失败", 1, "error")
 
-        # 2. 按 render_images 开关组节点：图片榜（HTML 渲染）或文字榜（1.4.x 格式）
-        if render_images:
-            # 复用的依据是"渲染输入完全相同"：sid + 精确时间文本 + 数据指纹。
-            # 时间文本必须入键——TTL 过期重拉时抓取时刻会变（即便上游数据没变），
-            # 图上的"更新于"就得跟着更新，否则显示的是上一次的旧时刻。
-            fetched_at = time.time() - age
-            time_text = format_fetch_time(fetched_at)
-            cache_key = f"{prefix}:{sid}:{time_text}:{board_fingerprint(cn_data)}"
-            cached = self._lb_render_cache
-            if cached is not None and cached[0] == cache_key:
-                images = cached[1]
-                self.ctx.logger.info("排行榜渲染复用（渲染输入未变）: %s", cache_key)
-            else:
-                try:
+        # 2. 按 render_images 开关组节点：图片榜（HTML 渲染）或文字榜（1.4.x 格式）。
+        # 指纹计算与文字榜组节点同样会读上游字段（如分数被写成非数字），
+        # 与渲染共用同一失败边界：提示发送失败如实上报，成功则只留日志。
+        try:
+            if render_images:
+                # 复用的依据是"渲染输入完全相同"：sid + 精确时间文本 + 数据指纹。
+                # 时间文本必须入键——TTL 过期重拉时抓取时刻会变（即便上游数据没变），
+                # 图上的"更新于"就得跟着更新，否则显示的是上一次的旧时刻。
+                fetched_at = time.time() - age
+                time_text = format_fetch_time(fetched_at)
+                cache_key = f"{prefix}:{sid}:{time_text}:{board_fingerprint(cn_data)}"
+                cached = self._lb_render_cache
+                if cached is not None and cached[0] == cache_key:
+                    images = cached[1]
+                    self.ctx.logger.info("排行榜渲染复用（渲染输入未变）: %s", cache_key)
+                else:
                     # 同步 CPU 重活进线程池；渲染本身是宿主 async 能力
                     pages = await asyncio.to_thread(
                         build_board_pages, prefix, sid, cn_data, time_text
                     )
                     images = await render_board_pages(self, pages)
-                except Exception as exc:
-                    self.ctx.logger.exception("排行榜渲染失败: %s", exc)
-                    try:
-                        await self.ctx.send.text("排行榜图片渲染失败，请稍后再试。", effective_stream_id)
-                    except Exception as send_exc:
-                        self.ctx.logger.exception("排行榜渲染提示发送异常: %s", send_exc)
-                        return False, f"星塔旅人排行榜渲染失败: {exc}", 1
-                    return True, "星塔旅人排行榜渲染失败提示已发送", 2
-                self._lb_render_cache = (cache_key, images)
-            # 节点只含图片段：赛季标题/总人数/更新时间/页码全部渲染进图本身
-            # （leaderboard_render 的 title + meta + footer），再挂一段文字是重复。
-            nodes = [
-                {
-                    "nickname": _FORWARD_NICKNAME,
-                    "segments": [
-                        {"type": "image", "content": image_b64,
-                         "filename": f"{prefix}_{sid}_p{i + 1}.png"},
-                    ],
-                }
-                for i, image_b64 in enumerate(images)
-            ]
-        else:
-            nodes = await asyncio.to_thread(render_text_board_nodes, cn_data, header, age)
+                    self._lb_render_cache = (cache_key, images)
+                # 节点只含图片段：赛季标题/总人数/更新时间/页码全部渲染进图本身
+                # （leaderboard_render 的 title + meta + footer），再挂一段文字是重复。
+                nodes = [
+                    {
+                        "nickname": _FORWARD_NICKNAME,
+                        "segments": [
+                            {"type": "image", "content": image_b64,
+                             "filename": f"{prefix}_{sid}_p{i + 1}.png"},
+                        ],
+                    }
+                    for i, image_b64 in enumerate(images)
+                ]
+            else:
+                nodes = await asyncio.to_thread(render_text_board_nodes, cn_data, header, age)
+        except Exception as exc:
+            self.ctx.logger.exception("排行榜渲染失败: %s", exc)
+            failure = await self._send_lb_text(
+                "排行榜图片渲染失败，请稍后再试。", stream_id, "排行榜渲染提示"
+            )
+            if failure is not None:
+                return _LbDelivery(
+                    False, f"星塔旅人排行榜渲染失败提示发送失败: {failure}", 1, "error"
+                )
+            return _LbDelivery(True, "星塔旅人排行榜渲染失败提示已发送", 2, "render_notice")
 
         # 3. 统一合并转发（单页/多页都走 forward）
         try:
-            sent = await self.ctx.send.forward(nodes, effective_stream_id)
+            sent = await self.ctx.send.forward(nodes, stream_id)
         except Exception as exc:
             self.ctx.logger.exception("排行榜发送异常: %s", exc)
-            return False, f"星塔旅人排行榜发送失败: {exc}", 1
+            return _LbDelivery(False, "星塔旅人排行榜发送失败", 1, "error")
         if not sent:
-            self.ctx.logger.error("排行榜发送失败: stream=%s", effective_stream_id)
-            return False, "星塔旅人排行榜发送失败", 1
-        return True, "星塔旅人排行榜已发送", 2
+            self.ctx.logger.error("排行榜发送失败: stream=%s", stream_id)
+            return _LbDelivery(False, "星塔旅人排行榜发送失败", 1, "error")
+        return _LbDelivery(True, "星塔旅人排行榜已发送", 2, "board")
 
     @Command(
         "st_status",

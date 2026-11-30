@@ -16,6 +16,7 @@
   K 手动更新指令    —— /st_update 强刷两榜+探查+重置计时、三路独立报告、提前闸门、不自 reload
   R 排行榜数据层    —— 瘦身提取/指针/TTL/降级/BoardUnavailable/强刷独立/HTML 分页纯函数
   S 排行榜命令链路  —— 图片节点合并转发/渲染失败短提示/notice/鉴权/平台
+  E 榜单自然语言工具 —— 组件契约/Hook 暴露/整榜不裁剪/回执核验/同流去重/卸载取消
   T Hook 前置过滤   —— planner 工具剔除（1.5.0 仅 how）、fail-open、缓存
   U GameKee 解析匹配 —— content_json 结构/规范化/多图全保留/队伍码解析/别名/分篇/属性泛查/畸形容错
   V 探查调度与图片  —— P2 single-flight/时间戳纪律/域名白名单/魔数/缓存
@@ -2257,6 +2258,404 @@ async def run_section_s() -> None:
 
 
 
+# ===== 节 E：榜单自然语言工具（stellasora_leaderboard） =====
+
+def _lb_tool_info():
+    """取榜单工具的组件元数据（@Tool 附着在 handle_leaderboard 上）。"""
+    return getattr(plug.StellaSoraPlugin.handle_leaderboard, "__maibot_component_info__", None)
+
+
+def _lb_full_top(count: int = 100) -> list:
+    """构造 count 名国服榜单（名次连续、分数各异，用于验证整榜不被裁剪）。"""
+    return [
+        {"rank": i, "id": f"p{i}", "name": f"玩家{i}", "score": 100000 - i * 7}
+        for i in range(1, count + 1)
+    ]
+
+
+async def run_section_e() -> None:
+    """E: 榜单自然语言工具——组件契约/Hook 暴露/与命令同链路/回执核验/同流去重。"""
+    print("--- E 榜单自然语言工具 ---")
+    info = _lb_tool_info()
+    check("E1 榜单工具组件元数据存在且名字为 stellasora_leaderboard",
+          info is not None and info.name == plug._LEADERBOARD_TOOL,
+          getattr(info, "name", "<none>"))
+    schema = getattr(info, "parameters_raw", {}) if info is not None else {}
+    mode_schema = (schema.get("properties") or {}).get("mode") or {}
+    check("E2 参数 schema：唯一必填 mode 且枚举 bb/fe、禁止多余参数",
+          getattr(info, "parameters", None) == []
+          and schema.get("required") == ["mode"]
+          and mode_schema.get("enum") == ["bb", "fe"]
+          and schema.get("additionalProperties") is False,
+          str(schema))
+    check("E3 platforms 仅 qq + visibility=visible（planner 原生 tools 才带 schema）",
+          list(getattr(info, "platforms", [])) == ["qq"]
+          and str((getattr(info, "metadata", {}) or {}).get("visibility", "")).lower() == "visible",
+          f"platforms={getattr(info, 'platforms', None)} meta={getattr(info, 'metadata', None)}")
+    check("E4 description 短且写明直发+单独调用（长 description 每轮乘 token）",
+          len(info.description) <= 80 and "直接发送" in info.description
+          and "单独调用" in info.description,
+          f"len={len(info.description)} desc={info.description}")
+    check("E5 榜单工具已并入 Hook 剔除清单",
+          plug._LEADERBOARD_TOOL in plug._TOOL_NAMES and plug._LEADERBOARD_TOOL in plug._PLUGIN_TOOL_NAMES)
+
+    # E5b 指纹必须区分昵称，且昵称里出现分隔符也不能产生切分歧义
+    # （旧实现用 `|`/`/` 拼接，两个不同数据可拼出同一字符串 → 同指纹 → 复用错图）
+    fp_a = lbmod.board_fingerprint({"total": 2, "top": [
+        {"rank": 1, "id": "a", "name": "甲", "score": 30},
+        {"rank": 2, "id": "b", "name": "乙", "score": 20},
+    ]})
+    fp_renamed = lbmod.board_fingerprint({"total": 2, "top": [
+        {"rank": 1, "id": "a", "name": "丙", "score": 30},
+        {"rank": 2, "id": "b", "name": "乙", "score": 20},
+    ]})
+    fp_boundary = lbmod.board_fingerprint({"total": 2, "top": [
+        {"rank": 1, "id": "a", "name": "甲/30|2/b/乙", "score": 20},
+        {"rank": 2, "id": "c", "name": "丙", "score": 10},
+    ]})
+    fp_boundary2 = lbmod.board_fingerprint({"total": 2, "top": [
+        {"rank": 1, "id": "a", "name": "甲", "score": 30},
+        {"rank": 2, "id": "b", "name": "乙/20|2/c/丙", "score": 10},
+    ]})
+    check("E5b 指纹含昵称且无分隔符切分歧义",
+          fp_a != fp_renamed and fp_boundary != fp_boundary2,
+          f"renamed_same={fp_a == fp_renamed} boundary_same={fp_boundary == fp_boundary2}")
+
+    p, ctx = make_plugin()
+    await p.on_load()
+    _stop_bg(p)
+    orig_resolve = plug.resolve_current_board
+    orig_load = plug.load_board_for_render
+    orig_build = plug.build_board_pages
+    time_text = ["11-30 09:00"]
+    orig_fetch_time = plug.format_fetch_time
+    plug.format_fetch_time = lambda fetched_at, now=None: time_text[0]
+
+    class MockRender:
+        def __init__(self, fail: bool = False):
+            self.fail = fail
+            self.calls = 0
+
+        async def html2png(self, html, **kwargs):
+            self.calls += 1
+            if self.fail:
+                return {"success": False, "error": "browser down"}
+            return {"image_base64": "iVBORw0KGgoAAAANSUhEUg==", "mime_type": "image/png",
+                    "width": 100, "height": 40, "render_ms": 5}
+
+    try:
+        # 桩按 mode 返回不同赛季：bb13 / fe8。固定返回 bb13 只能证明去重 key 不同，
+        # 不能证明 fe 真的查的是终焉绝响，所以 FE 用例要能验到 FE 自己的标题。
+        _lb_seasons = {"bb": ("bb", "bb13", "【联合讨伐 S13】"), "fe": ("fe", "fe8", "【终焉绝响 S8】")}
+        plug.resolve_current_board = (
+            lambda mode, lb_dir=None, proxy_url=None: _lb_seasons[mode][:2]
+        )
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+            {"regions": {"cn": {"total": 100, "last_refresh": "1", "top": _lb_full_top()}}}
+            ["regions"]["cn"], _lb_seasons[prefix][2], 0.0
+        )
+
+        # 1. 图片榜：整榜 100 名分 4 页（每页 25），与命令同链路（渲染+合并转发）
+        render = MockRender()
+        ctx.render = render
+        res = await p.handle_leaderboard(mode="bb", stream_id="e_img", group_id="g1", user_id="u1", platform="qq")
+        pages = ctx.send.forwarded[0][1] if ctx.send.forwarded else []
+        check("E6 工具调用直发整榜（4 页 × 25 名，不被裁剪）",
+              res.get("success") is True and len(pages) == 4
+              and all([s.get("type") for s in n["segments"]] == ["image"] for n in pages)
+              and render.calls == 4,
+              f"pages={len(pages)} renders={render.calls} res={res}")
+        check("E7 工具成功回执带 stop_after_execution 且不回传榜单内容",
+              res.get("stop_after_execution") is True
+              and "玩家1" not in str(res) and "已直接发送" in res.get("content", ""),
+              str(res))
+
+        # 2. 文字榜：render_images=false 时 1 表头 + 4 分块（每 25 名一节点）
+        p.config.leaderboard.render_images = False
+        ctx.send.forwarded.clear()
+        renders_before = render.calls
+        res_txt = await p.handle_leaderboard(
+            mode="FE", stream_id="e_txt", group_id="g1", user_id="u1", platform="qq")
+        txt_nodes = ctx.send.forwarded[0][1] if ctx.send.forwarded else []
+        txt_all = _node_text_of(txt_nodes)
+        check("E8 mode 大小写归一且文字榜为 1 表头 + 4 分块（零渲染，查的是 FE 自己的赛季）",
+              res_txt.get("success") is True and len(txt_nodes) == 5
+              and render.calls == renders_before
+              and "【终焉绝响 S8】" in txt_all and "联合讨伐" not in txt_all
+              and "国服 Top100" in txt_all and "第 1–25 名" in txt_all and "第 76–100 名" in txt_all
+              and "99,993 ｜ #1 玩家1" in txt_all,
+              f"nodes={len(txt_nodes)} res={res_txt.get('content')} text={txt_all[:60]}")
+        p.config.leaderboard.render_images = True
+        ctx.render = render
+
+        # 3. 回执核验：宿主返回 False / 抛异常都不得记为已发送
+        class FalseSend(MockSend):
+            async def forward(self, messages, stream_id, **kwargs):
+                self.forwarded.append((stream_id, list(messages)))
+                return False
+
+        ctx.send = FalseSend()
+        fail_nf = await p.handle_leaderboard(
+            mode="bb", stream_id="e_false", group_id="g1", platform="qq")
+        check("E9 forward 返回 False → success=False（不假报成功、不带停轮）",
+              fail_nf.get("success") is False and "stop_after_execution" not in fail_nf,
+              str(fail_nf))
+        check("E9b 投递失败的流未进入去重窗口（下次可独立重发）",
+              ("e_false", "bb") not in p._lb_recent)
+
+        class RaiseSend(MockSend):
+            async def text(self, text, stream_id, **kwargs):
+                self.sent.append((stream_id, text))
+                raise RuntimeError("send rpc down")
+
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+            _ for _ in ()
+        ).throw(lbmod.BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
+        ctx.send = RaiseSend()
+        raise_res = await p.handle_leaderboard(
+            mode="fe", stream_id="e_raise", group_id="g1", platform="qq")
+        check("E10 短提示发送抛异常 → success=False 且如实报错",
+              raise_res.get("success") is False and "发送失败" in raise_res.get("error", ""),
+              str(raise_res))
+
+        class SilentRaiseSend(MockSend):
+            """抛无消息异常：str(exc)=="" 曾会让空串哨兵把未发送误判为成功。"""
+
+            async def text(self, text, stream_id, **kwargs):
+                self.sent.append((stream_id, text))
+                raise TimeoutError()
+
+        ctx.send = SilentRaiseSend()
+        silent_res = await p.handle_leaderboard(
+            mode="fe", stream_id="e_silent", group_id="g1", platform="qq")
+        check("E10b 无消息异常也判失败（不假报成功、不写去重窗口）",
+              silent_res.get("success") is False
+              and "TimeoutError" in silent_res.get("error", "")
+              and "stop_after_execution" not in silent_res
+              and ("e_silent", "fe") not in p._lb_recent,
+              str(silent_res))
+
+        # 4. 未开榜：业务短提示发出即算成功（与命令一致）
+        ctx.send = MockSend()
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+            _ for _ in ()
+        ).throw(lbmod.BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
+        nf = await p.handle_leaderboard(mode="fe", stream_id="e_nf", group_id="g1", platform="qq")
+        check("E11 未开榜走业务短提示并停轮（不回传名次）",
+              nf.get("success") is True and nf.get("stop_after_execution") is True
+              and "当期未开榜" in ctx.send.sent[-1][1],
+              str(nf))
+
+        # 5. 参数/平台/名单校验先于任何副作用
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+            {"regions": {"cn": {"total": 2, "last_refresh": "1", "top": _lb_full_top(2)}}}
+            ["regions"]["cn"], "【联合讨伐 S13】", 0.0
+        )
+        for bad in ("", "lb", None, "bbx"):
+            bad_res = await p.handle_leaderboard(
+                mode=bad, stream_id="e_bad", group_id="g1", platform="qq")
+            check(f"E12 非法 mode({bad!r}) 拒绝且不发送",
+                  bad_res.get("success") is False and not ctx.send.forwarded,
+                  str(bad_res))
+        ctx.send.forwarded.clear()
+        n_sent, n_fwd = len(ctx.send.sent), len(ctx.send.forwarded)
+        plat_res = await p.handle_leaderboard(mode="bb", stream_id="e_tg", group_id="g1", platform="telegram")
+        check("E13 非 QQ 平台拒绝且零发送",
+              plat_res.get("success") is False and "不支持" in plat_res.get("error", "")
+              and len(ctx.send.sent) == n_sent and len(ctx.send.forwarded) == n_fwd,
+              str(plat_res))
+        p.config.access_control.mode = "whitelist"
+        p.config.access_control.whitelist = ["g_ok"]
+        deny_res = await p.handle_leaderboard(
+            mode="bb", stream_id="e_deny", group_id="g_bad", user_id="u_bad", platform="qq")
+        check("E14 名单外拒绝且零发送",
+              deny_res.get("success") is False and "无权限" in deny_res.get("error", "")
+              and len(ctx.send.sent) == n_sent and len(ctx.send.forwarded) == n_fwd,
+              str(deny_res))
+        p.config.access_control.mode = "off"
+
+        # 6. 同流同榜去重：先命令后工具 → 工具命中窗口（零取数零渲染零发送）
+        ctx.send.forwarded.clear()
+        seen_resolve = []
+
+        def rec_resolve(mode, lb_dir=None, proxy_url=None):
+            seen_resolve.append(mode)
+            return ("bb", "bb13")
+
+        plug.resolve_current_board = rec_resolve
+        renders_before = render.calls
+        resolves_before = len(seen_resolve)
+        cmd_res = await p.handle_lb_bb(
+            stream_id="e_dedup", group_id="g_ok", user_id="u1", platform="qq")
+        fwd_after_cmd = len(ctx.send.forwarded)
+        renders_after_cmd = render.calls
+        tool_res = await p.handle_leaderboard(
+            mode="bb", stream_id="e_dedup", group_id="g_ok", user_id="u1", platform="qq")
+        check("E15 同流同榜：命令发出后工具命中窗口（零取数、零渲染、零再发送）",
+              cmd_res[0] is True and tool_res.get("success") is True
+              and tool_res.get("stop_after_execution") is True
+              and len(seen_resolve) == resolves_before + 1
+              and render.calls == renders_after_cmd
+              and len(ctx.send.forwarded) == fwd_after_cmd,
+              f"resolve={len(seen_resolve) - resolves_before} "
+              f"renders={render.calls - renders_after_cmd} "
+              f"fwd={len(ctx.send.forwarded) - fwd_after_cmd} res={tool_res}")
+
+        # 7. 异榜/异流互不抑制
+        ctx.send.forwarded.clear()
+        before = len(seen_resolve)
+        await p.handle_leaderboard(mode="fe", stream_id="e_dedup", group_id="g_ok", platform="qq")
+        await p.handle_leaderboard(mode="bb", stream_id="e_dedup2", group_id="g_ok", platform="qq")
+        check("E16 异榜与异流均不互相抑制（各自独立取数发送）",
+              len(seen_resolve) == before + 2 and len(ctx.send.forwarded) == 2,
+              f"resolve_delta={len(seen_resolve) - before} fwd={len(ctx.send.forwarded)}")
+
+        # 8. 窗口过期后可再发；未授权即便命中去重也先拒绝
+        fake_now = [p._lb_now()]
+        orig_now = plug.StellaSoraPlugin._lb_now
+        plug.StellaSoraPlugin._lb_now = lambda self: fake_now[0]
+        try:
+            fake_now[0] += plug._LB_DEDUP_SECONDS + 1
+            ctx.send.forwarded.clear()
+            before = len(seen_resolve)
+            again = await p.handle_leaderboard(
+                mode="bb", stream_id="e_dedup", group_id="g_ok", user_id="u1", platform="qq")
+            check("E17 去重窗口过期后可再次发送",
+                  again.get("success") is True and len(seen_resolve) == before + 1
+                  and len(ctx.send.forwarded) == 1,
+                  f"resolve_delta={len(seen_resolve) - before} res={again}")
+            # 授权已确认发出 → 立即换名单为白名单以外，命中窗口也必须先拒绝
+            p.config.access_control.mode = "whitelist"
+            p.config.access_control.whitelist = ["g_other"]
+            ctx.send.forwarded.clear()
+            before = len(seen_resolve)
+            denied_dedup = await p.handle_leaderboard(
+                mode="bb", stream_id="e_dedup", group_id="g_ok", user_id="u1", platform="qq")
+            check("E18 未授权即便命中去重也先拒绝（零取数零发送）",
+                  denied_dedup.get("success") is False
+                  and len(seen_resolve) == before and not ctx.send.forwarded,
+                  str(denied_dedup))
+        finally:
+            plug.StellaSoraPlugin._lb_now = orig_now
+            p.config.access_control.mode = "off"
+
+        # 9. 并发同流同榜只取数一次；卸载取消在飞投递
+        ctx.send.forwarded.clear()
+        before = len(seen_resolve)
+        both = await asyncio.gather(
+            p.handle_leaderboard(mode="bb", stream_id="e_conc", group_id="g_ok", platform="qq"),
+            p.handle_leaderboard(mode="bb", stream_id="e_conc", group_id="g_ok", platform="qq"),
+        )
+        check("E19 并发同流同榜只取数一次、只发一份（后到者等同一笔结果）",
+              all(r.get("success") is True for r in both)
+              and len(seen_resolve) == before + 1 and len(ctx.send.forwarded) == 1,
+              f"resolve_delta={len(seen_resolve) - before} fwd={len(ctx.send.forwarded)}")
+
+        p3, ctx3 = make_plugin()
+        await p3.on_load()
+        _stop_bg(p3)
+        p3._lb_inflight[("e_unload", "bb")] = asyncio.ensure_future(asyncio.sleep(30))
+        inflight_task = p3._lb_inflight[("e_unload", "bb")]
+        await p3.on_unload()
+        check("E20 卸载取消在飞投递并清空去重表",
+              inflight_task.cancelled() and not p3._lb_inflight and not p3._lb_recent,
+              f"cancelled={inflight_task.cancelled()} inflight={len(p3._lb_inflight)}")
+
+        # 10. text 返回 False（此前只覆盖 forward False）：未开榜提示没发出即失败
+        class FalseTextSend(MockSend):
+            async def text(self, text, stream_id, **kwargs):
+                self.sent.append((stream_id, text))
+                return False
+
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+            _ for _ in ()
+        ).throw(lbmod.BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
+        ctx.send = FalseTextSend()
+        text_false = await p.handle_leaderboard(
+            mode="fe", stream_id="e_textfalse", group_id="g1", platform="qq")
+        check("E21 text 返回 False → success=False 且不写去重窗口",
+              text_false.get("success") is False
+              and "宿主返回未发送" in text_false.get("error", "")
+              and ("e_textfalse", "fe") not in p._lb_recent,
+              str(text_false))
+
+        # 11. 未开榜提示确认发出后同样进入冷却（避免同流反复收到同样提示）
+        ctx.send = MockSend()
+        notice_first = await p.handle_leaderboard(
+            mode="fe", stream_id="e_notice", group_id="g1", platform="qq")
+        sent_after_first = len(ctx.send.sent)
+        notice_second = await p.handle_leaderboard(
+            mode="fe", stream_id="e_notice", group_id="g1", platform="qq")
+        check("E22 未开榜提示确认发出后也进入冷却（第二次零发送）",
+              notice_first.get("success") is True and notice_second.get("success") is True
+              and len(ctx.send.sent) == sent_after_first
+              and ("e_notice", "fe") in p._lb_recent,
+              f"first={notice_first} second={notice_second} sent={len(ctx.send.sent)}")
+
+        # 12. 只给 chat_id（无 stream_id）也能定位发送目标
+        ctx.send.forwarded.clear()
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+            {"regions": {"cn": {"total": 2, "last_refresh": "1", "top": _lb_full_top(2)}}}
+            ["regions"]["cn"], _lb_seasons[prefix][2], 0.0
+        )
+        chat_only = await p.handle_leaderboard(
+            mode="bb", chat_id="e_chatonly", group_id="g1", platform="qq")
+        check("E23 缺少 stream_id 时回落到 chat_id",
+              chat_only.get("success") is True
+              and ctx.send.forwarded and ctx.send.forwarded[-1][0] == "e_chatonly",
+              str(chat_only))
+
+        # 13. 去重表满时淘汰最早到期的键（不按插入顺序误删未过期项）
+        plug.StellaSoraPlugin._lb_now = lambda self: fake_now[0]
+        try:
+            p._lb_recent.clear()
+            p._lb_recent[("old", "bb")] = fake_now[0] + 1.0
+            for i in range(plug._LB_DEDUP_MAX_ENTRIES - 1):
+                p._lb_recent[(f"k{i}", "bb")] = fake_now[0] + 100.0
+            p._remember_lb_sent(("new", "bb"))
+            check("E24 去重表满时淘汰最早到期的键",
+                  ("old", "bb") not in p._lb_recent and ("new", "bb") in p._lb_recent
+                  and len(p._lb_recent) == plug._LB_DEDUP_MAX_ENTRIES,
+                  f"size={len(p._lb_recent)} old_kept={('old', 'bb') in p._lb_recent}")
+        finally:
+            plug.StellaSoraPlugin._lb_now = orig_now
+
+        # 14. 真实 worker 被取消：_run_lb_delivery 的 finally 必须摘除在飞态
+        started = asyncio.Event()
+
+        async def _blocked_fetch(mode: str, stream_id: str):
+            started.set()
+            await asyncio.sleep(30)
+            raise AssertionError("不应跑到发送阶段")
+
+        p4, ctx4 = make_plugin()
+        await p4.on_load()
+        _stop_bg(p4)
+        orig_fetch = plug.StellaSoraPlugin._fetch_and_send_lb_board
+        plug.StellaSoraPlugin._fetch_and_send_lb_board = lambda self, m, s: _blocked_fetch(m, s)
+        try:
+            waiter = asyncio.ensure_future(
+                p4._deliver_lb_board("bb", "e_real"))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            worker = p4._lb_inflight.get(("e_real", "bb"))
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            check("E25 取消单个等待者不取消在飞投递（worker 仍在跑）",
+                  worker is not None and not worker.done() and ("e_real", "bb") in p4._lb_inflight,
+                  f"worker_done={None if worker is None else worker.done()}")
+            await p4.on_unload()
+            check("E25b 卸载取消真实 worker 并由 finally 摘除在飞态",
+                  worker is not None and worker.done() and not p4._lb_inflight,
+                  f"done={None if worker is None else worker.done()} inflight={len(p4._lb_inflight)}")
+        finally:
+            plug.StellaSoraPlugin._fetch_and_send_lb_board = orig_fetch
+    finally:
+        plug.resolve_current_board = orig_resolve
+        plug.load_board_for_render = orig_load
+        plug.build_board_pages = orig_build
+        plug.format_fetch_time = orig_fetch_time
+
+
 # ===== 节 T：Hook 前置过滤（planner 工具暴露治理） =====
 
 def _hook_kwargs(tool_defs, session_id: str) -> dict:
@@ -2397,7 +2796,7 @@ async def run_hook_gate() -> None:
         plug.MAX_SESSION_CACHE_ENTRIES = orig_cap
     p.config.access_control.mode = "off"
 
-    # T8 声明契约：仅剩 how 工具且 platforms=qq（lookup/what 已随 1.5.0 移除）
+    # T8 声明契约：Hook 清单内的工具全部 platforms=qq（lookup/what 已随 1.5.0 移除）
     metas = {}
     plats = {}
     for cname in dir(plug.StellaSoraPlugin):
@@ -2407,8 +2806,9 @@ async def run_hook_gate() -> None:
             metas[info.name] = getattr(info, "metadata", None) or {}
             plats[info.name] = getattr(info, "platforms", None)
     tool_plats = {n: plats[n] for n in plug._TOOL_NAMES if n in plats}
-    check("T8 工具组件仅剩 how 且 platforms=qq（lookup/what 已移除）",
-          set(tool_plats) == {"stellasora_how"} and tool_plats["stellasora_how"] in ("qq", ["qq"]),
+    check("T8 剔除清单内工具全部 platforms=qq（how + 榜单；lookup/what 已移除）",
+          set(tool_plats) == {"stellasora_how", "stellasora_leaderboard"}
+          and all(v in ("qq", ["qq"]) for v in tool_plats.values()),
           f"tool_plats={tool_plats}")
 
 
@@ -4693,6 +5093,7 @@ SECTIONS = {
     "K": ("手动更新指令", run_manual_update),
     "R": ("排行榜数据层", run_section_r),
     "S": ("排行榜命令插件链路", run_section_s),
+    "E": ("榜单自然语言工具", run_section_e),
     "T": ("Hook 前置过滤", run_hook_gate),
     "U": ("GameKee 解析与匹配", run_section_u),
     "V": ("GameKee 探查调度与图片下载", run_section_v),
@@ -4701,8 +5102,8 @@ SECTIONS = {
 
 # 执行顺序：B 最先（json.load 计数依赖首次触达），异步节统一在事件循环中跑
 # （原 C 并入 D、原 Q 挂 N 节末尾）
-ORDER = ["A", "B", "G", "I", "J", "K", "R", "S", "T", "U", "V", "W"]
-ASYNC_SECTIONS = {"G", "I", "K", "S", "T", "V", "W"}
+ORDER = ["A", "B", "G", "I", "J", "K", "R", "S", "E", "T", "U", "V", "W"]
+ASYNC_SECTIONS = {"G", "I", "K", "S", "E", "T", "V", "W"}
 
 
 async def run_async_sections(keys: list) -> None:
@@ -4783,6 +5184,9 @@ class PluginIntegrationTests(unittest.TestCase):
 
     def test_section_s(self) -> None:
         self._run_section("S")
+
+    def test_section_e(self) -> None:
+        self._run_section("E")
 
     def test_section_t(self) -> None:
         self._run_section("T")

@@ -3211,10 +3211,11 @@ class RealSnapshotRagTests(unittest.TestCase):
         self.assertIn("优叶", r_typo.content)
         self.assertNotIn("7484", r_typo.content)
 
-        # 口头查榜引导指令
+        # 口头查榜引导：同时给出排行榜工具与指令两种入口
         r_lb = self.ask("联合讨伐多少分")
         self.assertEqual(r_lb.status, "ok")
         self.assertIn("/st_bb", r_lb.content)
+        self.assertIn("可直接问我（排行榜查询）", r_lb.content)
 
         # 705622 word_count=0 的长攻略可被新手问题召回
         r_newbie = self.ask("新手怎么玩开荒攻略")

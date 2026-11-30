@@ -48,15 +48,26 @@ def format_fetch_time(fetched_at: float) -> str:
 
 
 def board_fingerprint(cn_data: Dict[str, Any]) -> str:
-    """国服榜单数据指纹（total + 每名 rank/id/score）。
+    """国服榜单数据指纹（total + 每名 rank/id/name/score）。
 
     用于判断"这份数据是否与上次渲染时完全相同"：配合精确时间戳（同数据 →
-    同 HTML → 同图），指纹相同即可直接复用上次的渲染结果。
+    同 HTML → 同图），指纹相同即可直接复用上次的渲染结果。昵称必须入指纹：
+    上游同一分钟内改名时 rank/id/score 全同，缺昵称会复用出旧昵称的图。
+
+    序列化用 JSON 数组而非 `|` 拼接：昵称是自由文本，任何分隔符都可能出现在
+    昵称里，拼接会产生"不同数据同指纹"的切分歧义（JSON 会正确转义）。
     """
     top = cn_data.get("top") or []
-    parts = [str(int(cn_data.get("total") or 0))]
-    parts.extend(f"{e.get('rank')}/{e.get('id')}/{e.get('score')}" for e in top)
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+    payload = [
+        int(cn_data.get("total") or 0),
+        [
+            [e.get("rank"), e.get("id"), e.get("name"), e.get("score")]
+            for e in top
+        ],
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def load_top(leaderboard_dir: Path, sid: str) -> Tuple[Optional[Dict[str, Any]], float]:
