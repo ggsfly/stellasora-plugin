@@ -1759,7 +1759,10 @@ class StellaSoraPlugin(MaiBotPlugin):
             if pre_report is not None:
                 if pre_report.status == "no_request":
                     return self._what_result(success=True, content=pre_content)
-                return await self._deliver_what(pre_content, reply_mode, unload_epoch, kwargs)
+                return await self._deliver_what(
+                    pre_content, self._sanitize_what_content(pre_report.content),
+                    reply_mode, unload_epoch, kwargs,
+                )
 
             # 2. 确需进入开放语义检索：按配置与代元信息决定向量化，关闭或缺失即显式降级 lexical_only
             dense_candidates: List[Tuple[int, float]] = []
@@ -1784,7 +1787,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 vec_mode_override = "lexical_only"
                 vec_degraded_override = "embed_unavailable"
 
-            content_text, rag_meta = await asyncio.to_thread(
+            content_text, preview, rag_meta = await asyncio.to_thread(
                 self._what_query_sync,
                 query,
                 dense_candidates=dense_candidates or None,
@@ -1802,10 +1805,10 @@ class StellaSoraPlugin(MaiBotPlugin):
             )
         if rag_meta.get("status") == "no_request":
             return self._what_result(success=True, content=content_text)
-        return await self._deliver_what(content_text, reply_mode, unload_epoch, kwargs)
+        return await self._deliver_what(content_text, preview, reply_mode, unload_epoch, kwargs)
 
     async def _deliver_what(
-        self, evidence: str, mode: str, unload_epoch: int, chat: Dict[str, Any]
+        self, evidence: str, preview: str, mode: str, unload_epoch: int, chat: Dict[str, Any]
     ) -> Dict[str, Any]:
         if (self._what_unload_epoch != unload_epoch or not self._what_enabled()
                 or self.config.what.reply_mode != mode or self._denied(**chat)):
@@ -1828,7 +1831,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 "name": _WHAT_TOOL, "success": True, "stop_after_execution": True,
                 "content": "资料已直接发送。用户已经可以看到答案，不要再调用 reply，本轮无需再回复。",
             }
-        # Replyer 不接收工具历史。交给 Planner 的只有一次性引用，不能猜配最近一轮资料。
+        # 短版让 Planner 确认已查完；Replyer 仍凭一次性引用读取完整证据，不依赖转述。
         now = time.monotonic()
         refs = self._what_evidence_refs
         for key in [key for key, (until, _, _) in refs.items() if until <= now]:
@@ -1840,9 +1843,12 @@ class StellaSoraPlugin(MaiBotPlugin):
         refs[ref] = (now + _WHAT_REF_TTL, session_id, evidence)
         return self._what_result(
             success=True,
-            content=(f"请把 [WHAT:{ref}] 原样写入 reply 的 chat_anlyze。"
-                     "若没有 reply 工具，只把该引用作为 Planner 最终正文，交给被动回复器。"
-                     "这不是答案，不要向用户复述引用，也不要在未读取资料时猜测。"),
+            content=("本次资料查询已完成，下方是结果预览，无需再次查询。"
+                     f"请把交接标记 [WHAT:{ref}] 原样写入 reply 的 chat_anlyze。"
+                     "标记不是宿主结果编号，不要用 read_tool_result 读取。"
+                     "若没有 reply 工具，只把标记作为 Planner 最终正文交给被动回复器。"
+                     "回复器会收到完整证据；不要向用户复述标记。\n\n【本次结果预览】\n"
+                     + preview),
         )
 
     @HookHandler(
@@ -1990,7 +1996,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         expected_generation: Optional[str] = None,
         search_mode_override: Optional[str] = None,
         degraded_reason_override: Optional[str] = None,
-    ) -> Tuple[str, Dict[str, Any]]:
+    ) -> Tuple[str, str, Dict[str, Any]]:
         """同步查询体（只在 to_thread 内跑）：开库 → 同代校验 → 查询 → 清洗 → 关库。
 
         跨 await 代际校验：预检拿到 `expected_generation` 后可能已经切代，
@@ -2041,7 +2047,11 @@ class StellaSoraPlugin(MaiBotPlugin):
                 stale_note=self._what_stale_note(generation),
             )
             rag_meta["status"] = report.status
-            return self._sanitize_what_content(report.evidence_text), rag_meta
+            return (
+                self._sanitize_what_content(report.evidence_text),
+                self._sanitize_what_content(report.content),
+                rag_meta,
+            )
 
     @staticmethod
     def _what_format_time(stamp: Optional[str]) -> str:

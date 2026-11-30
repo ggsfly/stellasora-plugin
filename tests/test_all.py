@@ -4536,7 +4536,8 @@ async def section_states(runtime: FakeRuntime) -> None:
           and not ctx.send.sent and not ctx.send.forwarded
           and "状态：ok" in content and "资料截至：" in content
           and "7484" in content and "https://www.gamekee.com/stellasora/715315.html" in content
-          and "7484" not in res["content"],
+          and "7484" in res["content"] and "本次资料查询已完成" in res["content"]
+           and "不要用 read_tool_result 读取" in res["content"],
           content[:140])
 
     # 过期提示（stale_note 由插件按 [what] stale_warn_hours 注入预检/查询）
@@ -4656,7 +4657,7 @@ async def section_states(runtime: FakeRuntime) -> None:
           and "https://www.gamekee.com/stellasora/715315.html" in c_huge
           and "背景说明行 " * 399 in c_huge
           and len(c_huge) > what_rag._CONTENT_LIMIT
-          and len(res_huge["content"]) <= what_rag._CONTENT_LIMIT,
+          and len(res_huge["content"].split("【本次结果预览】\n", 1)[1]) <= what_rag._CONTENT_LIMIT,
           f"len={len(c_huge)} content={c_huge[:160]}")
     runtime.query_text_impl = None
 
@@ -4766,7 +4767,7 @@ async def section_what_delivery(runtime: FakeRuntime) -> None:
         )
         consumed = await p._inject_what_evidence(session_id=session, reply_tool_args=args)
         check("W4r 引用仅在本会话可用，回复及重试均收到完整证据且不直发",
-              result["success"] is True and "末尾事实" not in result["content"]
+              result["success"] is True and "裁剪旧文本" in result["content"] and "末尾事实" not in result["content"]
               and "末尾事实" not in other["modified_kwargs"]["extra_prompt"]
               and modified["extra_prompt"].startswith("已有要求\n\n")
               and modified["extra_prompt"].endswith(evidence)
