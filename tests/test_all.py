@@ -1836,6 +1836,112 @@ def run_section_r() -> None:
             cn4, _, age4 = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
             check("R4 拉取失败降级陈旧缓存（age=2h）", age4 > 7000, f"age={age4}")
 
+            # R4b 六区各自可取：同一份瘦身缓存里选不同 region，不产生额外网络
+            # （R4 的 fake_board_err 还挂着，这里换成"上游成功返回完整六区"的桩并计数，
+            #  否则读到的仍是 R4 的 2h 旧缓存、且无法证明没有重复下载）
+            full_regions = lb_dir / "bb12_top.json"
+            original_payload = json.loads(full_regions.read_text(encoding="utf-8"))
+            payload = json.loads(json.dumps(original_payload))
+            regions = payload["data"]["regions"]
+            cn_top = regions["cn"]["top"]
+            for key in ("jp", "en", "kr", "tw"):
+                regions[key] = {
+                    "total": 1000 + len(key),
+                    "last_refresh": "1",
+                    "top": [dict(cn_top[0], name=f"{key}玩家{i}") for i in range(3)],
+                }
+            regions["all"] = {
+                "total": 99999,
+                "last_refresh": "1",
+                "top": [dict(cn_top[0], name=f"all玩家{i}") for i in range(500)],
+            }
+            fresh_payload = {"regions": json.loads(json.dumps(regions))}
+            orig_load_top2 = lbmod.load_top
+            lbmod.load_top = lambda d, sid: (None, float("inf"))  # 强制走"上游"分支
+            counter = {"n": 0}
+
+            def fresh_fetch_counted(d, sid, proxy_url=None, force_update=False):
+                counter["n"] += 1
+                return json.loads(json.dumps(fresh_payload)), "ok"
+
+            lbmod.fetch_leaderboard_board = fresh_fetch_counted
+            try:
+                picked = {}
+                shared: dict = {}
+                for key in ("cn", "jp", "en", "kr", "tw", "all"):
+                    data_k, _header_k, _age_k = lbmod.load_board_for_render(
+                        "bb", "bb12", 10, lb_dir, region=key, cache=shared)
+                    picked[key] = data_k
+                check("R4b 六个区服各自可取且互不串味",
+                      picked["jp"]["top"][0]["name"].startswith("jp")
+                      and picked["en"]["top"][0]["name"].startswith("en")
+                      and picked["kr"]["top"][0]["name"].startswith("kr")
+                      and picked["tw"]["top"][0]["name"].startswith("tw")
+                      and len(picked["all"]["top"]) == 500
+                      and picked["all"]["total"] == 99999
+                      and picked["cn"]["top"][0]["name"] == cn_top[0]["name"],
+                      str({k: picked[k]["top"][0]["name"] for k in picked}))
+                check("R4b2 共享快照时六区只下载一次正文",
+                      counter["n"] == 1, f"fetch={counter['n']}")
+
+                counter["n"] = 0
+                for key in ("cn", "jp"):
+                    lbmod.load_board_for_render("bb", "bb12", 10, lb_dir, region=key)
+                check("R4b3 不共享快照时逐区各自下载（对照组）",
+                      counter["n"] == 2, f"fetch={counter['n']}")
+
+                empty = json.loads(json.dumps(fresh_payload))
+                empty["regions"]["tw"] = {"total": 0, "last_refresh": "1", "top": []}
+                del empty["regions"]["all"]
+                del empty["regions"]["kr"]
+                lbmod.fetch_leaderboard_board = (
+                    lambda d, sid, proxy_url=None, force_update=False:
+                        (json.loads(json.dumps(empty)), "ok"))
+                for key, expect in (
+                    ("all", "上游未提供全球总榜数据"),
+                    ("kr", "上游未提供韩服数据"),
+                ):
+                    try:
+                        lbmod.load_board_for_render("bb", "bb12", 10, lb_dir, region=key)
+                        check(f"R4c 缺少 {key} 区服时报上游未提供", False)
+                    except lbmod.BoardUnavailable as exc:
+                        check(f"R4c 缺少 {key} 区服时报上游未提供", expect in str(exc), str(exc))
+                try:
+                    lbmod.load_board_for_render("bb", "bb12", 10, lb_dir, region="tw")
+                    check("R4d 区服无条目时报“暂无榜单数据”", False)
+                except lbmod.BoardUnavailable as exc:
+                    check("R4d 区服无条目时报“暂无榜单数据”", "台服暂无榜单数据" in str(exc), str(exc))
+
+                # R4e 陈旧缓存缺该区服 + 刷新失败：不得断言"上游未提供"，只能报拉取失败
+                stale_dir = Path(tempfile.mkdtemp(prefix="stellasora_stale_"))
+                (stale_dir / "bb99_top.json").write_text(
+                    json.dumps({"timestamp": int(time.time()) - 7200, "data": {
+                        "regions": {"cn": {"total": 1, "last_refresh": "1", "top": [
+                            {"rank": 1, "id": "1", "name": "旧", "score": 1}]}}}},
+                        ensure_ascii=False), encoding="utf-8")
+                lbmod.fetch_leaderboard_board = (
+                    lambda d, sid, proxy_url=None, force_update=False: (None, "error"))
+                try:
+                    lbmod.load_board_for_render("bb", "bb99", 10, stale_dir, region="all")
+                    check("R4e 陈旧缓存缺该区服且刷新失败报拉取失败", False)
+                except lbmod.BoardUnavailable as exc:
+                    check("R4e 陈旧缓存缺该区服且刷新失败报拉取失败",
+                          "拉取失败" in str(exc) and "上游未提供" not in str(exc), str(exc))
+                # 对照：陈旧缓存里同区有有效数据时可降级复用（恢复真实 load_top 读盘）
+                lbmod.load_top = orig_load_top2
+                data_stale, _, age_stale = lbmod.load_board_for_render(
+                    "bb", "bb99", 10, stale_dir, region="cn")
+                check("R4f 陈旧缓存同区有效时降级复用（保留原抓取时间）",
+                      data_stale["top"][0]["name"] == "旧" and age_stale > 7000,
+                      f"age={age_stale}")
+            finally:
+                lbmod.load_top = orig_load_top2
+                # 必须复原 board 抓取桩：R4 起本节把 fetch_leaderboard_board 换成了
+                # 各种失败桩，漏还原会让后续节（S）的取数全部失败
+                lbmod.fetch_leaderboard_board = orig_board
+                full_regions.write_text(
+                    json.dumps(original_payload, ensure_ascii=False), encoding="utf-8")
+
             # R5 指针缺失按 meta 降级
             def fake_season_nobb(d, proxy_url=None, force_update=False):
                 return {"FE_SEASON": "fe7"}
@@ -2052,8 +2158,8 @@ async def run_section_s() -> None:
     plug.format_fetch_time = lambda fetched_at, now=None: time_text[0]
     try:
         # 2. 正常路径：数据→分页→渲染→合并转发图片节点（平台+名单透传）
-        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None: ("bb", "bb13")
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (slim["regions"]["cn"], "【联合讨伐 S13】", 0.0)
+        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None, region="cn", cache=None: ("bb", "bb13")
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (slim["regions"]["cn"], "【联合讨伐 S13】", 0.0)
         render = MockRender()
         plug.build_board_pages = lambda *a, **kw: __import__("leaderboard_render").build_board_pages(*a, **kw)
         ctx.render = render
@@ -2083,21 +2189,21 @@ async def run_section_s() -> None:
         slim_changed = {"regions": {"cn": {"total": 2, "last_refresh": "1", "top": [
             {"rank": 1, "id": "1", "name": "甲", "score": 1234},
             {"rank": 2, "id": "2", "name": "乙", "score": 900}]}}}
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (slim_changed["regions"]["cn"], "【联合讨伐 S13】", 0.0)
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (slim_changed["regions"]["cn"], "【联合讨伐 S13】", 0.0)
         calls_before = len(render.calls)
         await p.handle_lb_bb(stream_id="stream_s1c", group_id="id_ok", platform="qq")
         check("S4c 数据变动未命中（重新渲染）", len(render.calls) == calls_before + 1,
               f"renders_delta={len(render.calls) - calls_before}")
 
         # 5. sid 变了（换赛季）→ 即使数据同形也不得复用
-        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None: ("bb", "bb14")
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (slim["regions"]["cn"], "【联合讨伐 S14】", 0.0)
+        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None, region="cn", cache=None: ("bb", "bb14")
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (slim["regions"]["cn"], "【联合讨伐 S14】", 0.0)
         calls_before = len(render.calls)
         await p.handle_lb_bb(stream_id="stream_s1d", group_id="id_ok", platform="qq")
         check("S4d 换赛季未命中（sid 变即重渲染）", len(render.calls) == calls_before + 1,
               f"renders_delta={len(render.calls) - calls_before}")
-        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None: ("bb", "bb13")
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (slim["regions"]["cn"], "【联合讨伐 S13】", 0.0)
+        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None, region="cn", cache=None: ("bb", "bb13")
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (slim["regions"]["cn"], "【联合讨伐 S13】", 0.0)
 
         # 6. 抓取时刻变了（TTL 过期重拉，上游数据虽同，但"更新于"必须更新）→ 不得复用
         time_text[0] = "09:10"
@@ -2135,7 +2241,7 @@ async def run_section_s() -> None:
         check("S5b 渲染失败不写复用缓存（不缓存半成品）", p._lb_render_cache is None)
 
         # 4. 未开榜走 notice 文本（BoardUnavailable）
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (_ for _ in ()).throw(
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (_ for _ in ()).throw(
             __import__("leaderboard").BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
         n_sent = len(ctx.send.sent)
         res_nf = await p.handle_lb_fe(stream_id="stream_s3", group_id="id_ok", platform="qq")
@@ -2154,7 +2260,7 @@ async def run_section_s() -> None:
               "不支持" in res_plat[1] and len(ctx.send.sent) == n_sent and len(ctx.send.forwarded) == n_fwd)
 
         # 6. 私聊 user_id 命中放行并发送图片（恢复 S2 的正常数据 mock——S6 抛异常桩未还原）
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
             slim["regions"]["cn"], "【联合讨伐 S13】", 0.0)
         ctx.send.forwarded.clear()
         ctx.render = MockRender()
@@ -2183,7 +2289,7 @@ async def run_section_s() -> None:
               and all(s.get("type") != "image" for n in txt_nodes for s in n.get("segments", [])),
               f"nodes={len(txt_nodes)} renders={len(render_off.calls)} text={txt_all[:80]}")
         # 关闭时未开榜 notice 路径不变（BoardUnavailable 共用）
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (_ for _ in ()).throw(
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (_ for _ in ()).throw(
             __import__("leaderboard").BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
         n_sent = len(ctx.send.sent)
         res_nf2 = await p.handle_lb_fe(stream_id="stream_s8", group_id="id_ok", platform="qq")
@@ -2222,13 +2328,13 @@ async def run_section_s() -> None:
         # 真跑一遍「23:59:30 → 次日 00:05:30」，验证 11-21 23:59 在跨午夜后仍稳定。
         # 榜单解析固定为本地 stub：S14 绝不触网（网络波动会让 first/second 计数假失败）。
         p._lb_render_cache = None
-        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None: ("bb", "bb13")
+        plug.resolve_current_board = lambda mode, lb_dir=None, proxy_url=None, region="cn", cache=None: ("bb", "bb13")
         plug.format_fetch_time = orig_fetch_time
         t0 = datetime(2026, 11, 21, 23, 59, 30).timestamp()   # 本地 23:59:30
         t1 = datetime(2026, 11, 22, 0, 5, 30).timestamp()     # 本地次日 00:05:30
         clock = [t0]
         # age = clock - t0 ⇒ fetched_at = clock - age = t0 恒定，时间文本恒为 11-21 23:59
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
             slim["regions"]["cn"], "【联合讨伐 S13】", clock[0] - t0)
         orig_time_time = plug.time.time
         calls_before = len(render.calls)
@@ -2248,6 +2354,56 @@ async def run_section_s() -> None:
               f"first={calls_after_first - calls_before} second={len(render.calls) - calls_after_first} "
               f"time_text={orig_fetch_time(t0)!r}")
         p.config.leaderboard.render_images = True
+
+        # S15 区服参数：从命令真实正则捕获 args，验证整个参数表的解析结果
+        # （直接读组件的 command_pattern，而不是自己复制一份正则——复制会与生产脱钩）
+        cmd_bb = plug.StellaSoraPlugin.handle_lb_bb
+        cmd_pat = re.compile(cmd_bb.__maibot_component_info__.command_pattern)
+        for raw, expect_region, expect_problem in (
+            ("/st_bb", "cn", False),
+            ("/st_bb 日服", "jp", False),
+            ("/st_bb jp", "jp", False),
+            ("/st_bb J P", "jp", False),
+            ("/st_bb 美服", "en", False),
+            ("/st_bb 全球", "all", False),
+            ("/st_bb 全部", "all", False),
+            ("/st_bb 日服 韩服", "cn", True),
+            ("/st_bb 火星服", "cn", True),
+            # 全角输入走 NFKC 归一；"jp kr" 两段各自可识别才算"多服"，
+            # "火 星服" 不是两个服（折完也认不出），必须报未识别而不是多服
+            ("/st_bb ＪＰ", "jp", False),
+            ("/st_bb ｊｐ", "jp", False),
+            ("/st_bb jp kr", "cn", True),
+            ("/st_bb 火 星服", "cn", True),
+        ):
+            m = cmd_pat.match(raw.strip())
+            captured = m.groupdict().get("args") if m else "<不匹配>"
+            region, problem = plug.StellaSoraPlugin._parse_lb_region_arg(captured)
+            check(f"S15 命令参数 {raw!r} → {expect_region}"
+                  + ("（需提示）" if expect_problem else ""),
+                  captured != "<不匹配>" and region == expect_region
+                  and (problem is not None) == expect_problem,
+                  f"captured={captured!r} region={region} problem={problem}")
+
+        # S16 参数错误必须自己发消息（宿主不代发命令返回值）
+        seen_regions = []
+        plug.resolve_current_board = (
+            lambda mode, lb_dir=None, proxy_url=None: (seen_regions.append(mode), ("bb", "bb13"))[1]
+        )
+        n_sent = len(ctx.send.sent)
+        n_fwd = len(ctx.send.forwarded)
+        bad_arg = await p.handle_lb_bb(stream_id="stream_s15", group_id="id_ok", args="火星服", platform="qq")
+        check("S16 未知区服发出提示且不取数/不发送",
+              bad_arg[0] is True and len(ctx.send.sent) == n_sent + 1
+              and "不认识这个服务器" in ctx.send.sent[-1][1]
+              and len(ctx.send.forwarded) == n_fwd and not seen_regions,
+              f"res={bad_arg} sent={len(ctx.send.sent) - n_sent} resolve={seen_regions}")
+        multi_arg = await p.handle_lb_bb(
+            stream_id="stream_s16", group_id="id_ok", args="日服 韩服", platform="qq")
+        check("S16b 多服参数提示分两条发送",
+              multi_arg[0] is True and "只能查询一个服务器" in ctx.send.sent[-1][1]
+              and len(ctx.send.forwarded) == n_fwd,
+              f"res={multi_arg}")
     finally:
         plug.resolve_current_board = orig_resolve
         plug.load_board_for_render = orig_load
@@ -2288,6 +2444,16 @@ async def run_section_e() -> None:
           and mode_schema.get("enum") == ["bb", "fe"]
           and schema.get("additionalProperties") is False,
           str(schema))
+    servers_schema = (schema.get("properties") or {}).get("servers") or {}
+    items_schema = servers_schema.get("items") or {}
+    check("E2b servers 数组契约：六码枚举 + 1..6 项 + 去重 + 非必填",
+          servers_schema.get("type") == "array"
+          and items_schema.get("enum") == ["cn", "jp", "en", "kr", "tw", "all"]
+          and servers_schema.get("minItems") == 1
+          and servers_schema.get("maxItems") == 6
+          and servers_schema.get("uniqueItems") is True
+          and "servers" not in (schema.get("required") or []),
+          str(servers_schema))
     check("E3 platforms 仅 qq + visibility=visible（planner 原生 tools 才带 schema）",
           list(getattr(info, "platforms", [])) == ["qq"]
           and str((getattr(info, "metadata", {}) or {}).get("visibility", "")).lower() == "visible",
@@ -2347,12 +2513,21 @@ async def run_section_e() -> None:
         # 桩按 mode 返回不同赛季：bb13 / fe8。固定返回 bb13 只能证明去重 key 不同，
         # 不能证明 fe 真的查的是终焉绝响，所以 FE 用例要能验到 FE 自己的标题。
         _lb_seasons = {"bb": ("bb", "bb13", "【联合讨伐 S13】"), "fe": ("fe", "fe8", "【终焉绝响 S8】")}
+
+        def _fake_region(region: str, count: int = 100) -> dict:
+            """按区服给不同的数据：人数与首名不同，才能验证"查的确实是这个服"。"""
+            top = _lb_full_top(count)
+            if region != "cn":
+                top = [dict(e, name=f"{region}-{e['name']}") for e in top]
+            return {"total": count * 7 + (0 if region == "cn" else 1000), "last_refresh": "1", "top": top}
+
         plug.resolve_current_board = (
             lambda mode, lb_dir=None, proxy_url=None: _lb_seasons[mode][:2]
         )
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
-            {"regions": {"cn": {"total": 100, "last_refresh": "1", "top": _lb_full_top()}}}
-            ["regions"]["cn"], _lb_seasons[prefix][2], 0.0
+        plug.load_board_for_render = (
+            lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                _fake_region(region), _lb_seasons[prefix][2], 0.0
+            )
         )
 
         # 1. 图片榜：整榜 100 名分 4 页（每页 25），与命令同链路（渲染+合并转发）
@@ -2367,7 +2542,7 @@ async def run_section_e() -> None:
               f"pages={len(pages)} renders={render.calls} res={res}")
         check("E7 工具成功回执带 stop_after_execution 且不回传榜单内容",
               res.get("stop_after_execution") is True
-              and "玩家1" not in str(res) and "已直接发送" in res.get("content", ""),
+              and "玩家1" not in str(res) and "已发送整榜：国服" in res.get("content", ""),
               str(res))
 
         # 2. 文字榜：render_images=false 时 1 表头 + 4 分块（每 25 名一节点）
@@ -2401,14 +2576,14 @@ async def run_section_e() -> None:
               fail_nf.get("success") is False and "stop_after_execution" not in fail_nf,
               str(fail_nf))
         check("E9b 投递失败的流未进入去重窗口（下次可独立重发）",
-              ("e_false", "bb") not in p._lb_recent)
+              ("e_false", "bb", "cn") not in p._lb_recent)
 
         class RaiseSend(MockSend):
             async def text(self, text, stream_id, **kwargs):
                 self.sent.append((stream_id, text))
                 raise RuntimeError("send rpc down")
 
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
             _ for _ in ()
         ).throw(lbmod.BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
         ctx.send = RaiseSend()
@@ -2432,12 +2607,12 @@ async def run_section_e() -> None:
               silent_res.get("success") is False
               and "TimeoutError" in silent_res.get("error", "")
               and "stop_after_execution" not in silent_res
-              and ("e_silent", "fe") not in p._lb_recent,
+              and ("e_silent", "fe", "cn") not in p._lb_recent,
               str(silent_res))
 
         # 4. 未开榜：业务短提示发出即算成功（与命令一致）
         ctx.send = MockSend()
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
             _ for _ in ()
         ).throw(lbmod.BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
         nf = await p.handle_leaderboard(mode="fe", stream_id="e_nf", group_id="g1", platform="qq")
@@ -2447,7 +2622,7 @@ async def run_section_e() -> None:
               str(nf))
 
         # 5. 参数/平台/名单校验先于任何副作用
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
             {"regions": {"cn": {"total": 2, "last_refresh": "1", "top": _lb_full_top(2)}}}
             ["regions"]["cn"], "【联合讨伐 S13】", 0.0
         )
@@ -2567,7 +2742,7 @@ async def run_section_e() -> None:
                 self.sent.append((stream_id, text))
                 return False
 
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
             _ for _ in ()
         ).throw(lbmod.BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
         ctx.send = FalseTextSend()
@@ -2576,11 +2751,14 @@ async def run_section_e() -> None:
         check("E21 text 返回 False → success=False 且不写去重窗口",
               text_false.get("success") is False
               and "宿主返回未发送" in text_false.get("error", "")
-              and ("e_textfalse", "fe") not in p._lb_recent,
+              and ("e_textfalse", "fe", "cn") not in p._lb_recent,
               str(text_false))
 
         # 11. 未开榜提示确认发出后同样进入冷却（避免同流反复收到同样提示）
         ctx.send = MockSend()
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+            _ for _ in ()
+        ).throw(lbmod.BoardUnavailable("【终焉绝响 S8】 当期未开榜（上游尚未发布榜单数据）。"))
         notice_first = await p.handle_leaderboard(
             mode="fe", stream_id="e_notice", group_id="g1", platform="qq")
         sent_after_first = len(ctx.send.sent)
@@ -2589,12 +2767,12 @@ async def run_section_e() -> None:
         check("E22 未开榜提示确认发出后也进入冷却（第二次零发送）",
               notice_first.get("success") is True and notice_second.get("success") is True
               and len(ctx.send.sent) == sent_after_first
-              and ("e_notice", "fe") in p._lb_recent,
+              and ("e_notice", "fe", "cn") in p._lb_recent,
               f"first={notice_first} second={notice_second} sent={len(ctx.send.sent)}")
 
         # 12. 只给 chat_id（无 stream_id）也能定位发送目标
         ctx.send.forwarded.clear()
-        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None: (
+        plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
             {"regions": {"cn": {"total": 2, "last_refresh": "1", "top": _lb_full_top(2)}}}
             ["regions"]["cn"], _lb_seasons[prefix][2], 0.0
         )
@@ -2609,12 +2787,12 @@ async def run_section_e() -> None:
         plug.StellaSoraPlugin._lb_now = lambda self: fake_now[0]
         try:
             p._lb_recent.clear()
-            p._lb_recent[("old", "bb")] = fake_now[0] + 1.0
+            p._lb_recent[("old", "bb", "cn")] = fake_now[0] + 1.0
             for i in range(plug._LB_DEDUP_MAX_ENTRIES - 1):
-                p._lb_recent[(f"k{i}", "bb")] = fake_now[0] + 100.0
-            p._remember_lb_sent(("new", "bb"))
+                p._lb_recent[(f"k{i}", "bb", "cn")] = fake_now[0] + 100.0
+            p._remember_lb_sent(("new", "bb", "cn"))
             check("E24 去重表满时淘汰最早到期的键",
-                  ("old", "bb") not in p._lb_recent and ("new", "bb") in p._lb_recent
+                  ("old", "bb", "cn") not in p._lb_recent and ("new", "bb", "cn") in p._lb_recent
                   and len(p._lb_recent) == plug._LB_DEDUP_MAX_ENTRIES,
                   f"size={len(p._lb_recent)} old_kept={('old', 'bb') in p._lb_recent}")
         finally:
@@ -2632,16 +2810,16 @@ async def run_section_e() -> None:
         await p4.on_load()
         _stop_bg(p4)
         orig_fetch = plug.StellaSoraPlugin._fetch_and_send_lb_board
-        plug.StellaSoraPlugin._fetch_and_send_lb_board = lambda self, m, s: _blocked_fetch(m, s)
+        plug.StellaSoraPlugin._fetch_and_send_lb_board = lambda self, m, s, r="cn", shared=None: _blocked_fetch(m, s)
         try:
             waiter = asyncio.ensure_future(
                 p4._deliver_lb_board("bb", "e_real"))
             await asyncio.wait_for(started.wait(), timeout=5)
-            worker = p4._lb_inflight.get(("e_real", "bb"))
+            worker = p4._lb_inflight.get(("e_real", "bb", "cn"))
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
             check("E25 取消单个等待者不取消在飞投递（worker 仍在跑）",
-                  worker is not None and not worker.done() and ("e_real", "bb") in p4._lb_inflight,
+                  worker is not None and not worker.done() and ("e_real", "bb", "cn") in p4._lb_inflight,
                   f"worker_done={None if worker is None else worker.done()}")
             await p4.on_unload()
             check("E25b 卸载取消真实 worker 并由 finally 摘除在飞态",
@@ -2649,6 +2827,205 @@ async def run_section_e() -> None:
                   f"done={None if worker is None else worker.done()} inflight={len(p4._lb_inflight)}")
         finally:
             plug.StellaSoraPlugin._fetch_and_send_lb_board = orig_fetch
+
+        # 15. 多区服：一次工具调用按顺序发多份，跨区不互相去重
+        ctx.send.forwarded.clear()
+        p._lb_recent.clear()
+        p5, ctx5 = make_plugin()
+        await p5.on_load()
+        _stop_bg(p5)
+        ctx5.render = render
+        try:
+            multi = await p5.handle_leaderboard(
+                mode="bb", servers=["jp", "cn"], stream_id="e_multi",
+                group_id="g1", user_id="u1", platform="qq")
+            check("E26 一次调用依次发送两个区服（各一份，互不去重）",
+                  multi.get("success") is True and len(ctx5.send.forwarded) == 2
+                  and "已发送整榜：日服、国服" in multi.get("content", ""),
+                  f"fwd={len(ctx5.send.forwarded)} res={multi}")
+            check("E26b 两个区服各自写入三元组去重键",
+                  ("e_multi", "bb", "jp") in p5._lb_recent
+                  and ("e_multi", "bb", "cn") in p5._lb_recent,
+                  f"keys={sorted(p5._lb_recent)}")
+
+            # 16. 新流里先问日服再问国服：两个区服各发一份，谁也吃不掉谁
+            before_fwd = len(ctx5.send.forwarded)
+            jp_only = await p5.handle_leaderboard(
+                mode="bb", servers=["jp"], stream_id="e_isolate",
+                group_id="g1", user_id="u1", platform="qq")
+            cn_after = await p5.handle_leaderboard(
+                mode="bb", servers=["cn"], stream_id="e_isolate",
+                group_id="g1", user_id="u1", platform="qq")
+            check("E27 同流先日服后国服各自发送（区服互不吃掉）",
+                  jp_only.get("success") is True and cn_after.get("success") is True
+                  and len(ctx5.send.forwarded) == before_fwd + 2
+                  and "已发送整榜：日服" in jp_only.get("content", "")
+                  and "已发送整榜：国服" in cn_after.get("content", ""),
+                  f"fwd_delta={len(ctx5.send.forwarded) - before_fwd} "
+                  f"jp={jp_only.get('content')} cn={cn_after.get('content')}")
+
+            # 17. 区服名与 region 码等价（美服 与 en 指向同一个键，互相去重）
+            alias_a = await p5.handle_leaderboard(
+                mode="bb", servers=["美服"], stream_id="e_alias",
+                group_id="g1", platform="qq")
+            fwd_after_alias = len(ctx5.send.forwarded)
+            alias_b = await p5.handle_leaderboard(
+                mode="bb", servers=["en"], stream_id="e_alias",
+                group_id="g1", platform="qq")
+            check("E28 美服与 en 指向同一区服（第二次命中去重）",
+                  alias_a.get("success") is True
+                  and alias_b.get("success") is True
+                  and len(ctx5.send.forwarded) == fwd_after_alias
+                  and "近期已处理过" in alias_b.get("content", ""),
+                  f"fwd={len(ctx5.send.forwarded)} a={alias_a.get('content')} b={alias_b.get('content')}")
+
+            # 18. 部分失败不影响其余区服，且失败范围如实回报
+            def _region_stub(prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None):
+                if region == "kr":
+                    raise lbmod.BoardUnavailable(f"{_lb_seasons[prefix][2]} 韩服暂无榜单数据。")
+                return _fake_region(region), _lb_seasons[prefix][2], 0.0
+
+            plug.load_board_for_render = _region_stub
+            before_fwd = len(ctx5.send.forwarded)
+            partial = await p5.handle_leaderboard(
+                mode="bb", servers=["kr", "tw"], stream_id="e_partial",
+                group_id="g1", platform="qq")
+            check("E29 一个区服无榜时其余照发，并把无榜区服如实标注",
+                  len(ctx5.send.forwarded) == before_fwd + 1
+                  and partial.get("success") is True
+                  and "已发送整榜：台服" in partial.get("content", "")
+                  and "已发送提示：韩服" in partial.get("content", ""),
+                  f"fwd_delta={len(ctx5.send.forwarded) - before_fwd} res={partial}")
+
+            # 18b. 真正的投递失败（非"无榜"）按失败回报，并带上已成功的那部分
+            before_fwd = len(ctx5.send.forwarded)
+            plug.load_board_for_render = (
+                lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                    (_ for _ in ()).throw(RuntimeError("boom")) if region == "kr"
+                    else (_fake_region(region), _lb_seasons[prefix][2], 0.0)
+                )
+            )
+            hard_fail = await p5.handle_leaderboard(
+                mode="bb", servers=["kr", "tw"], stream_id="e_hardfail",
+                group_id="g1", platform="qq")
+            check("E29b 区服投递失败按失败回报并列出已发送部分",
+                  hard_fail.get("success") is False
+                  and "投递失败：韩服" in hard_fail.get("error", "")
+                  and "已发送整榜：台服" in hard_fail.get("error", ""),
+                  str(hard_fail))
+
+            # 19. servers 非法值显式拒绝，不静默按国服处理
+            load_probe = {"n": 0}
+            _probe_prev = plug.load_board_for_render
+
+            def _counting(prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None):
+                load_probe["n"] += 1
+                return _probe_prev(prefix, sid, ttl, lb_dir, proxy_url=proxy_url,
+                                   region=region, cache=cache)
+
+            plug.load_board_for_render = _counting
+            for bad, note in (
+                ([], "空数组"),
+                ("jp", "非数组"),
+                (None, "显式 null"),
+                ({"jp": 1}, "对象"),
+                (["火星服"], "未知区服"),
+                (["jp", "火星服"], "混有未知区服"),
+                ([123], "非字符串元素"),
+            ):
+                before_fwd = len(ctx5.send.forwarded)
+                before_load = load_probe["n"]
+                bad_res = await p5.handle_leaderboard(
+                    mode="bb", servers=bad, stream_id="e_bad_srv",
+                    group_id="g1", platform="qq")
+                check(f"E30 非法 servers({note}) 拒绝且零取数零发送",
+                      bad_res.get("success") is False
+                      and len(ctx5.send.forwarded) == before_fwd
+                      and load_probe["n"] == before_load,
+                      f"{bad_res} load_delta={load_probe['n'] - before_load}")
+
+            # 20. 省略 servers 等价国服
+            before_fwd = len(ctx5.send.forwarded)
+            default_res = await p5.handle_leaderboard(
+                mode="fe", stream_id="e_default", group_id="g1", platform="qq")
+            check("E31 省略 servers 默认国服",
+                  default_res.get("success") is True
+                  and "已发送整榜：国服" in default_res.get("content", "")
+                  and ("e_default", "fe", "cn") in p5._lb_recent,
+                  f"res={default_res}")
+        finally:
+            await p5.on_unload()
+            plug.load_board_for_render = (
+                lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                    _fake_region(region), _lb_seasons[prefix][2], 0.0
+                )
+            )
+
+        # 21. 全球总榜 500 条：图片 20 页 / 文字 1+20 节点，且不裁剪
+        p6, ctx6 = make_plugin()
+        await p6.on_load()
+        _stop_bg(p6)
+        ctx6.render = MockRender()
+
+        def _global_region(prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None):
+            count = 500 if region == "all" else 100
+            data = _fake_region(region, count)
+            data["total"] = 142780 if region == "all" else data["total"]
+            return data, _lb_seasons[prefix][2], 0.0
+
+        plug.load_board_for_render = _global_region
+        try:
+            all_img = await p6.handle_leaderboard(
+                mode="bb", servers=["all"], stream_id="e_all_img",
+                group_id="g1", platform="qq")
+            pages = ctx6.send.forwarded[-1][1] if ctx6.send.forwarded else []
+            check("E32a 全球总榜图片版发齐 20 页（500 条不裁剪）",
+                  all_img.get("success") is True and len(pages) == 20
+                  and all([s.get("type") for s in n["segments"]] == ["image"] for n in pages),
+                  f"pages={len(pages)} res={all_img.get('content')}")
+            all_pages = plug.build_board_pages(
+                "bb", "bb13",
+                {"total": 142780, "top": _lb_full_top(500)},
+                "11-30 09:00", region="all")
+            cn_pages = plug.build_board_pages(
+                "bb", "bb13",
+                {"total": 700, "top": _lb_full_top(100)},
+                "11-30 09:00")
+            check("E32b 全球榜渲染带区服前缀（国服不带）",
+                  "全球总榜 · 共 142,780 人" in all_pages[0]["html"]
+                  and "全球总榜" not in cn_pages[0]["html"]
+                  and "共 700 人" in cn_pages[0]["html"]
+                  and len(all_pages) == 20,
+                  f"all={all_pages[0]['html'][:120]!r}")
+
+            p6.config.leaderboard.render_images = False
+            await p6.handle_leaderboard(
+                mode="bb", servers=["all"], stream_id="e_all_txt",
+                group_id="g1", platform="qq")
+            all_nodes = ctx6.send.forwarded[-1][1] if ctx6.send.forwarded else []
+            all_text = _node_text_of(all_nodes)
+            check("E32c 全球总榜文字版 1 表头 + 20 分块，含第 476–500 名",
+                  len(all_nodes) == 21
+                  and "全球总榜 Top500 · 共 142,780 人" in all_text
+                  and "第 476–500 名" in all_text,
+                  f"nodes={len(all_nodes)} head={all_text[:60]!r}")
+
+            # 22. 文字榜表头按区服切换（国服保持原样，不带区服前缀）
+            await p6.handle_leaderboard(
+                mode="bb", servers=["jp"], stream_id="e_txt_jp",
+                group_id="g1", platform="qq")
+            jp_text = _node_text_of(ctx6.send.forwarded[-1][1]) if ctx6.send.forwarded else ""
+            await p6.handle_leaderboard(
+                mode="bb", servers=["cn"], stream_id="e_txt_cn",
+                group_id="g1", platform="qq")
+            cn_text = _node_text_of(ctx6.send.forwarded[-1][1]) if ctx6.send.forwarded else ""
+            check("E32d 文字榜表头按区服切换（国服原样）",
+                  "【联合讨伐 S13】 日服 Top100" in jp_text
+                  and "【联合讨伐 S13】 国服 Top100" in cn_text
+                  and "日服" not in cn_text,
+                  f"jp={jp_text[:40]!r} cn={cn_text[:40]!r}")
+        finally:
+            await p6.on_unload()
     finally:
         plug.resolve_current_board = orig_resolve
         plug.load_board_for_render = orig_load

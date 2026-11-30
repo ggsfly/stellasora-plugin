@@ -728,7 +728,7 @@ def query_text(
                 content = _format_report(
                     status="ok",
                     subject=f"{kw}榜单",
-                    facts_lines=[f"当期名次与分数可直接问我（排行榜查询），也可发送指令：{cmd}"],
+                    facts_lines=[f"当期名次与分数可直接问我（排行榜查询），也可发送指令：{cmd}（可加区服，如“{cmd} 日服”）"],
                     urls=[],
                     excerpts=[],
                     notes=["不要猜测榜单分数，请提示用户使用排行榜工具或对应指令"],

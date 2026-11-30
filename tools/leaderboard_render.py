@@ -17,6 +17,8 @@ from __future__ import annotations
 from typing import Any, Dict, List
 import html
 
+from leaderboard import LB_MODE_CN, LB_REGION_CN
+
 # 每页承载的排名条数（与旧文本转发节点 _LB_FORWARD_CHUNK 语义一致）
 LB_PAGE_SIZE = 25
 
@@ -53,7 +55,7 @@ _PAGE_TMPL = """<!doctype html>
 <body><div class="card" id="board">
   <div class="header">
     <div class="title">{title}</div>
-    <div class="meta">共 {total:,} 人 · {meta}</div>
+    <div class="meta">{region_prefix}共 {total:,} 人 · {meta}</div>
   </div>
   <table>{rows}</table>
   <div class="footer">{page_label} · 星塔旅人 · 数据源 ssleaderboard</div>
@@ -70,22 +72,28 @@ def _html_escape(value: Any) -> str:
 def build_board_pages(
     mode: str,
     sid: str,
-    cn_data: Dict[str, Any],
+    region_data: Dict[str, Any],
     age_text: str,
     page_size: int = LB_PAGE_SIZE,
+    *,
+    region: str = "cn",
 ) -> List[Dict[str, Any]]:
     """榜单数据 → 分页 HTML 列表（纯函数，可离线测试）。
 
-    cn_data 为瘦身缓存 regions.cn 结构（total/top）。返回
+    region_data 为瘦身缓存 regions[region] 结构（total/top）。返回
     [{"html", "label", "start", "end"}]，每页一张独立图。
+    国服输出的 HTML 与加入区服支持前逐字节一致（前缀为空串、模板无新增节点）；
+    其它区服只在 meta 行首插入"区服名 · "——header 是 title 与 meta 两端对齐，
+    把区服塞进 title 会把右侧的人数/时间挤出视口。
     """
-    mode_cn = {"bb": "联合讨伐", "fe": "终焉绝响"}.get(mode, mode.upper())
+    mode_cn = LB_MODE_CN.get(mode, mode.upper())
     match_sid = sid
     season_num = match_sid[2:] if match_sid.startswith(("bb", "fe")) else "?"
     title = f"【{mode_cn} S{season_num}】"
+    region_prefix = "" if region == "cn" else f"{_html_escape(LB_REGION_CN.get(region, region))} · "
 
-    top = cn_data.get("top") or []
-    total = int(cn_data.get("total") or 0)
+    top = region_data.get("top") or []
+    total = int(region_data.get("total") or 0)
     pages: List[Dict[str, Any]] = []
     for start in range(0, len(top), page_size):
         chunk = top[start:start + page_size]
@@ -100,6 +108,7 @@ def build_board_pages(
             )
         page_html = _PAGE_TMPL.format(
             title=title,
+            region_prefix=region_prefix,
             total=total,
             meta=f"更新于 {age_text}",
             rows="".join(rows_html),

@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -30,6 +31,56 @@ _SS_LB_BASE = "https://raw.githubusercontent.com/AutumnVN/ssleaderboard/refs/hea
 
 # 赛季前缀 → 中文模式名（与 ssleaderboard 仓库 sid 约定一致）
 LB_MODE_CN = {"bb": "联合讨伐", "fe": "终焉绝响"}
+
+# 上游 {sid}.json 的 region 固定六键：五个国家服各取 Top100，"all" 是跨服总榜（Top500）。
+# 键序即用户可见的列举顺序（国服在前，总榜在后）。
+LB_REGION_CN: Dict[str, str] = {
+    "cn": "国服",
+    "jp": "日服",
+    "en": "国际服",
+    "kr": "韩服",
+    "tw": "台服",
+    "all": "全球总榜",
+}
+
+# 区服输入别名 → region key。中文按社区/官方站点的常见叫法，英文只认上游六码本身
+# （en 同时被称作"美服"与"国际服"，两个都收；"全部/全球"指跨服总榜而非五个单服）。
+LB_REGION_ALIASES: Dict[str, str] = {
+    "国服": "cn", "cn": "cn", "國服": "cn",
+    "日服": "jp", "jp": "jp", "日本服": "jp", "日": "jp",
+    "国际服": "en", "國際服": "en", "美服": "en", "英语服": "en", "en": "en",
+    "韩服": "kr", "韓服": "kr", "kr": "kr", "韩国服": "kr",
+    "台服": "tw", "臺服": "tw", "tw": "tw", "港澳台服": "tw",
+    "全球总榜": "all", "全球": "all", "全球榜": "all", "全服": "all", "全部": "all",
+    "all": "all",
+}
+
+DEFAULT_REGION = "cn"
+
+
+def region_label(region: str) -> str:
+    """region key → 中文名；未知 key 原样返回（上游新增分区时不至于显示空白）。"""
+    return LB_REGION_CN.get(region, region)
+
+
+def normalize_region(raw: Any) -> Optional[str]:
+    """用户输入 → region key；认不出返回 None（调用方据"未识别"给可选值提示）。
+
+    NFKC 归一吃掉全角/半角差异，casefold 吃掉大小写；只做整值匹配，不做
+    子串猜测——"日服韩服"这种粘在一起的输入宁可报未识别，也不自作主张挑一个。
+    """
+    if not isinstance(raw, str):
+        return None
+    text = unicodedata.normalize("NFKC", raw).strip().casefold()
+    if not text:
+        return None
+    return LB_REGION_ALIASES.get(text)
+
+
+def region_hint() -> str:
+    """未识别区服时的可选值提示（命令与工具共用同一措辞）。"""
+    pairs = "、".join(f"{name}（{key}）" for key, name in LB_REGION_CN.items())
+    return f"可选：{pairs}。不填默认国服。"
 
 # 每个转发节点承载的排名条数：Top100 拆成表头 + 4 块共 5 节点，
 # 卡片预览有层次且单节点不至于过长
@@ -367,18 +418,28 @@ def load_board_for_render(
     ttl_minutes: int = 10,
     leaderboard_dir: Path | None = None,
     proxy_url: Optional[str] = None,
-) -> Tuple[Optional[Dict[str, Any]], str, float]:
-    """取当期国服榜单瘦身数据（供图片渲染层消费），返回 (cn_data, header, age)。
+    *,
+    region: str = DEFAULT_REGION,
+    cache: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], str, float]:
+    """取当期指定服务器榜单瘦身数据，返回 (region_data, header, age)。
 
     notice 语义收敛为异常抛出（BoardUnavailable），正常路径恒返回数据：
-    - 指针缺失 / 未开榜 / 拉取失败且无缓存 → 抛 BoardUnavailable（notice 文案
-      作为异常消息，调用方走短文本）；
+    - 指针缺失 / 未开榜 / 拉取失败且无缓存 / 该服无数据 → 抛 BoardUnavailable
+      （notice 文案作为异常消息，调用方走短文本）；
     - 拉取失败但有历史缓存 → 降级返回陈旧数据（年龄由表头"更新于"自明）。
-    cn_data 为 regions.cn dict（total/top），ttl 内直读本地瘦身缓存零网络。
+    region_data 为 regions[region] dict（total/top），ttl 内直读本地瘦身缓存零网络：
+    六区同存一份 {sid}_top.json，选哪个服只影响取值，不产生额外网络请求。
+    header 只含模式与赛季，服务器标识由排版层按 region 决定（国服保持原样）。
+
+    `cache` 由调用方在一次请求内跨区服复用：命中时直接用其中的数据与年龄，
+    不再读盘/联网（同一请求里问六区不该重下六次 20MB）。
     """
     mode_cn = LB_MODE_CN.get(prefix, prefix.upper())
     if not sid:
         raise BoardUnavailable(f"【{mode_cn}】当期赛季指针缺失。")
+    if region not in LB_REGION_CN:
+        raise BoardUnavailable(f"【{mode_cn}】未知服务器：{region}。{region_hint()}")
     if leaderboard_dir is None:
         from net_common import host_data_dir
 
@@ -388,27 +449,52 @@ def load_board_for_render(
     season_num = match.group(1) if match else "?"
     header = f"【{mode_cn} S{season_num}】"
 
-    ttl_seconds = max(0, int(ttl_minutes)) * 60
-    data, age = load_top(leaderboard_dir, sid)
-    if data is None or age > ttl_seconds:
-        slim, status = fetch_leaderboard_board(
-            leaderboard_dir, sid, proxy_url=proxy_url, force_update=True
-        )
-        if status == "ok" and slim is not None:
-            data, age = slim, 0.0
-        elif status == "not_found":
-            raise BoardUnavailable(f"{header} 当期未开榜（上游尚未发布榜单数据）。")
-        elif data is None:
-            raise BoardUnavailable(f"{header} 榜单拉取失败，请稍后再试。")
+    if cache is not None and cache.get("sid") == sid and isinstance(cache.get("data"), dict):
+        data, age = cache["data"], float(cache.get("age") or 0.0)
+        stale_fetch_failed = bool(cache.get("fetch_failed"))
+    else:
+        ttl_seconds = max(0, int(ttl_minutes)) * 60
+        data, age = load_top(leaderboard_dir, sid)
+        fresh = data is not None and age <= ttl_seconds
+        stale_fetch_failed = False
+        if not fresh:
+            slim, status = fetch_leaderboard_board(
+                leaderboard_dir, sid, proxy_url=proxy_url, force_update=True
+            )
+            if status == "ok" and slim is not None:
+                data, age = slim, 0.0
+            elif status == "not_found":
+                raise BoardUnavailable(f"{header} 当期未开榜（上游尚未发布榜单数据）。")
+            elif data is None:
+                raise BoardUnavailable(f"{header} 榜单拉取失败，请稍后再试。")
+            else:
+                # 拉取失败但有历史缓存：这份缓存可能本就缺某个分区，
+                # 此时不能断言"上游未提供"，只能报本次拉取失败。
+                stale_fetch_failed = True
+        if cache is not None:
+            cache["sid"] = sid
+            cache["data"] = data
+            cache["age"] = age
+            cache["fetch_failed"] = stale_fetch_failed
 
-    cn = (data or {}).get("regions", {}).get("cn")
-    if not isinstance(cn, dict) or not cn.get("top"):
-        raise BoardUnavailable(f"{header} 国服暂无榜单数据。")
-    return cn, header, age
+    regions = (data or {}).get("regions")
+    if not isinstance(regions, dict):
+        raise BoardUnavailable(f"{header} 榜单数据结构异常，请稍后再试。")
+    if region not in regions:
+        if stale_fetch_failed:
+            raise BoardUnavailable(f"{header} 榜单拉取失败，请稍后再试。")
+        # 键缺失与"键在但没条目"分开报：前者是上游没给这个分区，后者是分区已空
+        raise BoardUnavailable(f"{header} 上游未提供{region_label(region)}数据。")
+    selected = regions[region]
+    if not isinstance(selected, dict) or not selected.get("top"):
+        if stale_fetch_failed:
+            raise BoardUnavailable(f"{header} 榜单拉取失败，请稍后再试。")
+        raise BoardUnavailable(f"{header} {region_label(region)}暂无榜单数据。")
+    return selected, header, age
 
 
 class BoardUnavailable(RuntimeError):
-    """榜单当期不可用（指针缺失/未开榜/拉取失败且无缓存/国服空），消息即用户可见文案。"""
+    """榜单当期不可用（指针缺失/未开榜/该区服无数据/拉取失败），消息即用户可见文案。"""
 
 
 
@@ -423,11 +509,13 @@ def _lb_text_node(text: str) -> Dict[str, Any]:
 
 
 def render_text_board_nodes(
-    cn_data: Dict[str, Any],
+    region_data: Dict[str, Any],
     header: str,
     age_seconds: float,
+    *,
+    region: str = DEFAULT_REGION,
 ) -> List[Dict[str, Any]]:
-    """国服榜单 → 文字合并转发节点（1.4.x 旧格式原样复刻，供 render_images=false）。
+    """指定区服榜单 → 文字合并转发节点（1.4.x 旧格式原样复刻，供 render_images=false）。
 
     表头节点 1 条写实际条数（赛季初上游 top 可能不足 100，写死 Top100 会失真）；
     其后每 25 名一节点，首行"第 X–Y 名"，每行 `{score:,} ｜ #{rank} {name}`。
@@ -435,13 +523,17 @@ def render_text_board_nodes(
     数据行"分数先行"：QQ 纯文本非等宽字体下三列无法对齐，分数固定行首让
     长短昵称不影响分数位置，扫读以分数锚点。
     表头"更新于"与图片版同口径（精确到分，format_fetch_time）——相对时间
-    会让同一份缓存在不同时刻渲染出不同表头，两版口径统一后互相比对一致。
+    会让同一份缓存在不同时刻渲染出不同标题，两版口径统一后互相比对一致。
+    国服表头保持 1.4.x 原样（既有截图与断言不变），其它区服把"国服"换成区服名。
     """
-    top = cn_data.get("top") or []
-    total = int(cn_data.get("total") or 0)
+    top = region_data.get("top") or []
+    total = int(region_data.get("total") or 0)
     fetched_at = time.time() - age_seconds
     nodes = [
-        _lb_text_node(f"{header} 国服 Top{len(top)} · 共 {total:,} 人 · 更新于 {format_fetch_time(fetched_at)}")
+        _lb_text_node(
+            f"{header} {region_label(region)} Top{len(top)} · 共 {total:,} 人 · "
+            f"更新于 {format_fetch_time(fetched_at)}"
+        )
     ]
     for start in range(0, len(top), _LB_TEXT_CHUNK):
         chunk = top[start:start + _LB_TEXT_CHUNK]

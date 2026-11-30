@@ -3,7 +3,8 @@
 GameKee 中文源（一图流攻略原图直发）+ ssleaderboard 排行榜图片化：
   - stellasora_how  Tool  一图流攻略查询（六属性 24 角色小节，合并转发）
   - stellasora_what Tool  GameKee 客观资料查询（默认关闭，只返回有出处的文字证据）
-  - /st_bb・/st_fe   Command  当期国服 Top100 图片榜单
+  - stellasora_leaderboard Tool 自然语言查榜（当期整榜直发，可指定区服）
+  - /st_bb・/st_fe   Command  当期整榜图片（国服默认，可加区服参数如 `/st_bb 日服`）
   - /st_update      Command  强刷两榜 + 探查攻略源（操作员；what 开启时另起一路建库）
   - /st_status      Command  查看插件版本、配置、攻略/榜单缓存及检索模式状态（操作员）
 
@@ -25,6 +26,7 @@ import logging
 import sys
 import threading
 import time
+import unicodedata
 
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import HookMode, ToolParamType, ToolParameterInfo
@@ -74,11 +76,16 @@ from gamekee import (  # noqa: E402
     probe_updates as gamekee_probe_updates,
 )
 from leaderboard import (  # noqa: E402
+    DEFAULT_REGION,
+    LB_REGION_CN,
     BoardUnavailable,
     board_fingerprint,
     format_fetch_time,
     load_board_for_render,
+    normalize_region,
     refresh_board_for_update,
+    region_hint,
+    region_label,
     render_text_board_nodes,
     resolve_current_board,
 )
@@ -127,8 +134,34 @@ class _LbDelivery:
     kind: str
 
 
+@dataclass
+class _LbBoardRequest:
+    """一次榜单请求内的共享状态：赛季指针与数据快照各只取一次。
+
+    工具支持一次问多个区服，而六区同存于同一份 {sid}_top.json：逐区服重解指针会
+    重复查上游，TTL=0 时更会逐区重下约 20MB，既慢又可能在冷路径耗光工具预算。
+    每个请求一个实例（不跨请求复用），故不会让两个请求看到不同时刻的赛季。
+    """
+
+    pointer: Optional[Tuple[str, str]] = None
+    # 必须是可变容器：`load_board_for_render` 命中后往里写 sid/data/age，
+    # 后续区服直接读，避免 TTL=0 时逐区重下约 20MB
+    snapshot: Dict[str, Any] = field(default_factory=dict)
+
+    async def resolve(self, resolver: Any, mode: str, lb_dir: Any, proxy_url: str) -> Tuple[str, str]:
+        """首次调用真实解析指针，之后复用（同一请求内赛季不会中途变化）。"""
+        if self.pointer is None:
+            self.pointer = await asyncio.to_thread(
+                resolver, mode, lb_dir, proxy_url=proxy_url
+            )
+        return self.pointer
+
+
 _LEADERBOARD_TOOL = "stellasora_leaderboard"
 _LB_MODES: Tuple[str, ...] = ("bb", "fe")
+
+# servers 参数"未提供"的哨兵：与显式 null 区分开（前者默认国服，后者按坏值拒绝）
+_LB_SERVERS_OMITTED: Any = object()
 
 # 同一聊天流同一榜的重复请求抑制窗口（秒）：命令与工具共用，只在确认发出后开始计时
 _LB_DEDUP_SECONDS = 10.0
@@ -365,11 +398,12 @@ class StellaSoraPlugin(MaiBotPlugin):
         # 榜单渲染复用：key=(sid, 数据指纹) → 分页 PNG base64 列表。精确时间戳让
         # 同数据渲染出同图，TTL 内重复 /st_bb 直接复用上次结果。只留最近一次。
         self._lb_render_cache: Optional[Tuple[str, List[str]]] = None
-        # 榜单投递去重（命令与工具共用，键 = (真实 stream_id, mode)，不含用户 ID）：
+        # 榜单投递去重（命令与工具共用，键 = (真实 stream_id, mode, region)，不含用户 ID）：
         # 在飞任务让并发请求等同一笔最终发送结果；确认发出后写 monotonic 截止，
-        # 窗口内的重复请求零取数/零渲染/零发送。仅内存，卸载即清。
-        self._lb_inflight: Dict[Tuple[str, str], asyncio.Task[_LbDelivery]] = {}
-        self._lb_recent: Dict[Tuple[str, str], float] = {}
+        # 窗口内的重复请求零取数/零渲染/零发送。键带 region：同一句话里问日服和国服
+        # 是两件不同的事，按两元组去重会让后者被当成重复吃掉。仅内存，卸载即清。
+        self._lb_inflight: Dict[Tuple[str, str, str], asyncio.Task[_LbDelivery]] = {}
+        self._lb_recent: Dict[Tuple[str, str, str], float] = {}
         # 上一次生效的攻略来源：宿主先更新配置再调 on_config_update，
         # 旧值只能靠实例自己记，用于判断"是否需要启停 P2 任务"。
         self._last_how_source: str = ""
@@ -2381,21 +2415,23 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     @Command(
         "st_bb",
-        description="查询星塔旅人当期联合讨伐（Boss Blitz）排行榜国服 Top100，触发时按当期赛季指针拉取最新",
+        description="查询星塔旅人当期联合讨伐（Boss Blitz）排行榜，触发时按当期赛季指针拉取最新；"
+                    "可加区服参数（国服/日服/国际服/韩服/台服/全球），不填默认国服",
         pattern=r"^/st_bb(?:\s+(?P<args>.+))?$",
     )
     async def handle_lb_bb(self, args: str = "", stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
-        """查询当期联合讨伐排行榜国服 Top100（所有人可用，受黑白名单约束）。"""
-        return await self._handle_lb_board("bb", stream_id=stream_id, **kwargs)
+        """查询当期联合讨伐排行榜（所有人可用，受黑白名单约束）。"""
+        return await self._handle_lb_board("bb", args=args, stream_id=stream_id, **kwargs)
 
     @Command(
         "st_fe",
-        description="查询星塔旅人当期终焉绝响（Finale Echoing）排行榜国服 Top100，触发时按当期赛季指针拉取最新",
+        description="查询星塔旅人当期终焉绝响（Finale Echoing）排行榜，触发时按当期赛季指针拉取最新；"
+                    "可加区服参数（国服/日服/国际服/韩服/台服/全球），不填默认国服",
         pattern=r"^/st_fe(?:\s+(?P<args>.+))?$",
     )
     async def handle_lb_fe(self, args: str = "", stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
-        """查询当期终焉绝响排行榜国服 Top100（所有人可用，受黑白名单约束）。"""
-        return await self._handle_lb_board("fe", stream_id=stream_id, **kwargs)
+        """查询当期终焉绝响排行榜（所有人可用，受黑白名单约束）。"""
+        return await self._handle_lb_board("fe", args=args, stream_id=stream_id, **kwargs)
 
     # 榜单工具（stellasora_leaderboard）与 /st_bb・/st_fe 共用 _deliver_lb_board：用户问到哪个榜，
     # 就把整榜直发到当前聊天，回执不带名次文本；因此 planner 只需单独调用、无需另行回复。
@@ -2405,7 +2441,7 @@ class StellaSoraPlugin(MaiBotPlugin):
     # 同流重复调用会等同一笔结果而不是再拉一次。
     @Tool(
         _LEADERBOARD_TOOL,
-        description="直接发送星塔旅人当期国服排行榜；仅在用户查榜时单独调用，不另回复。",
+        description="直接发送星塔旅人当期排行榜（可指定区服）；仅在用户查榜时单独调用，不另回复。",
         parameters={
             "type": "object",
             "properties": {
@@ -2413,6 +2449,16 @@ class StellaSoraPlugin(MaiBotPlugin):
                     "type": "string",
                     "enum": list(_LB_MODES),
                     "description": "bb 联合讨伐；fe 终焉绝响",
+                },
+                "servers": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(LB_REGION_CN)},
+                    "minItems": 1,
+                    "maxItems": len(LB_REGION_CN),
+                    "uniqueItems": True,
+                    "description": "区服代码，可多个：cn 国服（默认）、jp 日服、en 国际服（=美服）、"
+                                   "kr 韩服、tw 台服、all 全球总榜（跨服，不是国际服）。"
+                                   "用户没提区服时省略本参数，不要猜。",
                 },
             },
             "required": ["mode"],
@@ -2422,13 +2468,23 @@ class StellaSoraPlugin(MaiBotPlugin):
         visibility="visible",
         timeout_ms=_TOOL_RPC_TIMEOUT_MS,
     )
-    async def handle_leaderboard(self, mode: Any = "", **kwargs: Any) -> Dict[str, Any]:
-        """榜单自然语言入口：先鉴权，再校验 mode 与发送流，最后走与命令相同的投递体。
+    async def handle_leaderboard(
+        self, mode: Any = "", servers: Any = _LB_SERVERS_OMITTED, **kwargs: Any
+    ) -> Dict[str, Any]:
+        """榜单自然语言入口：先鉴权，再校验 mode/servers 与发送流，最后走命令同款投递体。
 
         校验顺序决定副作用边界：平台/名单/参数/流任一不满足都发生在去重状态与
         榜单取数之前，未授权聊天即使命中去重也只会收到拒绝，不会取数、渲染或发送；
-        平台未知时可能先发一次会话反查 RPC（与其它入口同口径）。mode 只接受枚举值，
-        不从自然语言猜榜；失败不带 stop_after_execution，由 planner 自行告知用户。
+        平台未知时可能先发一次会话反查（与其它入口同口径）。mode/servers 只接受
+        枚举值，不从自然语言猜；失败不带 stop_after_execution，由 planner 告知用户。
+
+        servers 用数组而非单个值：宿主 Focus 模式下本轮首个成功的 stop 会跳过同批
+        剩余工具调用（常规 reasoning 模式才等整批结束），所以"同一句问两个服"必须
+        一次请求带进来；分两次调用在 Focus 下只会发出第一个。按用户给出的顺序逐个
+        投递，某个服失败不影响其余服（失败项汇总回报，不自动重试）。
+
+        省略 servers 与显式传 null 用不同默认值区分：schema 里 servers 不是必填，
+        省略才是"用户没提区服"，显式 null 是模型给了坏值，按坏值拒绝而不是猜国服。
         """
         denial = await self._lb_access_denial(**kwargs)
         if denial:
@@ -2437,30 +2493,88 @@ class StellaSoraPlugin(MaiBotPlugin):
             return self._lb_tool_error(
                 'mode 必须是 "bb"（联合讨伐）或 "fe"（终焉绝响）之一；用户没说清是哪个榜时先问用户，不要猜。'
             )
+        regions, problem = self._parse_lb_servers(servers)
+        if problem is not None:
+            return self._lb_tool_error(problem)
         stream_id = self._resolve_stream_id(kwargs)
         if not stream_id:
             return self._lb_tool_error("缺少发送目标（stream_id）。")
 
-        outcome = await self._deliver_lb_board(mode.strip().lower(), stream_id)
-        if not outcome.ok:
-            return self._lb_tool_error(outcome.text)
-        if outcome.kind == "dedup":
-            content = "同一聊天近期已处理该排行榜请求，无需另回复，也不要重复调用。"
-        elif outcome.kind == "board":
-            content = (
-                "排行榜已直接发送到聊天，用户已经可以看到完整内容。"
-                "你不需要也不应该再调用 reply 工具，本轮无需再回复。"
-            )
-        else:
-            content = (
-                "排行榜查询提示已发送到聊天。你不需要也不应该再调用 reply 工具，本轮无需再回复。"
-            )
+        board_mode = mode.strip().lower()
+        # 按投递结果分三类汇报，不把不同失败原因压成一句"没榜"：
+        # sent=确实发出整榜；noted=发了提示但没出榜（未开榜/无数据/渲染失败各自原因
+        # 已作为提示发到群里）；dup=本流近期刚处理过。unfailed=投递失败。
+        sent: List[str] = []
+        noted: List[str] = []
+        dup: List[str] = []
+        failed: List[str] = []
+        request = _LbBoardRequest()
+        for region in regions:
+            label = region_label(region)
+            outcome = await self._deliver_lb_board(
+                board_mode, stream_id, region, shared=request)
+            if not outcome.ok:
+                failed.append(f"{label}（{outcome.text}）")
+            elif outcome.kind == "board":
+                sent.append(label)
+            elif outcome.kind == "dedup":
+                dup.append(label)
+            else:
+                noted.append(label)
+
+        parts: List[str] = []
+        if sent:
+            parts.append(f"已发送整榜：{'、'.join(sent)}")
+        if noted:
+            parts.append(f"已发送提示：{'、'.join(noted)}")
+        if dup:
+            parts.append(f"近期已处理过：{'、'.join(dup)}")
+        if failed:
+            parts.append(f"投递失败：{'；'.join(failed)}")
+        content = "；".join(parts) + "。"
+        if failed:
+            return self._lb_tool_error(content + "失败的区服不要立即重试。")
+        if not sent and not noted:
+            # 全部处于去重窗口：只有"已处理过"，没有新的投递
+            return {
+                "name": _LEADERBOARD_TOOL,
+                "success": True,
+                "content": content + "无需另回复，也不要重复调用。",
+                "stop_after_execution": True,
+            }
         return {
             "name": _LEADERBOARD_TOOL,
             "success": True,
-            "content": content,
+            "content": content
+                       + "用户已经可以看到内容，你不需要也不应该再调用 reply 工具，本轮无需再回复。",
             "stop_after_execution": True,
         }
+
+    @staticmethod
+    def _parse_lb_servers(servers: Any) -> Tuple[List[str], Optional[str]]:
+        """servers 参数 → (合法 region 列表, 错误文案)。省略等价国服，重复值按首次出现。
+
+        调用方用哨兵区分"省略"与"显式 null"：前者走默认国服，后者按坏值拒绝。
+        其余坏值（空数组、非数组、未知区服）同样不静默按国服处理——用户点了别的服
+        却被悄悄查国服，比直接报错更糟。
+        """
+        if servers is _LB_SERVERS_OMITTED:
+            return [DEFAULT_REGION], None
+        if not isinstance(servers, list):
+            return [DEFAULT_REGION], "servers 必须是区服数组（不填则默认国服）。"
+        if not servers:
+            return [DEFAULT_REGION], "servers 不能为空数组；省略该参数即默认国服。"
+        regions: List[str] = []
+        unknown: List[str] = []
+        for item in servers:
+            region = normalize_region(item)
+            if region is None:
+                unknown.append(str(item))
+            elif region not in regions:
+                regions.append(region)
+        if unknown:
+            return [DEFAULT_REGION], f"不认识的服务器：{'、'.join(unknown)}。{region_hint()}"
+        return regions, None
 
     @staticmethod
     def _lb_tool_error(message: str) -> Dict[str, Any]:
@@ -2475,12 +2589,18 @@ class StellaSoraPlugin(MaiBotPlugin):
             return "当前聊天无权限执行星塔旅人排行榜查询。"
         return ""
 
-    async def _handle_lb_board(self, mode: str, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, int]:
-        """排行榜双命令入口：鉴权+平台 → 发送目标 → 共用投递体。
+    async def _handle_lb_board(
+        self, mode: str, args: str = "", stream_id: str = "", **kwargs: Any
+    ) -> Tuple[bool, str, int]:
+        """排行榜双命令入口：鉴权+平台 → 参数解析 → 发送目标 → 共用投递体。
 
         kwargs 必须从命令 handler 透传（宿主注入的 group_id/user_id 为 _denied
         依据，漏传即空身份导致白名单模式全拒）。宿主对命令返回值只记日志不发送
-        （self-send 约定），返回值仅作执行摘要。
+        （self-send 约定），返回值仅作执行摘要；因此参数错误必须自己 send.text，
+        只 return 的话用户在群里什么也看不到。
+
+        命令只收单个区服（多服请分开发或让 planner 用自然语言一次问）：
+        一条命令刷出两三份整榜的观感太差，而工具侧能一次带多个区服。
         """
         denial = await self._lb_access_denial(**kwargs)
         if denial:
@@ -2488,8 +2608,47 @@ class StellaSoraPlugin(MaiBotPlugin):
         effective_stream_id = stream_id or self._resolve_stream_id(kwargs)
         if not effective_stream_id:
             return False, "缺少发送目标（stream_id）。", 1
-        outcome = await self._deliver_lb_board(mode, effective_stream_id)
+
+        region, problem = self._parse_lb_region_arg(args)
+        if problem is not None:
+            # 解析失败发生在取数/渲染/写去重之前，只发一条提示
+            failure = await self._send_lb_text(problem, effective_stream_id, "排行榜参数提示")
+            if failure is not None:
+                return False, f"星塔旅人排行榜参数提示发送失败: {failure}", 1
+            return True, problem, 2
+
+        outcome = await self._deliver_lb_board(mode, effective_stream_id, region)
         return outcome.ok, outcome.text, outcome.level
+
+    @staticmethod
+    def _parse_lb_region_arg(args: Any) -> Tuple[str, Optional[str]]:
+        """命令参数 → (region, 错误文案)。无参数默认国服；错误文案非 None 即需发提示。
+
+        宿主未带参数时 groupdict 给的是 None（不是空串），两者都按"默认国服"处理。
+        解析顺序是"先整值、再折空白、最后才判多服"：
+        - 整值命中别名直接成功（"J P" 这类只在 ASCII 字母与空白时折成 "JP" 再试）；
+        - 只有两段各自都能解析成区服，才认定为"想查多个服"并给出分两条的指引；
+        - 其余一律报"不认识"——"火 星服" 不是两个服，"jp kr" 也不该被压成 "jpkr"。
+        """
+        raw = "" if args is None else str(args)
+        text = unicodedata.normalize("NFKC", raw).strip()
+        if not text:
+            return DEFAULT_REGION, None
+        region = normalize_region(text)
+        if region is not None:
+            return region, None
+        if text.isascii() and all(ch.isalpha() or ch.isspace() for ch in text):
+            collapsed = "".join(text.split())
+            region = normalize_region(collapsed)
+            if region is not None:
+                return region, None
+        segments = text.split()
+        if len(segments) > 1 and all(normalize_region(seg) is not None for seg in segments):
+            return DEFAULT_REGION, (
+                "一条命令只能查询一个服务器，请分两条发送；"
+                "想看跨服总榜可用本命令加“全球”。"
+            )
+        return DEFAULT_REGION, f"不认识这个服务器：{text}。{region_hint()}"
 
     def _lb_now(self) -> float:
         """去重窗口时钟（单调时钟，不受系统改时影响；独立成方法便于测试注入）。"""
@@ -2500,7 +2659,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         for key in [k for k, deadline in self._lb_recent.items() if deadline <= now]:
             del self._lb_recent[key]
 
-    def _remember_lb_sent(self, key: Tuple[str, str]) -> None:
+    def _remember_lb_sent(self, key: Tuple[str, str, str]) -> None:
         """榜单/提示被宿主确认发出后开启去重窗口；表满时丢弃最早到期的键。"""
         now = self._lb_now()
         self._prune_lb_recent(now)
@@ -2508,22 +2667,31 @@ class StellaSoraPlugin(MaiBotPlugin):
             del self._lb_recent[min(self._lb_recent, key=self._lb_recent.__getitem__)]
         self._lb_recent[key] = now + _LB_DEDUP_SECONDS
 
-    async def _deliver_lb_board(self, mode: str, stream_id: str) -> _LbDelivery:
-        """同一 (stream_id, mode) 的榜单投递：窗口内直接确认，在飞中等同一笔结果。
+    async def _deliver_lb_board(
+        self, mode: str, stream_id: str, region: str = DEFAULT_REGION,
+        shared: Optional["_LbBoardRequest"] = None,
+    ) -> _LbDelivery:
+        """同一 (stream_id, mode, region) 的榜单投递：窗口内直接确认，在飞中等同一笔结果。
 
         检查与登记之间没有 await，并发请求只会有一个创建投递任务；等待者经
         shield 等待，自身被取消不会取消投递本身。失败结果不写窗口，下一次独立请求可重发。
         取消只能让被取消的协程不再从这里进入下游，已交给宿主或已在线程池里跑的
         那部分工作无法召回。
+
+        键必须带 region：同一句话里问日服和国服是两件不同的事，按 (流, 榜) 两元组
+        去重会让第二个服被当成重复请求吃掉。
+
+        去重判定先于任何网络：命中窗口/在飞时不会因为传了 `shared` 就去解析指针。
         """
-        key = (stream_id, mode)
+        key = (stream_id, mode, region)
         self._prune_lb_recent(self._lb_now())
         if key in self._lb_recent:
             return _LbDelivery(True, "该榜单请求近期已处理，已跳过重复请求", 2, "dedup")
         task = self._lb_inflight.get(key)
         joined = task is not None
         if task is None:
-            task = asyncio.create_task(self._run_lb_delivery(key, mode, stream_id))
+            task = asyncio.create_task(
+                self._run_lb_delivery(key, mode, stream_id, region, shared=shared))
             self._lb_inflight[key] = task
         outcome = await asyncio.shield(task)
         if joined and outcome.ok:
@@ -2532,10 +2700,14 @@ class StellaSoraPlugin(MaiBotPlugin):
             return _LbDelivery(True, f"已与并发请求合并同一笔投递：{outcome.text}", 2, "dedup")
         return outcome
 
-    async def _run_lb_delivery(self, key: Tuple[str, str], mode: str, stream_id: str) -> _LbDelivery:
+    async def _run_lb_delivery(
+        self, key: Tuple[str, str, str], mode: str, stream_id: str, region: str,
+        shared: Optional["_LbBoardRequest"] = None,
+    ) -> _LbDelivery:
         """投递任务体：成功确认后先写去重窗口，再摘除在飞态（等待者此后不会漏判）。"""
         try:
-            outcome = await self._fetch_and_send_lb_board(mode, stream_id)
+            outcome = await self._fetch_and_send_lb_board(
+                mode, stream_id, region, shared=shared)
             if outcome.ok:
                 self._remember_lb_sent(key)
             return outcome
@@ -2559,28 +2731,35 @@ class StellaSoraPlugin(MaiBotPlugin):
             return "宿主返回未发送"
         return None
 
-    async def _fetch_and_send_lb_board(self, mode: str, stream_id: str) -> _LbDelivery:
-        """取数 → 按 render_images 开关分流输出 → 发送，返回最终结果。
+    async def _fetch_and_send_lb_board(
+        self, mode: str, stream_id: str, region: str = DEFAULT_REGION,
+        shared: Optional["_LbBoardRequest"] = None,
+    ) -> _LbDelivery:
+        """取指定区服的数据 → 按 render_images 开关分流输出 → 发送，返回最终结果。
 
-        数据层异常（指针缺失/未开榜/拉取失败）走短文本。开关只切换输出形态
-        （render_images=True 图片榜 / False 文字榜），不切换取数与错误处理；
-        渲染失败提示失败不回退文字榜（错误完整暴露，不滥兜底）。
+        数据层异常（指针缺失/未开榜/该服无数据/拉取失败）走短文本。开关只切换
+        输出形态（render_images=True 图片榜 / False 文字榜），不切换取数与错误
+        处理；渲染失败提示失败不回退文字榜（错误完整暴露，不滥兜底）。
 
         失败文案是固定的用户可见短句：原始异常只进插件日志。返回值同时供命令
         执行摘要与 planner 工具回执使用，异常细节不该出现在其中。
+
+        `shared` 是同一请求内多个区服共用的赛季指针与数据快照：六区同存一份
+        {sid}_top.json，逐服重解指针会在多服请求里重复查上游，TTL=0 时更会逐服
+        重下约 20MB；共享后一次请求只解一次指针、只取一次数据。
         """
         ttl = int(self.config.leaderboard.ttl_minutes)
         render_images = bool(self.config.leaderboard.render_images)
         # 榜单代理只作用于 ssleaderboard 上游（空串=强制直连，不读环境变量）
         board_proxy = self.config.leaderboard.proxy
         lb_dir = self._lb_data_dir()
+        request = shared if shared is not None else _LbBoardRequest()
         try:
-            # 1. 指针 + 数据（同步网络/磁盘重活进线程池）
-            prefix, sid = await asyncio.to_thread(
-                resolve_current_board, mode, lb_dir, proxy_url=board_proxy
-            )
-            cn_data, header, age = await asyncio.to_thread(
-                load_board_for_render, prefix, sid, ttl, lb_dir, proxy_url=board_proxy
+            # 1. 指针 + 数据（同步网络/磁盘重活进线程池）；同一请求内只做一次
+            prefix, sid = await request.resolve(resolve_current_board, mode, lb_dir, board_proxy)
+            region_data, header, age = await asyncio.to_thread(
+                load_board_for_render, prefix, sid, ttl, lb_dir,
+                proxy_url=board_proxy, region=region, cache=request.snapshot,
             )
         except ValueError as exc:
             self.ctx.logger.error("排行榜数据异常: %s", exc)
@@ -2601,12 +2780,16 @@ class StellaSoraPlugin(MaiBotPlugin):
         # 与渲染共用同一失败边界：提示发送失败如实上报，成功则只留日志。
         try:
             if render_images:
-                # 复用的依据是"渲染输入完全相同"：sid + 精确时间文本 + 数据指纹。
+                # 复用的依据是"渲染输入完全相同"：sid + 区服 + 精确时间文本 + 数据指纹。
                 # 时间文本必须入键——TTL 过期重拉时抓取时刻会变（即便上游数据没变），
                 # 图上的"更新于"就得跟着更新，否则显示的是上一次的旧时刻。
+                # 区服必须入键：各区榜单的首尾条目与人数可能完全相同，指纹（内容哈希）
+                # 随之相同，但图上标题的区服徽标不同，只按内容复用会复用出别区的图。
                 fetched_at = time.time() - age
                 time_text = format_fetch_time(fetched_at)
-                cache_key = f"{prefix}:{sid}:{time_text}:{board_fingerprint(cn_data)}"
+                cache_key = (
+                    f"{prefix}:{sid}:{region}:{time_text}:{board_fingerprint(region_data)}"
+                )
                 cached = self._lb_render_cache
                 if cached is not None and cached[0] == cache_key:
                     images = cached[1]
@@ -2614,24 +2797,28 @@ class StellaSoraPlugin(MaiBotPlugin):
                 else:
                     # 同步 CPU 重活进线程池；渲染本身是宿主 async 能力
                     pages = await asyncio.to_thread(
-                        build_board_pages, prefix, sid, cn_data, time_text
+                        build_board_pages, prefix, sid, region_data, time_text, region=region
                     )
                     images = await render_board_pages(self, pages)
                     self._lb_render_cache = (cache_key, images)
                 # 节点只含图片段：赛季标题/总人数/更新时间/页码全部渲染进图本身
                 # （leaderboard_render 的 title + meta + footer），再挂一段文字是重复。
+                # 国服文件名保持旧格式（历史会话/日志按它检索），其它区服带区服码以免混淆。
+                name_suffix = "" if region == DEFAULT_REGION else f"_{region}"
                 nodes = [
                     {
                         "nickname": _FORWARD_NICKNAME,
                         "segments": [
                             {"type": "image", "content": image_b64,
-                             "filename": f"{prefix}_{sid}_p{i + 1}.png"},
+                             "filename": f"{prefix}_{sid}{name_suffix}_p{i + 1}.png"},
                         ],
                     }
                     for i, image_b64 in enumerate(images)
                 ]
             else:
-                nodes = await asyncio.to_thread(render_text_board_nodes, cn_data, header, age)
+                nodes = await asyncio.to_thread(
+                    render_text_board_nodes, region_data, header, age, region=region
+                )
         except Exception as exc:
             self.ctx.logger.exception("排行榜渲染失败: %s", exc)
             failure = await self._send_lb_text(
