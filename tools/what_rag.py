@@ -79,6 +79,12 @@ _TALENT_ORD_RE = re.compile(
     r"(?:第\s*([0-9一二三四五六七八九十]+)\s*(?:个|条)?\s*(?:天赋|命|潜能|星魂)|"
     r"([0-9一二三四五六七八九十]+)\s*(?:命|潜|星魂|天赋))"
 )
+# 区间写法（「1命到5命」「1-5命」「1～5命」）：单点正则只能抓到两端，
+# 不展开的话用户明确要的范围会被首点覆盖，只返回第一条。
+_TALENT_ORD_RANGE_RE = re.compile(
+    r"([0-9一二三四五六七八九十]+)\s*(?:命|潜|星魂|天赋)?\s*[到至\-~～—－]\s*(?:第\s*)?"
+    r"([0-9一二三四五六七八九十]+)\s*(?:命|潜|星魂|天赋)"
+)
 _LEVEL_RE = re.compile(r"(\d+)\s*级")
 
 # 长词优先（防「暴击伤害」误中「暴击率」）
@@ -179,8 +185,8 @@ def _extract_structured_intents(
 ) -> Dict[str, Any]:
     """统一抽取预检与查询共用的结构化意图标记（天赋/命座、CV、立绘、特效、专武）。"""
     low = query.lower()
-    talent_ord = _detect_talent_ordinal(query)
-    asks_talent = talent_ord is not None or any(w in query for w in ("天赋", "命座", "星魂"))
+    talent_ords = _detect_talent_ordinals(query)
+    asks_talent = talent_ords is not None or any(w in query for w in ("天赋", "命座", "星魂"))
     asks_cv = any(w in low for w in ("声优", "配音", "cv", "中配", "日配"))
     asks_cv_table = asks_cv and any(
         w in low for w in ("配音表", "声优表", "cv表", "配音人员表", "全部cv", "所有声优", "有哪些声优")
@@ -192,7 +198,7 @@ def _extract_structured_intents(
         fields or levels or asks_talent or asks_cv or asks_sigil_pair or asks_art or asks_effect
     )
     return {
-        "talent_ord": talent_ord,
+        "talent_ords": talent_ords,
         "asks_talent": asks_talent,
         "asks_cv": asks_cv,
         "asks_cv_table": asks_cv_table,
@@ -858,7 +864,7 @@ def query_text(
 
     # 8. 实体解析与容错澄清（长标题/合集优先 → 显式/默认形态 → 定制别名 → rapidfuzz/pypinyin）
     intents = _extract_structured_intents(q, fields, levels)
-    talent_ord: Optional[int] = intents["talent_ord"]
+    talent_ords: Optional[List[int]] = intents["talent_ords"]
     asks_talent = bool(intents["asks_talent"])
     asks_cv = bool(intents["asks_cv"])
     asks_cv_table = bool(intents["asks_cv_table"])
@@ -968,7 +974,7 @@ def query_text(
             entities=entities,
             fields=fields,
             levels=levels,
-            talent_ord=talent_ord,
+            talent_ords=talent_ords,
             asks_talent=asks_talent,
             asks_cv=asks_cv,
             asks_sigil_pair=asks_sigil_pair,
@@ -1633,12 +1639,27 @@ def _fuzzy_pinyin_candidates(
 # ---------------------------------------------------------------- 实体结构化查询
 
 
-def _detect_talent_ordinal(query: str) -> Optional[int]:
-    m = _TALENT_ORD_RE.search(query)
-    if not m:
-        return None
-    raw = m.group(1) or m.group(2)
-    return _parse_cn_or_int(raw)
+def _detect_talent_ordinals(query: str) -> Optional[List[int]]:
+    """查询里点名的天赋序号集合；未点名返回 None（调用方按"全部"处理）。
+
+    必须返回集合而不是单个序号：`1命到5命` / `1-5命` 这类区间要展开成
+    完整范围，`1命和3命` 这类并列也要两段都给。旧实现只 `.search()` 取
+    第一个命中，把范围问题塌缩成"第 1 命"，是事实丢失的独立成因之一。
+    """
+    ords: set = set()
+    for match in _TALENT_ORD_RANGE_RE.finditer(query):
+        start = _parse_cn_or_int(match.group(1))
+        end = _parse_cn_or_int(match.group(2))
+        if start is None or end is None:
+            continue
+        if start > end:
+            start, end = end, start
+        ords.update(range(start, end + 1))
+    for match in _TALENT_ORD_RE.finditer(query):
+        value = _parse_cn_or_int(match.group(1) or match.group(2))
+        if value is not None:
+            ords.add(value)
+    return sorted(ords) if ords else None
 
 
 def _format_sigil_effect_text(text: str) -> str:
@@ -1689,7 +1710,7 @@ def _query_structured_on_entities(
     entities: Sequence[Dict[str, Any]],
     fields: Sequence[str],
     levels: Sequence[int],
-    talent_ord: Optional[int],
+    talent_ords: Optional[Sequence[int]],
     asks_talent: Optional[bool] = None,
     asks_cv: bool,
     asks_sigil_pair: bool,
@@ -1711,7 +1732,7 @@ def _query_structured_on_entities(
     talent_requested = (
         asks_talent
         if asks_talent is not None
-        else (talent_ord is not None or any(w in query for w in ("天赋", "命座", "星魂")))
+        else (talent_ords is not None or any(w in query for w in ("天赋", "命座", "星魂")))
     )
     cv_table_cid = int(((conn_cfg or {}).get("special_pages") or {}).get("cv_table_cid") or 727328)
 
@@ -1725,11 +1746,13 @@ def _query_structured_on_entities(
 
         # 1) TQ12 第 N 天赋（N 命 / 天赋 / 命座 / 星魂）
         if talent_requested:
-            if talent_ord is not None:
+            if talent_ords is not None:
+                placeholders = ", ".join("?" * len(talent_ords))
                 rows = conn.execute(
                     "SELECT ordinal, value_text, extra_json, content_id FROM fact "
-                    "WHERE entity_id=? AND field_key='skill.talent' AND ordinal=?",
-                    (eid, talent_ord),
+                    f"WHERE entity_id=? AND field_key='skill.talent' AND ordinal IN ({placeholders}) "
+                    "ORDER BY ordinal",
+                    (eid, *talent_ords),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -1748,7 +1771,7 @@ def _query_structured_on_entities(
             if not rows:
                 if cid:
                     urls.append(_URL_TEMPLATE.format(content_id=cid))
-                if talent_ord is not None:
+                if talent_ords is not None:
                     avail_rows = conn.execute(
                         "SELECT DISTINCT ordinal FROM fact "
                         "WHERE entity_id=? AND field_key='skill.talent' ORDER BY ordinal",
@@ -1756,8 +1779,9 @@ def _query_structured_on_entities(
                     ).fetchall()
                     avail_ords = [str(ar["ordinal"]) for ar in avail_rows]
                     if avail_ords:
+                        asked = "、".join(str(n) for n in talent_ords)
                         notes.append(
-                            f"{cname} 没有第{talent_ord}天赋（共收录 {len(avail_ords)} 个天赋：{', '.join(avail_ords)}）"
+                            f"{cname} 没有第{asked}天赋（共收录 {len(avail_ords)} 个天赋：{', '.join(avail_ords)}）"
                         )
                     else:
                         notes.append(f"{cname} 暂未收录天赋/命座数据")

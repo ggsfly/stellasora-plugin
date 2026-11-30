@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -4335,11 +4336,11 @@ async def section_declaration(runtime: FakeRuntime) -> None:
           manifest.get("version") == "1.6.0"
           and {"component.enable", "component.disable", "llm.embed"} <= caps,
           f"version={manifest.get('version')} caps={sorted(caps)}")
-    check("W0l 兼容范围收敛（host 1.4.8–1.4.99 / sdk 2.23.0–2.23.99）",
-          manifest["host_application"] == {"min_version": "1.4.8", "max_version": "1.4.99"}
+    check("W0l 兼容范围收敛（host 1.4.4–1.4.99 / sdk 2.23.0–2.23.99）",
+          manifest["host_application"] == {"min_version": "1.4.4", "max_version": "1.4.99"}
           and manifest["sdk"] == {"min_version": "2.23.0", "max_version": "2.23.99"},
           f"host={manifest['host_application']} sdk={manifest['sdk']}")
-    # 做法 B：复用 MaiBot 1.4.8+ 宿主内置环境，插件不携带独立依赖清单；
+    # 做法 B：复用 MaiBot 宿主内置环境，插件不携带独立依赖清单；
     # manifest 的 dependencies 保持空数组（不向外声明额外依赖）。
     stray_reqs = sorted(
         p.name for p in ROOT.glob("requirements*.txt")
@@ -5668,6 +5669,56 @@ async def section_embedding_switch_and_status(runtime: FakeRuntime) -> None:
         await p.on_unload()
 
 
+def section_talent_ordinals() -> None:
+    """W: 天赋序号解析与结构化查询——「1命到5命」不得塌缩成第 1 命。
+
+    事故 D1：`_TALENT_ORD_RE` 用 `.search()` 取首个序号、查询用 `ordinal=?`
+    单值，导致「1命到5命」「1命和3命」都只返回第一条，用户明确要的范围
+    被静默收窄成单个天赋。
+    """
+    for query, expect in (
+        ("1命到5命分别有什么用", [1, 2, 3, 4, 5]),
+        ("1-5命效果", [1, 2, 3, 4, 5]),
+        ("第一命到第五命", [1, 2, 3, 4, 5]),
+        ("5命到1命", [1, 2, 3, 4, 5]),
+        ("第3命", [3]),
+        ("1命和3命", [1, 3]),
+        ("命座效果", None),
+    ):
+        got = what_rag._detect_talent_ordinals(query)
+        check(f"W0t 天赋序号解析 {query!r} → {expect}", got == expect, f"got={got}")
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE fact (entity_id INTEGER, field_key TEXT, ordinal INTEGER, "
+        "value_text TEXT, extra_json TEXT, content_id INTEGER)"
+    )
+    for ordinal in range(1, 6):
+        conn.execute(
+            "INSERT INTO fact VALUES (?,?,?,?,?,?)",
+            (727, "skill.talent", ordinal, f"第{ordinal}命原文", json.dumps({"name": f"命{ordinal}"}), 728992),
+        )
+    conn.commit()
+    entities = [{"entity_id": 727, "content_id": 728992, "canonical_name": "尘沙(源初)", "kind": "traveler"}]
+    for query, expect in (("1命到5命", [1, 2, 3, 4, 5]), ("第3命", [3]), ("1命和3命", [1, 3])):
+        ords = what_rag._detect_talent_ordinals(query)
+        report = what_rag._query_structured_on_entities(
+            conn, query, entities=entities, fields=[], levels=[],
+            talent_ords=ords, asks_talent=True, asks_cv=False, asks_sigil_pair=False,
+            asks_art=False, asks_effect=False, conn_cfg=None, last_verified="2026-11-30",
+            search_mode="structured", degraded_reason=None, stale_note="",
+        )
+        lines = [
+            ln for ln in (report.content.splitlines() if report is not None else [])
+            if ln.startswith("- 尘沙(源初) 第")
+        ]
+        check(f"W0t2 天赋查询 {query!r} 返回 {len(expect)} 行且序号齐全",
+              len(lines) == len(expect) and all(f"第{n}天赋" in ln for n, ln in zip(expect, lines)),
+              f"lines={len(lines)}")
+    conn.close()
+
+
 # ----- 节 W 入口：替身只在本节安装/卸载，避免同进程内污染其它测试模块 -----
 
 async def run_what_runtime() -> None:
@@ -5675,6 +5726,7 @@ async def run_what_runtime() -> None:
     runtime = FakeRuntime()
     runtime.install()
     try:
+        section_talent_ordinals()
         await section_declaration(runtime)
         await section_default_off(runtime)
         await section_hot_switch(runtime)
