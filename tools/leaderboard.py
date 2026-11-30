@@ -455,18 +455,22 @@ def load_board_for_render(
     region: str = DEFAULT_REGION,
     cache: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str, float]:
-    """取当期指定服务器榜单瘦身数据，返回 (region_data, header, age)。
+    """取当期指定服务器榜单瘦身数据，返回 (region_data, header, fetched_at)。
 
     notice 语义收敛为异常抛出（BoardUnavailable），正常路径恒返回数据：
     - 指针缺失 / 未开榜 / 拉取失败且无缓存 / 该服无数据 → 抛 BoardUnavailable
       （notice 文案作为异常消息，调用方走短文本）；
-    - 拉取失败但有历史缓存 → 降级返回陈旧数据（年龄由表头"更新于"自明）。
+    - 拉取失败但有历史缓存 → 降级返回陈旧数据（"更新于"自明）。
     region_data 为 regions[region] dict（total/top），ttl 内直读本地瘦身缓存零网络：
     六区同存一份 {sid}_top.json，选哪个服只影响取值，不产生额外网络请求。
     header 只含模式与赛季，服务器标识由排版层按 region 决定（国服保持原样）。
 
-    `cache` 由调用方在一次请求内跨区服复用：命中时直接用其中的数据与年龄，
-    不再读盘/联网（同一请求里问六区不该重下六次 20MB）。
+    第三项返回的是 **绝对抓取时刻**（`time.time()` 量纲）而不是"距今秒数"：
+    调用方要把它带过 `await to_thread` 与渲染，用 age 反推会在交接/渲染期间
+    漂移，同一份共享快照会被多个区服显示成不同的"更新于"。
+
+    `cache` 由调用方在一次请求内跨区服复用：命中时直接用其中的快照，
+    不再读盘/联网（同一请求里问六区不该重下六次 20MB）。该 cache 不跨请求。
     """
     mode_cn = LB_MODE_CN.get(prefix, prefix.upper())
     if not sid:
@@ -495,9 +499,6 @@ def load_board_for_render(
     if "error" in outcome:
         raise BoardUnavailable(outcome["error"])
     data, fetched_at, stale_fetch_failed = outcome["data"], outcome["fetched_at"], outcome["stale"]
-    # age 由绝对抓取时刻按当前时间推算：多服共用同一快照时，各服渲染得到的
-    # "更新于"必须指向同一个真实抓取时刻，不能因为渲染跨了分钟而各自漂移
-    age = max(0.0, time.time() - fetched_at)
 
     regions = (data or {}).get("regions")
     if not isinstance(regions, dict):
@@ -512,7 +513,7 @@ def load_board_for_render(
         if stale_fetch_failed:
             raise BoardUnavailable(f"{header} 榜单拉取失败，请稍后再试。")
         raise BoardUnavailable(f"{header} {region_label(region)}暂无榜单数据。")
-    return selected, header, age
+    return selected, header, fetched_at
 
 
 class BoardUnavailable(RuntimeError):
@@ -533,7 +534,7 @@ def _lb_text_node(text: str) -> Dict[str, Any]:
 def render_text_board_nodes(
     region_data: Dict[str, Any],
     header: str,
-    age_seconds: float,
+    fetched_at: float,
     *,
     region: str = DEFAULT_REGION,
 ) -> List[Dict[str, Any]]:
@@ -546,11 +547,12 @@ def render_text_board_nodes(
     长短昵称不影响分数位置，扫读以分数锚点。
     表头"更新于"与图片版同口径（精确到分，format_fetch_time）——相对时间
     会让同一份缓存在不同时刻渲染出不同标题，两版口径统一后互相比对一致。
+    fetched_at 是**绝对抓取时刻**（不是距今秒数）：多服共用同一快照时各服表头
+    必须指向同一时刻，用 age 会在渲染跨分钟时漂移。
     国服表头保持 1.4.x 原样（既有截图与断言不变），其它区服把"国服"换成区服名。
     """
     top = region_data.get("top") or []
     total = int(region_data.get("total") or 0)
-    fetched_at = time.time() - age_seconds
     nodes = [
         _lb_text_node(
             f"{header} {region_label(region)} Top{len(top)} · 共 {total:,} 人 · "

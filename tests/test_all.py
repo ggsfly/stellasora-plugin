@@ -1806,9 +1806,10 @@ def run_section_r() -> None:
             lbmod.fetch_leaderboard_season = fake_season
             lbmod.fetch_leaderboard_meta = fake_meta
             lbmod.fetch_leaderboard_board = fake_board
-            cn_bb, header_bb, age_bb = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
+            cn_bb, header_bb, at_bb = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
             check("R2a 新鲜缓存零网络返回国服数据",
-                  cn_bb["top"][0]["name"] == "阿尔法" and header_bb == "【联合讨伐 S12】" and age_bb < 60)
+                  cn_bb["top"][0]["name"] == "阿尔法" and header_bb == "【联合讨伐 S12】"
+                  and abs(time.time() - at_bb) < 60)
             try:
                 lbmod.load_board_for_render("fe", "fe7", 10, lb_dir)
                 check("R2b fe 未开榜抛 BoardUnavailable", False)
@@ -1824,17 +1825,19 @@ def run_section_r() -> None:
                 return (slim, "ok")
 
             lbmod.fetch_leaderboard_board = fake_board_ok
-            cn3, _, age3 = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
+            cn3, _, at3 = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
             check("R3 过期缓存触发重拉且数据新鲜",
-                  calls == [("bb12", True)] and age3 < 5, f"calls={calls} age={age3}")
+                  calls == [("bb12", True)] and abs(at3 - time.time()) < 5,
+                  f"calls={calls} fetched_at={at3}")
 
             # R4 拉取失败降级陈旧缓存
             def fake_board_err(d, sid, proxy_url=None, force_update=False):
                 return (None, "error")
 
             lbmod.fetch_leaderboard_board = fake_board_err
-            cn4, _, age4 = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
-            check("R4 拉取失败降级陈旧缓存（age=2h）", age4 > 7000, f"age={age4}")
+            cn4, _, at4 = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
+            check("R4 拉取失败降级陈旧缓存（抓取于 2h 前）",
+                  time.time() - at4 > 7000, f"age={time.time() - at4:.0f}")
 
             # R4b 六区各自可取：同一份瘦身缓存里选不同 region，不产生额外网络
             # （R4 的 fake_board_err 还挂着，这里换成"上游成功返回完整六区"的桩并计数，
@@ -1931,11 +1934,11 @@ def run_section_r() -> None:
                     check("R4e 陈旧缓存缺该区服且刷新失败报拉取失败",
                           "拉取失败" in str(exc) and "上游未提供" not in str(exc), str(exc))
                 # 对照：陈旧缓存里同区有有效数据时可降级复用
-                data_stale, _, age_stale = lbmod.load_board_for_render(
+                data_stale, _, at_stale = lbmod.load_board_for_render(
                     "bb", "bb99", 10, stale_dir, region="cn")
                 check("R4f 陈旧缓存同区有效时降级复用（保留原抓取时间）",
-                      data_stale["top"][0]["name"] == "旧" and age_stale > 7000,
-                      f"age={age_stale}")
+                      data_stale["top"][0]["name"] == "旧" and time.time() - at_stale > 7000,
+                      f"age={time.time() - at_stale:.0f}")
 
                 # R4g 同一请求内终态 memo：首服 404 后，次服不得因重试而"突然有数据"
                 lbmod.fetch_leaderboard_board = (
@@ -1976,16 +1979,19 @@ def run_section_r() -> None:
                 try:
                     shared_min: dict = {}
                     t_before = clock[0]
-                    _d1, _h, age1 = lbmod.load_board_for_render(
+                    _d1, _h, at1 = lbmod.load_board_for_render(
                         "bb", "bb97", 10, lb_dir, region="cn", cache=shared_min)
-                    shown1 = lbmod.format_fetch_time(t_before - age1)
-                    clock[0] += 70  # 渲染第二页/第二区服跨了分钟
-                    _d2, _h2, age2 = lbmod.load_board_for_render(
+                    # 关键：延迟放在"拿到返回值之后、格式化之前"，模拟取数完成到渲染
+                    # 之间的真实耗时（线程池交接/排队），这正是 age 反推会漂移的窗口
+                    clock[0] += 0.4
+                    shown1 = lbmod.format_fetch_time(at1)
+                    clock[0] += 69.6  # 到下一分钟
+                    _d2, _h2, at2 = lbmod.load_board_for_render(
                         "bb", "bb97", 10, lb_dir, region="jp", cache=shared_min)
-                    shown2 = lbmod.format_fetch_time(clock[0] - age2)
+                    shown2 = lbmod.format_fetch_time(at2)
                     check("R4h 共享快照的“更新于”跨分钟仍指向同一抓取时刻",
-                          shown1 == shown2,
-                          f"age1={age1:.1f} age2={age2:.1f} shown={shown1}/{shown2}")
+                          shown1 == shown2 and at1 == at2,
+                          f"at1={at1:.1f} at2={at2:.1f} shown={shown1}/{shown2}")
                 finally:
                     lbmod.time.time = orig_time_mod
             finally:
@@ -2387,9 +2393,10 @@ async def run_section_s() -> None:
         t0 = datetime(2026, 11, 21, 23, 59, 30).timestamp()   # 本地 23:59:30
         t1 = datetime(2026, 11, 22, 0, 5, 30).timestamp()     # 本地次日 00:05:30
         clock = [t0]
-        # age = clock - t0 ⇒ fetched_at = clock - age = t0 恒定，时间文本恒为 11-21 23:59
+        # 第三个返回值现在是**绝对抓取时刻**：固定为 t0，时间文本恒为 11-21 23:59，
+        # 即便查询发生在次日 00:05（跨午夜）也应复用同一张图
         plug.load_board_for_render = lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
-            slim["regions"]["cn"], "【联合讨伐 S13】", clock[0] - t0)
+            slim["regions"]["cn"], "【联合讨伐 S13】", t0)
         orig_time_time = plug.time.time
         calls_before = len(render.calls)
         try:
@@ -3000,6 +3007,68 @@ async def run_section_e() -> None:
             check("E29d 单服失败短消息保持原样（不加区服标签）",
                   len(sent_msgs) == 1 and "（韩服）" not in sent_msgs[0],
                   str(sent_msgs))
+
+            # 18d 多服时国服也要标（漏标会让"国服失败"看起来像整次请求都挂了）
+            plug.load_board_for_render = (
+                lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                    (_ for _ in ()).throw(lbmod.BoardUnavailable("【联合讨伐 S13】 当期未开榜（上游尚未发布榜单数据）。"))
+                    if region in ("kr", "cn")
+                    else (_fake_region(region), _lb_seasons[prefix][2], 0.0)
+                )
+            )
+            sent_msgs.clear()
+            await p5.handle_leaderboard(
+                mode="bb", servers=["cn", "jp"], stream_id="e_label_cn",
+                group_id="g1", platform="qq")
+            check("E29e 多服时国服失败同样带区服标签",
+                  any("（国服）" in m for m in sent_msgs),
+                  str(sent_msgs))
+
+            # 18e 数据层文案自带区服名时不重复追加
+            plug.load_board_for_render = (
+                lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                    _ for _ in ()
+                ).throw(lbmod.BoardUnavailable(
+                    f"【联合讨伐 S13】 {plug.region_label(region)}暂无榜单数据。"))
+            )
+            sent_msgs.clear()
+            await p5.handle_leaderboard(
+                mode="bb", servers=["kr", "jp"], stream_id="e_label_dup",
+                group_id="g1", platform="qq")
+            check("E29f 文案已含区服名时不重复追加",
+                  len(sent_msgs) == 2
+                  and any("韩服暂无榜单数据。" in m and "（韩服）" not in m for m in sent_msgs)
+                  and any("日服暂无榜单数据。" in m and "（日服）" not in m for m in sent_msgs),
+                  str(sent_msgs))
+
+            # 18f 渲染失败的短提示在多服时同样带区服标签
+            p7, ctx7 = make_plugin()
+            await p7.on_load()
+            _stop_bg(p7)
+            ctx7.render = MockRender(fail=True)
+            sent_render: List[str] = []
+
+            async def cap_render_text(text, stream_id, **kwargs):
+                sent_render.append(text)
+                return True
+
+            ctx7.send.text = cap_render_text
+            plug.load_board_for_render = (
+                lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                    _fake_region(region), _lb_seasons[prefix][2], 0.0
+                )
+            )
+            try:
+                await p7.handle_leaderboard(
+                    mode="bb", servers=["cn", "jp"], stream_id="e_label_render",
+                    group_id="g1", platform="qq")
+                check("E29g 多服渲染失败短提示带区服标签",
+                      len(sent_render) == 2
+                      and any("（国服）" in m for m in sent_render)
+                      and any("（日服）" in m for m in sent_render),
+                      str(sent_render))
+            finally:
+                await p7.on_unload()
             ctx5.send.text = orig_text
 
             # 19. servers 非法值显式拒绝，不静默按国服处理

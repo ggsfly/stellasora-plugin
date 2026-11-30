@@ -144,7 +144,7 @@ class _LbBoardRequest:
     """
 
     pointer: Optional[Tuple[str, str]] = None
-    # 必须是可变容器：`load_board_for_render` 命中后往里写 sid/data/age，
+    # 必须是可变容器：`load_board_for_render` 命中后往里写 sid/outcome，
     # 后续区服直接读，避免 TTL=0 时逐区重下约 20MB
     snapshot: Dict[str, Any] = field(default_factory=dict)
 
@@ -2734,16 +2734,21 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     @staticmethod
     def _label_lb_notice(notice: str, region: str, multi: bool) -> str:
-        """多服查询时给通用失败短消息加区服标签。
+        """多服查询时给短消息加区服标签。
 
-        单服查询保持原样（用户只问了一个服，群里那条提示本来就是回答）；
-        多服时同一句通用文案会连发两三条，不标区服用户分不清哪条对应哪个服。
-        数据层文案已带【赛季】前缀，这里只在末尾追加"（日服）"。
+        单服查询保持原样（用户只问了一个服，群里那条提示本来就是回答）；多服时
+        同一句文案会连发两三条，用户分不清哪条对应哪个服，所以**每个服都标**——
+        包括国服：漏标会让"国服也失败了"看起来像整次请求都挂了。
+        数据层部分文案（如"韩服暂无榜单数据""上游未提供韩服数据"）已自带区服名，
+        此时不再追加，否则会出现"韩服暂无榜单数据（韩服）"。
         """
-        if not multi or region == DEFAULT_REGION:
+        if not multi:
+            return notice
+        label = region_label(region)
+        if label in notice:
             return notice
         # 数据层文案自带句末标点，先摘掉再接区服，避免"数据）。（韩服）"两个句号
-        return f"{notice.rstrip('。')}（{region_label(region)}）。"
+        return f"{notice.rstrip('。')}（{label}）。"
 
     async def _fetch_and_send_lb_board(
         self, mode: str, stream_id: str, region: str = DEFAULT_REGION,
@@ -2772,7 +2777,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         try:
             # 1. 指针 + 数据（同步网络/磁盘重活进线程池）；同一请求内只做一次
             prefix, sid = await request.resolve(resolve_current_board, mode, lb_dir, board_proxy)
-            region_data, header, age = await asyncio.to_thread(
+            region_data, header, fetched_at = await asyncio.to_thread(
                 load_board_for_render, prefix, sid, ttl, lb_dir,
                 proxy_url=board_proxy, region=region, cache=request.snapshot,
             )
@@ -2800,7 +2805,9 @@ class StellaSoraPlugin(MaiBotPlugin):
                 # 图上的"更新于"就得跟着更新，否则显示的是上一次的旧时刻。
                 # 区服必须入键：各区榜单的首尾条目与人数可能完全相同，指纹（内容哈希）
                 # 随之相同，但图上标题的区服徽标不同，只按内容复用会复用出别区的图。
-                fetched_at = time.time() - age
+                # 时间文本直接用数据层给的绝对抓取时刻，不再 time.time()-age 反推：
+                # 反推会把"取数到渲染之间"的耗时算进抓取时刻，多服时同一份快照
+                # 会被显示成不同的"更新于"。
                 time_text = format_fetch_time(fetched_at)
                 cache_key = (
                     f"{prefix}:{sid}:{region}:{time_text}:{board_fingerprint(region_data)}"
@@ -2832,12 +2839,13 @@ class StellaSoraPlugin(MaiBotPlugin):
                 ]
             else:
                 nodes = await asyncio.to_thread(
-                    render_text_board_nodes, region_data, header, age, region=region
+                    render_text_board_nodes, region_data, header, fetched_at, region=region
                 )
         except Exception as exc:
             self.ctx.logger.exception("排行榜渲染失败: %s", exc)
             failure = await self._send_lb_text(
-                "排行榜图片渲染失败，请稍后再试。", stream_id, "排行榜渲染提示"
+                self._label_lb_notice("排行榜图片渲染失败，请稍后再试。", region, multi),
+                stream_id, "排行榜渲染提示",
             )
             if failure is not None:
                 return _LbDelivery(
