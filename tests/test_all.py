@@ -4472,7 +4472,32 @@ async def section_embedding_switch_and_status(runtime: FakeRuntime) -> None:
                   in msg_stale
                   and "待重建）" in msg_stale,
                   msg_stale)
+
+            # W8p2 快照 schema 被写坏（字符串/列表/布尔/负数）：不得让整条诊断命令抛错
+            for bad_sv in ("坏值", [], True, -1):
+                p._gamekee_index = {
+                    "schema_version": bad_sv,
+                    "built_at": int(time.time()),
+                    "pages": {},
+                    "characters": [{"name": "艾蕾", "element": "water", "note": "", "image_urls": []}],
+                }
+                ctx.send.sent.clear()
+                try:
+                    r_bad = await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+                    msg_bad = ctx.send.sent[-1][1] if ctx.send.sent else ""
+                except Exception as exc:  # noqa: BLE001 - 用例本身就在断言不抛
+                    r_bad, msg_bad = None, f"{type(exc).__name__}: {exc}"
+                check(f"W8p2 损坏 schema({bad_sv!r}) 不抛错并标为损坏/缺失",
+                      r_bad == (True, "星塔旅人插件状态已发送", 2)
+                      and "schema=损坏/缺失" in msg_bad,
+                      msg_bad)
             p._gamekee_index = None
+
+            # W8p3 缺少发送目标：不得声称已发送
+            r_nostream = await p.handle_status(group_id="g1", platform="qq")
+            check("W8p3 无发送目标时如实返回失败（不假报已发送）",
+                  r_nostream[0] is False and "缺少发送目标" in r_nostream[1],
+                  str(r_nostream))
 
             # 4b) embedding_enabled=True + hybrid + 依赖与 faiss 就绪
             p.config.what.embedding_enabled = True

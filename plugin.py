@@ -2484,8 +2484,15 @@ class StellaSoraPlugin(MaiBotPlugin):
         else:
             ac_text = "off"
         gk_chars = len(self._gamekee_index.get("characters") or []) if self._gamekee_index else 0
-        # 索引自称的 schema 与代码期望的 schema 是两个值：前者随快照落盘，后者是常量
-        gk_sv = int(self._gamekee_index.get("schema_version") or 0) if self._gamekee_index else 0
+        # 索引自称的 schema 与代码期望的 schema 是两个值：前者随快照落盘，后者是常量。
+        # 快照里的 schema 字段可能被写坏（非整数/负数），这类值不做 int() 强转——
+        # 强转会在命令入口抛 TypeError/ValueError，把整条诊断命令一起打掉。
+        raw_sv = (self._gamekee_index or {}).get("schema_version")
+        gk_sv: Optional[int] = (
+            raw_sv
+            if isinstance(raw_sv, int) and not isinstance(raw_sv, bool) and raw_sv >= 0
+            else None
+        )
         gk_sv_expected = gamekee_index_schema_version()
         snapshot: Dict[str, Any] = {
             "config_version": cfg.plugin.config_version,
@@ -2516,14 +2523,16 @@ class StellaSoraPlugin(MaiBotPlugin):
             "component_state": self._what_component_state,
         }
         status_text = await asyncio.to_thread(self._collect_status_sync, snapshot)
-        if effective_stream_id:
-            try:
-                sent = await self.ctx.send.text(status_text, effective_stream_id)
-            except Exception as exc:
-                self.ctx.logger.exception("状态报告发送异常: %s", exc)
-                return False, f"星塔旅人插件状态发送失败: {exc}", 1
-            if not sent:
-                return False, "星塔旅人插件状态发送失败", 1
+        if not effective_stream_id:
+            # 没有可发送的目标：命令回执不能声称"已发送"，否则宿主日志与实际不符
+            return False, "星塔旅人插件状态缺少发送目标（stream_id）。", 1
+        try:
+            sent = await self.ctx.send.text(status_text, effective_stream_id)
+        except Exception as exc:
+            self.ctx.logger.exception("状态报告发送异常: %s", exc)
+            return False, f"星塔旅人插件状态发送失败: {exc}", 1
+        if not sent:
+            return False, "星塔旅人插件状态发送失败", 1
         return True, "星塔旅人插件状态已发送", 2
 
     @staticmethod
@@ -2582,12 +2591,16 @@ class StellaSoraPlugin(MaiBotPlugin):
             datetime.fromtimestamp(gk_ver, _CN_TZ).strftime("%m-%d %H:%M") if gk_ver > 0 else "未探查"
         )
         if snapshot["gk_loaded"]:
-            # 索引落盘的 schema 低于代码期望值时，下次探查必然触发重建——明示出来便于排查
-            gk_sv_tag = (
-                f"schema={snapshot['gk_sv']}"
-                if snapshot["gk_sv"] >= snapshot["gk_sv_expected"]
-                else f"schema={snapshot['gk_sv']}（期望 {snapshot['gk_sv_expected']}，待重建）"
-            )
+            # 索引落盘的 schema 缺失或被写坏时单独标注，不与"更旧待重建"混为一谈：
+            # 前者说明快照元数据已损坏，后者只是版本落后，处理方式不同。
+            sv = snapshot["gk_sv"]
+            expected_sv = snapshot["gk_sv_expected"]
+            if sv is None:
+                gk_sv_tag = f"schema=损坏/缺失（期望 {expected_sv}，建议重建）"
+            elif sv < expected_sv:
+                gk_sv_tag = f"schema={sv}（期望 {expected_sv}，待重建）"
+            else:
+                gk_sv_tag = f"schema={sv}"
             gk_idx_str = f"已加载（{snapshot['gk_chars']} 小节，{gk_sv_tag}，截至 {gk_ver_str}）"
         else:
             gk_idx_str = f"未加载（上次校验：{gk_ver_str}）"
