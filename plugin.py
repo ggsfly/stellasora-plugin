@@ -67,7 +67,6 @@ from bili_guides import (  # noqa: E402
 )
 from gamekee import (  # noqa: E402
     GameKeeError,
-    atomic_write as _atomic_write_gamekee,
     build_index as gamekee_build_index,
     download_image as gamekee_download_image,
     index_schema_version as gamekee_index_schema_version,
@@ -617,25 +616,27 @@ class StellaSoraPlugin(MaiBotPlugin):
             self.ctx.logger.warning("GameKee 状态文件读取失败（按空状态起步）: %s", exc)
         self._gamekee_state = {}
 
-    def _save_gamekee_state_sync(self) -> None:
-        """状态原子落盘同步体（仅供 to_thread 调用；OSError 上抛由调用方记日志）。"""
-        self._gamekee_state_path().parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_gamekee(
-            self._gamekee_state_path(),
-            json.dumps(self._gamekee_state, ensure_ascii=False, indent=2),
-        )
-
     def _save_gamekee_state_sync_commit(self, generation: int) -> None:
         """状态提交同步体：锁内核验代际 → 匹配才 rename 提交（与发布同款互斥）。"""
         with self._gamekee_commit_lock:
+            # 锁内先判代际：卸载/重载后旧批次不该再落盘，连临时文件都不必写。
+            if generation != self._gamekee_probe_generation:
+                return
             target = self._gamekee_state_path()
+            # 提交体自身保证父目录存在：首次探查时 data_dir/gamekee 尚未建立，
+            # 临时文件写不进去（调用方只在线程池里跑本函数）。
+            target.parent.mkdir(parents=True, exist_ok=True)
             staging = target.with_name(f".{target.stem}.gen{generation}.{time.time_ns()}.tmp")
             payload = json.dumps(self._gamekee_state, ensure_ascii=False, indent=2)
-            staging.write_text(payload, "utf-8")
-            if generation != self._gamekee_probe_generation:
+            try:
+                staging.write_text(payload, "utf-8")
+                if generation != self._gamekee_probe_generation:
+                    return
+                staging.replace(target)
+            finally:
+                # 无论写失败、代际过期还是 replace 失败，都不留半成品临时文件；
+                # 成功提交后 staging 已不存在，missing_ok 覆盖该路径。
                 staging.unlink(missing_ok=True)
-                return
-            staging.replace(target)
 
     async def _save_gamekee_state_async(self) -> None:
         """状态落盘（to_thread 提交体 + 代际核验内联）；OSError 上抛由调用方决定语义。"""
@@ -857,11 +858,15 @@ class StellaSoraPlugin(MaiBotPlugin):
         waiter = self._gamekee_probe_waiter
         return self._gamekee_waiter_phase == "boot" and waiter is not None and not waiter.done()
 
-    def _bump_probe_attempt(self) -> None:
-        """每次探查尝试后推进 last_probe_attempt（无论成败；落盘失败只丢时机不丢内存态）。"""
+    async def _bump_probe_attempt(self) -> None:
+        """每次探查尝试后推进 last_probe_attempt（无论成败；落盘失败只丢时机不丢内存态）。
+
+        在事件循环上只改内存快照，mkdir+写盘交给线程池——探查入口是热点协程，
+        同步文件 I/O 会占住 bot 主循环（V 节覆盖落盘失败与重试计时语义）。
+        """
         self._gamekee_state["last_probe_attempt"] = self._now()
         try:
-            self._save_gamekee_state_sync()
+            await self._save_gamekee_state_async()
         except OSError as exc:
             self.ctx.logger.warning("GameKee 状态写入失败: %s", exc)
 
@@ -941,7 +946,11 @@ class StellaSoraPlugin(MaiBotPlugin):
         """
         generation = self._gamekee_probe_generation
         try:
-            self._bump_probe_attempt()
+            await self._bump_probe_attempt()
+            # 起始落盘是一次 await：其间实例可能被卸载/重载，代际变了就不该再
+            # 发起六页网络探查（结果注定作废，白跑一轮上游请求）。
+            if generation != self._gamekee_probe_generation:
+                raise GameKeeProbeFailure("stale generation")
             proxy_url = None  # 代理解析在 net_common 内按环境处理（与榜单一致）
             known = {
                 element: int((self._gamekee_index or {}).get("pages", {}).get(element, {}).get("updated_at") or 0)
@@ -1155,6 +1164,12 @@ class StellaSoraPlugin(MaiBotPlugin):
         defs = tool_definitions if isinstance(tool_definitions, list) else []
         if not defs:
             return {"action": "continue"}
+        # 清单里没有本插件任何工具时直接放行：身份反查是全量 RPC，绝大多数轮次
+        # 与本插件无关，不该为此付一次往返。畸形项（取不出 name）按"可能有"处理，
+        # 仍走后续剔除——保守放行只浪费一次反查，保守剔除才是不出错的方向。
+        names = [self._tool_def_name(d) for d in defs]
+        if not any(n is None or n in _PLUGIN_TOOL_NAMES for n in names):
+            return {"action": "continue"}
         identity = self._session_identity_cache.get(session_id)
         platform = self._session_platform_cache.get(session_id)
         if identity is None or platform is None:
@@ -1175,6 +1190,23 @@ class StellaSoraPlugin(MaiBotPlugin):
             return self._strip_tool_definitions(defs, kwargs, session_id, names=frozenset({_WHAT_TOOL}))
         return {"action": "continue"}
 
+    @staticmethod
+    def _tool_def_name(definition: Any) -> Optional[str]:
+        """从工具定义取 function.name；取不出（非 dict / 字段类型异常）返回 None。
+
+        宿主标准 payload 恒为规范 dict，但 hook 链上其他处理器可能改过参数：
+        function 写成字符串、name 写成 list 等畸形值会在 `.get`/集合查找上抛
+        AttributeError/TypeError，而 hook 分发是 fail-open——一次异常就退回
+        未过滤的原始 schema。故提取收敛在这里，只认 dict function + str name。
+        """
+        if not isinstance(definition, dict):
+            return None
+        function = definition.get("function")
+        if not isinstance(function, dict):
+            return None
+        name = function.get("name")
+        return name if isinstance(name, str) else None
+
     def _strip_tool_definitions(
         self,
         defs: List[dict],
@@ -1185,10 +1217,9 @@ class StellaSoraPlugin(MaiBotPlugin):
     ) -> Dict[str, Any]:
         """从工具定义清单剔除指定插件工具并回填 modified_kwargs（整体替换语义）。"""
         targets = names if names is not None else _PLUGIN_TOOL_NAMES
-        kept = [
-            d for d in defs
-            if not isinstance(d, dict) or d.get("function", {}).get("name") not in targets
-        ]
+        # 只删名字命中目标清单的项；取不出名字的畸形项原样保留（无法判定归属，
+        # 也不该替宿主改动格式），后面合法项继续照常剔除。
+        kept = [d for d in defs if self._tool_def_name(d) not in targets]
         if len(kept) == len(defs):
             return {"action": "continue"}
         # modified_kwargs 为整体替换语义：session_id/tool_definitions 被形参声明吃掉，
@@ -1291,10 +1322,12 @@ class StellaSoraPlugin(MaiBotPlugin):
             group: List[str] = []
             for pos, src in enumerate(srcs, start=1):
                 try:
-                    data = await asyncio.to_thread(
-                        gamekee_download_image, src, cache_dir, prefer_webp
+                    # 下载与 base64 编码一起进线程池：单张 webp 约 200KB～1MB，
+                    # 编码留在事件循环上会随图数线性占住 bot 主循环。
+                    b64 = await asyncio.to_thread(
+                        _download_image_b64, src, cache_dir, prefer_webp
                     )
-                    group.append(base64.b64encode(data).decode("ascii"))
+                    group.append(b64)
                 except GameKeeError as exc:
                     # 单张失败只跳该图保其余（预期内失败不吞整节）
                     download_errors.append(f"{hit['name']} 第{pos}/{len(srcs)}张: {str(exc)[:120]}")
@@ -1336,12 +1369,14 @@ class StellaSoraPlugin(MaiBotPlugin):
             note_parts.append("来源：GameKee 星塔旅人 wiki（星塔攻略组）")
             segments.append({"type": "text", "content": "\n".join(note_parts)})
             nodes.append({"nickname": _FORWARD_NICKNAME, "segments": segments})
-        # 队伍码是页级公共段：命中角色/属性所在页各附一个文本节点（无码页不附）
+        # 队伍码是页级公共段：命中角色/属性所在页各附一个文本节点（无码页不附）。
+        # 同一属性页只构造一次节点：任务节点与计数都要用它，重复构造会白跑两遍解析。
+        code_pages = 0
         for element in dict.fromkeys(h["element"] for h in hits):
             node = self._team_code_node(index, element)
             if node is not None:
                 nodes.append(node)
-        code_pages = len({h["element"] for h in hits if self._team_code_node(index, h["element"]) is not None})
+                code_pages += 1
         return GuideResult(nodes=nodes, image_count=sent_total, code_pages=code_pages)
 
     def _bili_manifest(self) -> Dict[str, Any]:
@@ -1386,10 +1421,11 @@ class StellaSoraPlugin(MaiBotPlugin):
                 files = await asyncio.to_thread(bili_fetch_guide_images, opus_id, cache_root)
                 segments: List[dict] = []
                 for path in files:
-                    data = await asyncio.to_thread(path.read_bytes)
+                    # 读文件与 base64 编码一起进线程池（B 站原图数 MB，编码会占主循环）
+                    b64 = await asyncio.to_thread(_read_file_b64, path)
                     segments.append({
                         "type": "image",
-                        "content": base64.b64encode(data).decode("ascii"),
+                        "content": b64,
                         "filename": f"{role}_bili_p{path.stem}.webp",
                     })
             except (BiliGuideError, OSError) as exc:

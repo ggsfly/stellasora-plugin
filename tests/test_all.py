@@ -2291,6 +2291,34 @@ async def run_hook_gate() -> None:
     # T1 无本插件工具：原样 continue（不携带 modified_kwargs）
     r = await p._filter_planner_tools(**_hook_kwargs([_tool_def("other_tool")], "sess_t1"))
     check("T1 无本插件工具原样放行", r == {"action": "continue"})
+    # T1b 清单里没有本插件工具时零身份反查：身份缓存与平台缓存都不填，仍原样放行
+    cold = MockChat(streams=[{"session_id": "sess_t1b", "group_id": "g_t1b", "user_id": "u_t1b"}])
+    ctx.chat = cold
+    r1b = await p._filter_planner_tools(**_hook_kwargs([_tool_def("other_tool")], "sess_t1b"))
+    check("T1b 无本插件工具时不做身份反查（零 RPC）",
+          r1b == {"action": "continue"} and cold.calls == 0
+          and "sess_t1b" not in p._session_identity_cache,
+          f"calls={cold.calls} r={r1b}")
+
+    # T1c 畸形工具定义不得让 Hook 抛异常（fail-open 会让未过滤 schema 直接出站）：
+    # function 写成字符串/None、name 写成 list，都要按"取不出名字"处理并继续剔除合法项
+    p._session_identity_cache["sess_t1c"] = ("g_t1c", "u_t1c")
+    p._session_platform_cache["sess_t1c"] = "telegram"  # 非 QQ → 应剔除本插件工具
+    malformed = [
+        {"type": "function", "function": "oops"},
+        {"type": "function", "function": None},
+        {"type": "function", "function": {"name": ["x"]}},
+        {"type": "function"},
+        _tool_def("stellasora_how"),
+    ]
+    r1c = await p._filter_planner_tools(**_hook_kwargs(malformed, "sess_t1c"))
+    kept1c = [plug.StellaSoraPlugin._tool_def_name(d) for d in
+              r1c.get("modified_kwargs", {}).get("tool_definitions", [])]
+    check("T1c 畸形定义不抛异常且合法本插件工具照常剔除",
+          r1c.get("action") == "continue"
+          and "stellasora_how" not in kept1c
+          and len(kept1c) == 4,
+          f"kept={kept1c}")
 
     # T2 mode=off + QQ 平台：不过滤（预填身份+平台缓存，模拟 Hook 链路已反查）
     p._session_identity_cache["sess_t2"] = ("g_t2", "u_t2")
@@ -2382,6 +2410,8 @@ async def run_hook_gate() -> None:
     check("T8 工具组件仅剩 how 且 platforms=qq（lookup/what 已移除）",
           set(tool_plats) == {"stellasora_how"} and tool_plats["stellasora_how"] in ("qq", ["qq"]),
           f"tool_plats={tool_plats}")
+
+
 def _u_nodes_single(name: str, note: str, src: str) -> list:
     """单图小节（不含队伍码区——队伍码边界由 U5 独立小节覆盖）。"""
     return [
@@ -3453,12 +3483,12 @@ async def section_intent(runtime: FakeRuntime) -> None:
           crit_fields == ["stat.crit_dmg"] and crit_levels == [90]
           and atk_fields == ["stat.attack"] and atk_levels == [90],
           f"crit={crit_fields}/{crit_levels} atk={atk_fields}/{atk_levels}")
-    check("W3f 插件侧 Q8/队伍码判定已转发至 what_rag 共享函数",
+    check("W3f Q8/队伍码判定统一走 what_rag 共享实现",
           plug.StellaSoraPlugin._is_non_request_exclamation("翠煌之刃太难打了吧~")
           is what_rag.is_non_request_exclamation("翠煌之刃太难打了吧~")
-          and plug.StellaSoraPlugin._contains_team_code("队伍码：ABC")
-          is what_rag.contains_team_code("队伍码：ABC")
-          and not plug.StellaSoraPlugin._contains_team_code("优叶90级攻击"))
+          and what_rag.contains_team_code("A" * 36)
+          and not what_rag.contains_team_code("优叶90级攻击")
+          and what_rag.sanitize_content_text("第一行\n队伍码：ABC\n第三行") == "第一行\n第三行")
     await p.on_unload()
 
 
