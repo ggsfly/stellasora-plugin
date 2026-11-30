@@ -412,6 +412,39 @@ def resolve_current_board(
     return prefix, sid
 
 
+def _fetch_board_snapshot(
+    leaderboard_dir: Path,
+    sid: str,
+    ttl_minutes: int,
+    proxy_url: Optional[str],
+    header: str,
+) -> Dict[str, Any]:
+    """取一次榜单快照，返回可 memo 的结果字典（终态也 memo，避免同请求重复请求上游）。
+
+    返回两种形态：
+    - {"error": 用户可见文案}：指针缺失以外的一切终态失败，调用方直接抛出；
+    - {"data", "fetched_at", "stale"}：数据 + **绝对抓取时刻** + 本次是否降级。
+    fetched_at 是绝对时间而非 age：同一份快照被多个区服消费时，各服渲染出的
+    "更新于"必须指向同一个时刻，用 age 会在跨分钟时各自漂移。
+    """
+    ttl_seconds = max(0, int(ttl_minutes)) * 60
+    data, age = load_top(leaderboard_dir, sid)
+    if data is not None and age <= ttl_seconds:
+        return {"data": data, "fetched_at": time.time() - age, "stale": False}
+    slim, status = fetch_leaderboard_board(
+        leaderboard_dir, sid, proxy_url=proxy_url, force_update=True
+    )
+    if status == "ok" and slim is not None:
+        return {"data": slim, "fetched_at": time.time(), "stale": False}
+    if status == "not_found":
+        return {"error": f"{header} 当期未开榜（上游尚未发布榜单数据）。"}
+    if data is None:
+        return {"error": f"{header} 榜单拉取失败，请稍后再试。"}
+    # 拉取失败但有历史缓存：这份缓存可能本就缺某个分区，
+    # 此时不能断言"上游未提供"，只能报本次拉取失败。
+    return {"data": data, "fetched_at": time.time() - age, "stale": True}
+
+
 def load_board_for_render(
     prefix: str,
     sid: str,
@@ -449,33 +482,22 @@ def load_board_for_render(
     season_num = match.group(1) if match else "?"
     header = f"【{mode_cn} S{season_num}】"
 
-    if cache is not None and cache.get("sid") == sid and isinstance(cache.get("data"), dict):
-        data, age = cache["data"], float(cache.get("age") or 0.0)
-        stale_fetch_failed = bool(cache.get("fetch_failed"))
+    if cache is not None and cache.get("sid") == sid and "outcome" in cache:
+        # 同一请求内复用首次观测结果（含 404/拉取失败的终态），不再重复请求上游：
+        # 首服 404 后次服若重试，可能拿到"同一个 SID 突然有数据"的矛盾结果。
+        outcome = cache["outcome"]
     else:
-        ttl_seconds = max(0, int(ttl_minutes)) * 60
-        data, age = load_top(leaderboard_dir, sid)
-        fresh = data is not None and age <= ttl_seconds
-        stale_fetch_failed = False
-        if not fresh:
-            slim, status = fetch_leaderboard_board(
-                leaderboard_dir, sid, proxy_url=proxy_url, force_update=True
-            )
-            if status == "ok" and slim is not None:
-                data, age = slim, 0.0
-            elif status == "not_found":
-                raise BoardUnavailable(f"{header} 当期未开榜（上游尚未发布榜单数据）。")
-            elif data is None:
-                raise BoardUnavailable(f"{header} 榜单拉取失败，请稍后再试。")
-            else:
-                # 拉取失败但有历史缓存：这份缓存可能本就缺某个分区，
-                # 此时不能断言"上游未提供"，只能报本次拉取失败。
-                stale_fetch_failed = True
+        outcome = _fetch_board_snapshot(leaderboard_dir, sid, ttl_minutes, proxy_url, header)
         if cache is not None:
             cache["sid"] = sid
-            cache["data"] = data
-            cache["age"] = age
-            cache["fetch_failed"] = stale_fetch_failed
+            cache["outcome"] = outcome
+
+    if "error" in outcome:
+        raise BoardUnavailable(outcome["error"])
+    data, fetched_at, stale_fetch_failed = outcome["data"], outcome["fetched_at"], outcome["stale"]
+    # age 由绝对抓取时刻按当前时间推算：多服共用同一快照时，各服渲染得到的
+    # "更新于"必须指向同一个真实抓取时刻，不能因为渲染跨了分钟而各自漂移
+    age = max(0.0, time.time() - fetched_at)
 
     regions = (data or {}).get("regions")
     if not isinstance(regions, dict):

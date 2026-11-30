@@ -2509,10 +2509,11 @@ class StellaSoraPlugin(MaiBotPlugin):
         dup: List[str] = []
         failed: List[str] = []
         request = _LbBoardRequest()
+        multi = len(regions) > 1
         for region in regions:
             label = region_label(region)
             outcome = await self._deliver_lb_board(
-                board_mode, stream_id, region, shared=request)
+                board_mode, stream_id, region, shared=request, multi=multi)
             if not outcome.ok:
                 failed.append(f"{label}（{outcome.text}）")
             elif outcome.kind == "board":
@@ -2669,7 +2670,7 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     async def _deliver_lb_board(
         self, mode: str, stream_id: str, region: str = DEFAULT_REGION,
-        shared: Optional["_LbBoardRequest"] = None,
+        shared: Optional["_LbBoardRequest"] = None, multi: bool = False,
     ) -> _LbDelivery:
         """同一 (stream_id, mode, region) 的榜单投递：窗口内直接确认，在飞中等同一笔结果。
 
@@ -2691,7 +2692,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         joined = task is not None
         if task is None:
             task = asyncio.create_task(
-                self._run_lb_delivery(key, mode, stream_id, region, shared=shared))
+                self._run_lb_delivery(key, mode, stream_id, region, shared=shared, multi=multi))
             self._lb_inflight[key] = task
         outcome = await asyncio.shield(task)
         if joined and outcome.ok:
@@ -2702,12 +2703,12 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     async def _run_lb_delivery(
         self, key: Tuple[str, str, str], mode: str, stream_id: str, region: str,
-        shared: Optional["_LbBoardRequest"] = None,
+        shared: Optional["_LbBoardRequest"] = None, multi: bool = False,
     ) -> _LbDelivery:
         """投递任务体：成功确认后先写去重窗口，再摘除在飞态（等待者此后不会漏判）。"""
         try:
             outcome = await self._fetch_and_send_lb_board(
-                mode, stream_id, region, shared=shared)
+                mode, stream_id, region, shared=shared, multi=multi)
             if outcome.ok:
                 self._remember_lb_sent(key)
             return outcome
@@ -2731,9 +2732,23 @@ class StellaSoraPlugin(MaiBotPlugin):
             return "宿主返回未发送"
         return None
 
+    @staticmethod
+    def _label_lb_notice(notice: str, region: str, multi: bool) -> str:
+        """多服查询时给通用失败短消息加区服标签。
+
+        单服查询保持原样（用户只问了一个服，群里那条提示本来就是回答）；
+        多服时同一句通用文案会连发两三条，不标区服用户分不清哪条对应哪个服。
+        数据层文案已带【赛季】前缀，这里只在末尾追加"（日服）"。
+        """
+        if not multi or region == DEFAULT_REGION:
+            return notice
+        # 数据层文案自带句末标点，先摘掉再接区服，避免"数据）。（韩服）"两个句号
+        return f"{notice.rstrip('。')}（{region_label(region)}）。"
+
     async def _fetch_and_send_lb_board(
         self, mode: str, stream_id: str, region: str = DEFAULT_REGION,
         shared: Optional["_LbBoardRequest"] = None,
+        multi: bool = False,
     ) -> _LbDelivery:
         """取指定区服的数据 → 按 render_images 开关分流输出 → 发送，返回最终结果。
 
@@ -2765,7 +2780,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             self.ctx.logger.error("排行榜数据异常: %s", exc)
             return _LbDelivery(False, "星塔旅人排行榜数据异常，请稍后再试", 1, "error")
         except BoardUnavailable as exc:
-            notice = str(exc)
+            notice = self._label_lb_notice(str(exc), region, multi)
             self.ctx.logger.info("排行榜不可用: %s", notice)
             failure = await self._send_lb_text(notice, stream_id, "排行榜提示")
             if failure is not None:

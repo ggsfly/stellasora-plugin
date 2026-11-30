@@ -1826,7 +1826,7 @@ def run_section_r() -> None:
             lbmod.fetch_leaderboard_board = fake_board_ok
             cn3, _, age3 = lbmod.load_board_for_render("bb", "bb12", 10, lb_dir)
             check("R3 过期缓存触发重拉且数据新鲜",
-                  calls == [("bb12", True)] and age3 == 0.0, str(calls))
+                  calls == [("bb12", True)] and age3 < 5, f"calls={calls} age={age3}")
 
             # R4 拉取失败降级陈旧缓存
             def fake_board_err(d, sid, proxy_url=None, force_update=False):
@@ -1912,7 +1912,10 @@ def run_section_r() -> None:
                 except lbmod.BoardUnavailable as exc:
                     check("R4d 区服无条目时报“暂无榜单数据”", "台服暂无榜单数据" in str(exc), str(exc))
 
-                # R4e 陈旧缓存缺该区服 + 刷新失败：不得断言"上游未提供"，只能报拉取失败
+                # R4e 陈旧缓存缺该区服 + 刷新失败：不得断言"上游未提供"，只能报拉取失败。
+                # 必须先恢复真实 load_top，否则走的是"无缓存"分支，压根没读到这份陈旧缓存，
+                # 断言就成了假绿（R4b 起把它换成了恒返回 None 的桩来强制回源）。
+                lbmod.load_top = orig_load_top2
                 stale_dir = Path(tempfile.mkdtemp(prefix="stellasora_stale_"))
                 (stale_dir / "bb99_top.json").write_text(
                     json.dumps({"timestamp": int(time.time()) - 7200, "data": {
@@ -1927,13 +1930,64 @@ def run_section_r() -> None:
                 except lbmod.BoardUnavailable as exc:
                     check("R4e 陈旧缓存缺该区服且刷新失败报拉取失败",
                           "拉取失败" in str(exc) and "上游未提供" not in str(exc), str(exc))
-                # 对照：陈旧缓存里同区有有效数据时可降级复用（恢复真实 load_top 读盘）
-                lbmod.load_top = orig_load_top2
+                # 对照：陈旧缓存里同区有有效数据时可降级复用
                 data_stale, _, age_stale = lbmod.load_board_for_render(
                     "bb", "bb99", 10, stale_dir, region="cn")
                 check("R4f 陈旧缓存同区有效时降级复用（保留原抓取时间）",
                       data_stale["top"][0]["name"] == "旧" and age_stale > 7000,
                       f"age={age_stale}")
+
+                # R4g 同一请求内终态 memo：首服 404 后，次服不得因重试而"突然有数据"
+                lbmod.fetch_leaderboard_board = (
+                    lambda d, sid, proxy_url=None, force_update=False: (None, "not_found"))
+                lbmod.load_top = lambda d, sid: (None, float("inf"))
+                shared_req: dict = {}
+                first_err = ""
+                try:
+                    lbmod.load_board_for_render("bb", "bb98", 10, lb_dir, region="jp",
+                                                cache=shared_req)
+                except lbmod.BoardUnavailable as exc:
+                    first_err = str(exc)
+                # 上游"恢复"了：若真的重新请求就会返回数据，从而暴露重复请求
+                lbmod.fetch_leaderboard_board = (
+                    lambda d, sid, proxy_url=None, force_update=False: ({"regions": {
+                        "cn": {"total": 1, "last_refresh": "1",
+                               "top": [{"rank": 1, "id": "1", "name": "新", "score": 9}]}}}, "ok"))
+                second_err = ""
+                try:
+                    lbmod.load_board_for_render("bb", "bb98", 10, lb_dir, region="cn",
+                                                cache=shared_req)
+                except lbmod.BoardUnavailable as exc:
+                    second_err = str(exc)
+                check("R4g 同请求内 404 终态被记忆（次服不重复请求上游）",
+                      "当期未开榜" in first_err and second_err == first_err,
+                      f"first={first_err} second={second_err}")
+
+                # R4h 跨分钟：同一份共享快照被两个区服消费时，"更新于"必须指向同一时刻
+                lbmod.load_top = lambda d, sid: (None, float("inf"))
+                lbmod.fetch_leaderboard_board = (
+                    lambda d, sid, proxy_url=None, force_update=False: ({"regions": {
+                        k: {"total": 1, "last_refresh": "1",
+                            "top": [{"rank": 1, "id": "1", "name": k, "score": 9}]}
+                        for k in ("cn", "jp")}}, "ok"))
+                clock = [time.time()]
+                orig_time_mod = lbmod.time.time
+                lbmod.time.time = lambda: clock[0]
+                try:
+                    shared_min: dict = {}
+                    t_before = clock[0]
+                    _d1, _h, age1 = lbmod.load_board_for_render(
+                        "bb", "bb97", 10, lb_dir, region="cn", cache=shared_min)
+                    shown1 = lbmod.format_fetch_time(t_before - age1)
+                    clock[0] += 70  # 渲染第二页/第二区服跨了分钟
+                    _d2, _h2, age2 = lbmod.load_board_for_render(
+                        "bb", "bb97", 10, lb_dir, region="jp", cache=shared_min)
+                    shown2 = lbmod.format_fetch_time(clock[0] - age2)
+                    check("R4h 共享快照的“更新于”跨分钟仍指向同一抓取时刻",
+                          shown1 == shown2,
+                          f"age1={age1:.1f} age2={age2:.1f} shown={shown1}/{shown2}")
+                finally:
+                    lbmod.time.time = orig_time_mod
             finally:
                 lbmod.load_top = orig_load_top2
                 # 必须复原 board 抓取桩：R4 起本节把 fetch_leaderboard_board 换成了
@@ -2810,7 +2864,7 @@ async def run_section_e() -> None:
         await p4.on_load()
         _stop_bg(p4)
         orig_fetch = plug.StellaSoraPlugin._fetch_and_send_lb_board
-        plug.StellaSoraPlugin._fetch_and_send_lb_board = lambda self, m, s, r="cn", shared=None: _blocked_fetch(m, s)
+        plug.StellaSoraPlugin._fetch_and_send_lb_board = lambda self, m, s, r="cn", shared=None, multi=False: _blocked_fetch(m, s)
         try:
             waiter = asyncio.ensure_future(
                 p4._deliver_lb_board("bb", "e_real"))
@@ -2913,6 +2967,40 @@ async def run_section_e() -> None:
                   and "投递失败：韩服" in hard_fail.get("error", "")
                   and "已发送整榜：台服" in hard_fail.get("error", ""),
                   str(hard_fail))
+
+            # 18c 多服时用户可见的通用失败短消息必须带区服标签（单服保持原样）
+            sent_msgs: List[str] = []
+            orig_text = ctx5.send.text
+
+            async def capture_text(text, stream_id, **kwargs):
+                sent_msgs.append(text)
+                return await orig_text(text, stream_id, **kwargs)
+
+            ctx5.send.text = capture_text
+            plug.load_board_for_render = (
+                lambda prefix, sid, ttl, lb_dir, proxy_url=None, region="cn", cache=None: (
+                    (_ for _ in ()).throw(lbmod.BoardUnavailable("【联合讨伐 S13】 当期未开榜（上游尚未发布榜单数据）。"))
+                    if region in ("kr", "jp")
+                    else (_fake_region(region), _lb_seasons[prefix][2], 0.0)
+                )
+            )
+            sent_msgs.clear()
+            await p5.handle_leaderboard(
+                mode="bb", servers=["kr", "jp"], stream_id="e_label",
+                group_id="g1", platform="qq")
+            check("E29c 多服通用失败短消息带区服标签",
+                  len(sent_msgs) == 2
+                  and any("（韩服）" in m for m in sent_msgs)
+                  and any("（日服）" in m for m in sent_msgs),
+                  str(sent_msgs))
+            sent_msgs.clear()
+            await p5.handle_leaderboard(
+                mode="bb", servers=["kr"], stream_id="e_label_single",
+                group_id="g1", platform="qq")
+            check("E29d 单服失败短消息保持原样（不加区服标签）",
+                  len(sent_msgs) == 1 and "（韩服）" not in sent_msgs[0],
+                  str(sent_msgs))
+            ctx5.send.text = orig_text
 
             # 19. servers 非法值显式拒绝，不静默按国服处理
             load_probe = {"n": 0}
