@@ -21,6 +21,7 @@
 - **事件循环**：`on_load` 的建目录/读状态/捡索引快照收拢进 `_init_storage_sync()` 经 `to_thread` 执行；榜单目录改为纯路径拼接 `_lb_data_dir()`，`mkdir` 只发生在初始化与写盘线程；卸载时在线程池里清理 `what_rag`/`what_embed` 的运行时缓存。
 - **单次查询开库次数**：预检与查询各自在 `to_thread` 内开关只读连接，跨 `await` 只携带 `expected_generation` 做代际校验（切代即丢弃旧代 FAISS 命中并标 `generation_switched`），语义查询路径由 3 次开库降为 2 次。
 - **结构化检索输出优化（WHAT）**：修复查角色专武/秘纹或天赋效果时误附加「属于 traveler，不是秘纹」矛盾提示；补全旅人「秘纹特效」直查配套秘纹；秘纹主/辅位效果展示补齐技能名、分隔「激活条件」各音符等级并注明初始等级口径；个人档案字段读取中文标签（不再输出 `birthday`/`affiliation` 等英文键）；`资料截至` 统一转为东八区 `YYYY-MM-DD HH:MM`；确定性直查标注 `检索模式：structured` 并对单来源 URL 去重；CV 表未收录角色直接显式返回未收录，避免漏入全表片段。
+- **状态诊断修复**：`/st_status` 在 GameKee 索引已加载（远程主机常态）时把索引对象传给了无参的 `gamekee.index_schema_version()`，抛 `TypeError` 导致整条命令失败；改为读取索引自身落盘的 `schema_version`，并与代码期望值分开展示——旧索引会标为「schema=N（期望 M，待重建）」。
 - **测试**：`tests/test_what_runtime.py` 迁移到生产 v2 契约（`what_query.needs_semantic_search`/`query_text`、库侧租约 API、宿主环境复用与兼容范围断言、真实快照走 `what_rag._extract_fields_and_levels` + `what_query.run_query`）。
 
 ## [1.5.2] - 2026-11-23

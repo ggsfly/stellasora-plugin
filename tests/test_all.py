@@ -4406,6 +4406,44 @@ async def section_embedding_switch_and_status(runtime: FakeRuntime) -> None:
                   and "s3cr3t" not in msg_off and "admin" not in msg_off and "***@127.0.0.1:7890" in msg_off,
                   msg_off)
 
+            # 4a-2) GameKee 索引已加载：schema 取索引自身落盘值。
+            # 回归：85906c1 曾把索引对象传给无参的 index_schema_version()，
+            # 只要索引已加载（远程主机常态）就抛 TypeError 而整条命令失败。
+            p._gamekee_index = {
+                "schema_version": plug.gamekee_index_schema_version(),
+                "built_at": int(time.time()),
+                "pages": {},
+                "characters": [
+                    {"name": "艾蕾", "element": "water", "note": "", "image_urls": []},
+                    {"name": "薇洛（盛夏）", "element": "water", "note": "", "image_urls": []},
+                ],
+            }
+            ctx.send.sent.clear()
+            r_loaded = await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+            msg_loaded = ctx.send.sent[-1][1] if ctx.send.sent else ""
+            check("W8o /st_status 索引已加载时不抛错并报出小节数与 schema",
+                  r_loaded == (True, "星塔旅人插件状态已发送", 2)
+                  and f"已加载（2 小节，schema={plug.gamekee_index_schema_version()}，"
+                  in msg_loaded,
+                  msg_loaded)
+
+            p._gamekee_index = {
+                "schema_version": 1,
+                "built_at": int(time.time()),
+                "pages": {},
+                "characters": [{"name": "艾蕾", "element": "water", "note": "", "image_urls": []}],
+            }
+            ctx.send.sent.clear()
+            r_stale = await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
+            msg_stale = ctx.send.sent[-1][1] if ctx.send.sent else ""
+            check("W8p /st_status 明示旧索引 schema 低于期望值（待重建）",
+                  r_stale[0] is True
+                  and "已加载（1 小节，schema=1（期望 "
+                  in msg_stale
+                  and "待重建）" in msg_stale,
+                  msg_stale)
+            p._gamekee_index = None
+
             # 4b) embedding_enabled=True + hybrid + 依赖与 faiss 就绪
             p.config.what.embedding_enabled = True
             p._what_last_rag_status = None

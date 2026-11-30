@@ -2448,7 +2448,9 @@ class StellaSoraPlugin(MaiBotPlugin):
         else:
             ac_text = "off"
         gk_chars = len(self._gamekee_index.get("characters") or []) if self._gamekee_index else 0
-        gk_sv = gamekee_index_schema_version(self._gamekee_index) if self._gamekee_index else 0
+        # 索引自称的 schema 与代码期望的 schema 是两个值：前者随快照落盘，后者是常量
+        gk_sv = int(self._gamekee_index.get("schema_version") or 0) if self._gamekee_index else 0
+        gk_sv_expected = gamekee_index_schema_version()
         snapshot: Dict[str, Any] = {
             "config_version": cfg.plugin.config_version,
             "ac_text": ac_text,
@@ -2468,6 +2470,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             "gk_loaded": self._gamekee_index is not None,
             "gk_chars": gk_chars,
             "gk_sv": gk_sv,
+            "gk_sv_expected": gk_sv_expected,
             "gk_state": dict(self._gamekee_state),
             "gk_probe_running": self._gamekee_probe_task is not None and not self._gamekee_probe_task.done(),
             "routes_busy": self._update_task is not None and not self._update_task.done(),
@@ -2542,11 +2545,16 @@ class StellaSoraPlugin(MaiBotPlugin):
         gk_ver_str = (
             datetime.fromtimestamp(gk_ver, _CN_TZ).strftime("%m-%d %H:%M") if gk_ver > 0 else "未探查"
         )
-        gk_idx_str = (
-            f"已加载（{snapshot['gk_chars']} 小节，schema={snapshot['gk_sv']}，截至 {gk_ver_str}）"
-            if snapshot["gk_loaded"]
-            else f"未加载（上次校验：{gk_ver_str}）"
-        )
+        if snapshot["gk_loaded"]:
+            # 索引落盘的 schema 低于代码期望值时，下次探查必然触发重建——明示出来便于排查
+            gk_sv_tag = (
+                f"schema={snapshot['gk_sv']}"
+                if snapshot["gk_sv"] >= snapshot["gk_sv_expected"]
+                else f"schema={snapshot['gk_sv']}（期望 {snapshot['gk_sv_expected']}，待重建）"
+            )
+            gk_idx_str = f"已加载（{snapshot['gk_chars']} 小节，{gk_sv_tag}，截至 {gk_ver_str}）"
+        else:
+            gk_idx_str = f"未加载（上次校验：{gk_ver_str}）"
         if not snapshot["gamekee_enabled"]:
             gk_probe_str = "已停用（bili 单源）"
         else:
