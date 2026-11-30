@@ -16,7 +16,7 @@
   },
   "changelog": "CHANGELOG.md",
   "host_application": {
-    "min_version": "1.4.8",
+    "min_version": "1.4.4",
     "max_version": "1.4.99"
   },
   "sdk": {
