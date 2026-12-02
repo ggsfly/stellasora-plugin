@@ -497,22 +497,6 @@ def resonance_active(gate: str, note_levels: Dict[str, int]) -> Optional[bool]:
     return all(note_levels[name] >= level for name, level in required)
 
 
-def highest_active_secondary(
-    rows: Sequence[sqlite3.Row], note_levels: Dict[str, int]
-) -> Optional[int]:
-    """给出全部相关音符等级时，取满足全部门槛的最高档；都不满足返回 None（未激活）。"""
-    satisfied: List[int] = []
-    for row in rows:
-        gate = gate_text(_row_extra(row))
-        if not gate:
-            continue
-        active = resonance_active(gate, note_levels)
-        level = qualifier_level(row["qualifier"])
-        if active and level is not None:
-            satisfied.append(level)
-    return max(satisfied) if satisfied else None
-
-
 def parse_qualifier(qualifier: str) -> Dict[str, str]:
     """`potential:主控/流派/名;level:10` → `{'potential': ..., 'level': '10'}`。"""
     parts: Dict[str, str] = {}

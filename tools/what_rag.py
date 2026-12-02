@@ -2266,15 +2266,6 @@ def _query_structured_on_entities(
     )
 
 
-def _available_levels(conn: sqlite3.Connection, entity_id: int) -> List[int]:
-    out = set()
-    for r in conn.execute("SELECT DISTINCT qualifier FROM fact WHERE entity_id=? AND qualifier LIKE 'level:%'", (entity_id,)):
-        s = r["qualifier"].split(":", 1)[1]
-        if s.isdigit():
-            out.add(int(s))
-    return sorted(out)
-
-
 def _query_collection_entity(
     conn: sqlite3.Connection,
     ent: Dict[str, Any],

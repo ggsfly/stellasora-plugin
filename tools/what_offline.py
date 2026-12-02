@@ -235,13 +235,16 @@ def _extra_detail_files(detail_dir: Path, targets: Set[int]) -> List[int]:
 # ---------------------------------------------------------------- xtlrwiki 快照
 
 
-def parse_wiki_snapshot(snapshot: Path) -> Tuple[List[Any], Dict[str, Any]]:
+def parse_wiki_snapshot(
+    snapshot: Path,
+) -> Tuple[List[what_parse.ParsedWikiPage], Dict[str, Any]]:
     """按清单对账后解析 xtlrwiki 三族快照（离线，零网络）。
 
-    与 `what_db.load_wiki_pages_from_snapshot` 的分工：那边是给接线用的一行入口，
-    逐页解析、坏 JSON 记页级状态；这里负责**发布前的整批裁决**——先把清单自身的
-    口径核对干净（页数、命名空间、撤页明细），再把任何非 `ok` 的页当作阻断项，
-    因此调用方拿到 `blocking=False` 就说明这一批可以整批入库。
+    与 `what_db.load_wiki_snapshot` 的分工：那边一趟读出正文（缺文件/字节不符进
+    `body_issues`，坏 JSON 记页级状态）并给出共用的对账事实；这里负责**发布前的整批
+    裁决**——把共用事实（页数、命名空间、页级状态）与离线独有的逐族声明计数、撤页
+    计数一起映射成结构化 `manifest_errors`，任何一条都是阻断项，因此调用方拿到
+    `blocking=False` 就说明这一批可以整批入库。
 
     清单口径（P1 契约）：`namespaces[].removed` 是撤页明细数组，`totals.removed`
     是撤页计数，两者同名不同型，不能互相顶替。
@@ -263,49 +266,60 @@ def parse_wiki_snapshot(snapshot: Path) -> Tuple[List[Any], Dict[str, Any]]:
         return [], empty_report
 
     try:
-        pages = what_db.load_wiki_pages_from_snapshot(snapshot)
+        loaded = what_db.load_wiki_snapshot(snapshot)
     except Exception as exc:  # 清单结构坏了：整轮不发布，但要留下可读原因
         manifest_errors.append(
             {"code": "wiki_manifest_invalid", "detail": f"{type(exc).__name__}: {exc}"}
         )
         return [], empty_report
 
-    manifest = json.loads((snapshot / WIKI_MANIFEST_NAME).read_text(encoding="utf-8"))
-    declared = manifest.get("totals") or {}
-    ns_rows = manifest.get("namespaces") or []
+    facts = what_db.audit_wiki_snapshot(loaded, expected_namespaces=WIKI_SOURCE_NAMESPACES)
+    meta = loaded.snapshot
+    pages = loaded.pages
+    declared = meta.totals
+    ns_rows = meta.namespaces
+
+    # 0) 缺正文/字节不符与坏 JSON 分开报：别让「正文没了」看起来像解析问题
+    if loaded.body_issues:
+        manifest_errors.append(
+            {
+                "code": "wiki_page_missing",
+                "count": len(loaded.body_issues),
+                "items": [
+                    {"ns": issue.ns, "pageid": issue.pageid, "detail": issue.detail}
+                    for issue in loaded.body_issues[:20]
+                ],
+            }
+        )
 
     # 1) 三族必须齐全：只有一族也要建库就等于是「缩水清单」，宁可判失败
-    by_ns: Dict[int, int] = {}
-    for page in pages:
-        by_ns[page.namespace] = by_ns.get(page.namespace, 0) + 1
-    unexpected_ns = sorted(set(by_ns) - set(WIKI_SOURCE_NAMESPACES))
-    if unexpected_ns:
-        manifest_errors.append({"code": "wiki_unexpected_namespace", "namespaces": unexpected_ns})
-    missing_ns = sorted(set(WIKI_SOURCE_NAMESPACES) - set(by_ns))
-    if missing_ns:
-        manifest_errors.append({"code": "wiki_namespace_missing", "namespaces": missing_ns})
+    if facts.unexpected_namespaces:
+        manifest_errors.append(
+            {"code": "wiki_unexpected_namespace", "namespaces": facts.unexpected_namespaces}
+        )
+    if facts.missing_namespaces:
+        manifest_errors.append(
+            {"code": "wiki_namespace_missing", "namespaces": facts.missing_namespaces}
+        )
 
     # 2) 清单声明的页数与实际解析页数必须一致
-    declared_pages = declared.get("pages")
-    if isinstance(declared_pages, int) and declared_pages != len(pages):
+    if facts.page_count_mismatch:
         manifest_errors.append(
             {
                 "code": "wiki_page_count_mismatch",
-                "declared": declared_pages,
+                "declared": facts.declared_pages,
                 "parsed": len(pages),
             }
         )
 
     # 3) 逐族核对声明条数；removed 明细只作报告，不影响是否发布
-    removed_items = [
-        item for row in ns_rows if isinstance(row, dict) for item in (row.get("removed") or [])
-    ]
+    removed_items = facts.removed
     for row in ns_rows:
         if not isinstance(row, dict):
             continue
         ns = row.get("ns")
         count = row.get("count")
-        actual = by_ns.get(int(ns), 0) if isinstance(ns, int) else 0
+        actual = facts.namespace_counts.get(int(ns), 0) if isinstance(ns, int) else 0
         if isinstance(count, int) and count != actual:
             manifest_errors.append(
                 {"code": "wiki_namespace_count_mismatch", "ns": ns, "declared": count, "parsed": actual}
@@ -320,34 +334,33 @@ def parse_wiki_snapshot(snapshot: Path) -> Tuple[List[Any], Dict[str, Any]]:
             }
         )
 
-    # 4) 页级状态：任何非 ok 都是阻断项（缺页/坏 JSON/未知结构/撤页残留）
-    status_counts: Dict[str, int] = {}
-    not_ok: List[Dict[str, Any]] = []
-    for page in pages:
-        status_counts[page.status] = status_counts.get(page.status, 0) + 1
-        if page.status != what_parse.STATUS_OK:
-            not_ok.append(
-                {
-                    "ns": page.namespace,
-                    "pageid": page.pageid,
-                    "title": page.title,
-                    "status": page.status,
-                    "notes": [n.code for n in page.notes][:6],
-                }
-            )
-    if not_ok:
+    # 4) 页级状态：任何非 ok 都是阻断项（坏 JSON/未知结构/撤页残留）
+    if facts.not_ok:
         manifest_errors.append(
-            {"code": "wiki_page_not_ok", "count": len(not_ok), "items": not_ok[:20]}
+            {
+                "code": "wiki_page_not_ok",
+                "count": len(facts.not_ok),
+                "items": [
+                    {
+                        "ns": page.namespace,
+                        "pageid": page.pageid,
+                        "title": page.title,
+                        "status": page.status,
+                        "notes": [note.code for note in page.notes][:6],
+                    }
+                    for page in facts.not_ok[:20]
+                ],
+            }
         )
 
     report = {
         "snapshot": str(snapshot),
-        "generated_at": manifest.get("generated_at"),
+        "generated_at": meta.generated_at,
         "pages": len(pages),
-        "namespaces": {str(ns): n for ns, n in sorted(by_ns.items())},
-        "status_counts": status_counts,
+        "namespaces": {str(ns): n for ns, n in sorted(facts.namespace_counts.items())},
+        "status_counts": facts.status_counts,
         "removed": removed_items,
-        "anomalies": manifest.get("anomalies") or [],
+        "anomalies": meta.anomalies,
         "manifest_errors": manifest_errors,
         "blocking": bool(manifest_errors),
     }

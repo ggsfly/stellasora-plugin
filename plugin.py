@@ -2327,10 +2327,10 @@ class StellaSoraPlugin(MaiBotPlugin):
                 error_code="cancelled",
             )
 
-        library = what_library.WhatLibrary(self._what_root())
+        library: Optional[what_library.WhatLibrary] = None
         acquired = False
         try:
-            acquired = await asyncio.to_thread(library.acquire_write_lease)
+            library, acquired = await asyncio.to_thread(self._what_acquire_lease_sync)
             if not acquired:
                 return what_library.RefreshResult(
                     status=what_library.STATUS_FAILED,
@@ -2402,6 +2402,18 @@ class StellaSoraPlugin(MaiBotPlugin):
         finally:
             if acquired:
                 library.release_write_lease()
+
+    def _what_acquire_lease_sync(self) -> Tuple[Any, bool]:
+        """构造资料库并取写租约：整段在租约 worker 线程里执行。
+
+        `WhatLibrary` 构造会同步探测快照清单（`manifest.is_file()`）；把它和
+        `acquire_write_lease` 放进同一个 worker，主循环既不做文件探测，也不改变
+        「acquired 为真才在 finally 释放」的取消/释放时序。
+        """
+        import what_library
+
+        library = what_library.WhatLibrary(self._what_root())
+        return library, library.acquire_write_lease()
 
     def _what_progress_sink(self, payload: Dict[str, Any]) -> None:
         """worker 线程的进度回调：只留最新一份（不得在此 await 或做 IO）。"""

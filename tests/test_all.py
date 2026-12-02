@@ -4095,6 +4095,7 @@ class FakeRuntime:
         self.query_calls: List[Dict[str, Any]] = []
         self.query_threads: List[str] = []
         self.open_threads: List[str] = []
+        self.construct_threads: List[str] = []
         self.needs_vec_impl = None  # (query, kwargs) -> (report|None, need_vec)
         self.query_text_impl = None  # (query, kwargs) -> FakeReport
         self.lease_impl = None  # 可选：acquire_write_lease 的返回值
@@ -4134,6 +4135,8 @@ class FakeRuntime:
         class WhatLibrary:
             def __init__(self, root: Path) -> None:
                 self.root = Path(root)
+                # 构造期会同步探测快照清单：记录线程，供 W5c 断言不在 MainThread 上
+                runtime.construct_threads.append(threading.current_thread().name)
 
             @contextlib.contextmanager
             def open_current(self):
@@ -4830,6 +4833,20 @@ async def section_offload(runtime: FakeRuntime) -> None:
           runtime.preflight_threads == runtime.query_threads
           or (runtime.preflight_threads and runtime.query_threads),
           f"preflight={runtime.preflight_threads} query={runtime.query_threads}")
+
+    # W5c 构造线程：WhatLibrary 的构造（同步探测快照清单）也不得发生在主循环上
+    runtime.construct_threads.clear()
+    runtime.lease_impl = lambda: False  # 拒绝租约：只观察构造线程，不推进建库
+    try:
+        stub_report = await p._run_what_update_pipeline(threading.Event())
+    finally:
+        runtime.lease_impl = None
+    check("W5c WhatLibrary 构造在租约 worker 线程内完成（主循环不做同步文件探测）",
+          stub_report.status == "failed" and stub_report.error_code == "refresh_in_progress"
+          and len(runtime.construct_threads) == 1
+          and runtime.construct_threads[0] != "MainThread"
+          and not runtime.library_state["refresh_calls"],
+          f"construct={runtime.construct_threads} code={stub_report.error_code}")
     await p.on_unload()
 
 

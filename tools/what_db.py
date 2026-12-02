@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import hashlib
 import json
@@ -28,6 +29,7 @@ import what_cards
 
 if TYPE_CHECKING:
     from what_parse import ParsedArticle, ParsedWikiPage
+    import what_wiki_collect
 
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 SEP = "\u0001"
@@ -1847,70 +1849,101 @@ def _ingest_wiki_pages(
         raise IdentityAmbiguityError(ambiguities)
 
 
-def load_wiki_pages_from_snapshot(root: Any) -> List["ParsedWikiPage"]:
-    """从 P1 快照目录读出三族页面并解析（离线，零网络）。
+@dataclass
+class WikiBodyIssue:
+    """清单登记了、但正文读不出来的页（缺文件 / 字节数与哈希不符）：阻断项。"""
 
-    给 `what_offline.py` / `what_library.py` 的一行接线入口：拿到 `wiki_pages` 后直接
-    传给 `build_from_articles`。解析状态（`ok` / `partial_parse` / `bad_json` …）原样
-    写进 `article.availability`，调用方据 `stats.status_counts` 决定是否发布。
+    ns: int
+    pageid: int
+    body_path: str
+    detail: str
 
-    逐页读正文而不走 `verify=True` 的全量校验：哈希与长度仍按清单核对，但**坏 JSON
-    记成该页自己的 `bad_json` 状态**而不是让整轮建库失败（计划 §7 阶段 1 的纪律）。
+
+@dataclass
+class WikiSnapshotLoad:
+    """一趟读出的三族快照：已加载清单、按清单顺序解析的页与正文问题。"""
+
+    snapshot: "what_wiki_collect.Snapshot"
+    pages: List["ParsedWikiPage"]
+    body_issues: List[WikiBodyIssue]
+
+
+@dataclass
+class WikiSnapshotFacts:
+    """快照的共用对账事实：三族页数、页级状态与撤页明细。
+
+    在线（`what_library`）与离线（`what_offline`）都从这同一份事实出发，各自映射成
+    `_Stop` 或结构化报告；逐族声明计数、撤页计数这类离线独有的对账留在离线侧，不上线。
     """
-    from pathlib import Path as _Path
 
-    import what_wiki_collect
+    expected_namespaces: Tuple[int, ...]
+    namespace_counts: Dict[int, int]
+    unexpected_namespaces: List[int]
+    missing_namespaces: List[int]
+    declared_pages: Optional[int]
+    page_count_mismatch: bool
+    status_counts: Dict[str, int]
+    not_ok: List["ParsedWikiPage"]
+    removed: List[Dict[str, Any]]
+
+
+def _wiki_unreadable_page(record: "what_wiki_collect.PageRecord", detail: str) -> "ParsedWikiPage":
+    """正文读不出来（缺文件 / 字节不符 / 坏 JSON）的占位页：状态记 `bad_json`，详情进 notes。"""
     import what_parse
 
-    snapshot_root = _Path(root)
-    snapshot = what_wiki_collect.load_snapshot(snapshot_root, verify=False)
+    page = what_parse.ParsedWikiPage(
+        namespace=record.ns,
+        pageid=record.pageid,
+        title=record.title,
+        game_id="",
+        name="",
+        kind="",
+        schema="",
+        status=what_parse.STATUS_BAD_JSON,
+        source_url="",
+        raw_sha256=record.body_sha256,
+        raw_json="",
+        revid=record.revid,
+        rev_timestamp=record.rev_timestamp,
+    )
+    page.notes.append(what_parse.Note("bad_json", "", detail))
+    return page
+
+
+def load_wiki_snapshot(root: Path) -> WikiSnapshotLoad:
+    """一趟读出 xtlrwiki 三族快照：清单、逐页正文与页级解析状态。
+
+    正文只读一遍：长度/哈希核对与 JSON 解析在同一次读取里完成（不再先做全量预扫）。
+    缺文件或与清单对不上的页进 `body_issues`（阻断项，但不在读页阶段抛出：在线报
+    `wiki_page_missing`、离线写结构化报告）；字节合法而 JSON 坏（或结构不合格）的页
+    留在 `pages` 里、各自带页级状态，由调用方据 `status` 裁决。
+    """
+    import what_parse
+    import what_wiki_collect
+
+    snapshot = what_wiki_collect.load_snapshot(root, verify=False)
     pages: List["ParsedWikiPage"] = []
+    body_issues: List[WikiBodyIssue] = []
     for record in snapshot.pages:
-        data = snapshot.read_bytes(record)
+        try:
+            data = snapshot.read_bytes(record)
+        except what_wiki_collect.SnapshotError as exc:
+            body_issues.append(
+                WikiBodyIssue(record.ns, record.pageid, record.body_path, str(exc))
+            )
+            pages.append(_wiki_unreadable_page(record, f"快照正文缺失: {record.body_path}"))
+            continue
         if len(data) != record.body_bytes or hashlib.sha256(data).hexdigest() != record.body_sha256:
-            # 清单与正文对不上是阻断项，但保留在页级状态里，交给调用方裁决
-            page = what_parse.ParsedWikiPage(
-                namespace=record.ns,
-                pageid=record.pageid,
-                title=record.title,
-                game_id="",
-                name="",
-                kind="",
-                schema="",
-                status=what_parse.STATUS_BAD_JSON,
-                source_url="",
-                raw_sha256=record.body_sha256,
-                raw_json="",
-                revid=record.revid,
-                rev_timestamp=record.rev_timestamp,
+            body_issues.append(
+                WikiBodyIssue(record.ns, record.pageid, record.body_path, "字节数与哈希不符")
             )
-            page.notes.append(
-                what_parse.Note("bad_json", "", f"快照正文与清单不符: {record.body_path}")
-            )
-            pages.append(page)
+            pages.append(_wiki_unreadable_page(record, f"快照正文与清单不符: {record.body_path}"))
             continue
         try:
-            doc = json.loads(data.decode("utf-8"))
+            text = data.decode("utf-8")
+            doc = json.loads(text)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            page = what_parse.ParsedWikiPage(
-                namespace=record.ns,
-                pageid=record.pageid,
-                title=record.title,
-                game_id="",
-                name="",
-                kind="",
-                schema="",
-                status=what_parse.STATUS_BAD_JSON,
-                source_url="",
-                raw_sha256=record.body_sha256,
-                raw_json="",
-                revid=record.revid,
-                rev_timestamp=record.rev_timestamp,
-            )
-            page.notes.append(
-                what_parse.Note("bad_json", "", f"{type(exc).__name__}: {record.body_path}")
-            )
-            pages.append(page)
+            pages.append(_wiki_unreadable_page(record, f"{type(exc).__name__}: {record.body_path}"))
             continue
         pages.append(
             what_parse.parse_wiki_page(
@@ -1920,10 +1953,70 @@ def load_wiki_pages_from_snapshot(root: Any) -> List["ParsedWikiPage"]:
                 title=record.title,
                 revid=record.revid,
                 rev_timestamp=record.rev_timestamp,
-                raw_json=data.decode("utf-8"),
+                raw_json=text,
             )
         )
-    return pages
+    return WikiSnapshotLoad(snapshot=snapshot, pages=pages, body_issues=body_issues)
+
+
+def load_wiki_pages_from_snapshot(root: Path) -> List["ParsedWikiPage"]:
+    """从 P1 快照目录读出三族页面并解析（离线，零网络）。
+
+    给离线复跑与接线的一行入口：拿到 `wiki_pages` 后直接传给 `build_from_articles`。
+    解析状态（`ok` / `partial_parse` / `bad_json` …）原样写进 `article.availability`，
+    调用方据 `stats.status_counts` 决定是否发布。
+
+    逐页读正文而不走 `verify=True` 的全量校验：哈希与长度仍按清单核对，但**坏 JSON
+    记成该页自己的 `bad_json` 状态**而不是让整轮建库失败（计划 §7 阶段 1 的纪律）。
+    缺文件/字节不符同样按 `bad_json` 占位，所以本入口不会静默丢页；需要把「缺正文」
+    与「坏 JSON」分开裁决时用 `load_wiki_snapshot` 的 `body_issues`。
+    """
+    return load_wiki_snapshot(root).pages
+
+
+def audit_wiki_snapshot(
+    load: WikiSnapshotLoad,
+    *,
+    expected_namespaces: Optional[Sequence[int]] = None,
+) -> WikiSnapshotFacts:
+    """统计一份已加载快照的三族页数、页级状态与撤页明细。
+
+    只产出共用事实，不裁决发布：调用方按自己的失败模型映射（在线 `_Stop`、离线
+    结构化报告）。逐族声明计数与撤页计数对账是离线独有的校验，不在本函数里做。
+    """
+    import what_parse
+
+    expected = (
+        tuple(expected_namespaces)
+        if expected_namespaces is not None
+        else (what_parse.WIKI_NS_TRAVELER, what_parse.WIKI_NS_SIGIL, what_parse.WIKI_NS_ITEM)
+    )
+    namespace_counts: Dict[int, int] = {}
+    status_counts: Dict[str, int] = {}
+    not_ok: List["ParsedWikiPage"] = []
+    for page in load.pages:
+        namespace_counts[page.namespace] = namespace_counts.get(page.namespace, 0) + 1
+        status_counts[page.status] = status_counts.get(page.status, 0) + 1
+        if page.status != what_parse.STATUS_OK:
+            not_ok.append(page)
+    declared_pages = load.snapshot.totals.get("pages")
+    removed = [
+        item
+        for row in load.snapshot.namespaces
+        if isinstance(row, dict)
+        for item in (row.get("removed") or [])
+    ]
+    return WikiSnapshotFacts(
+        expected_namespaces=expected,
+        namespace_counts=namespace_counts,
+        unexpected_namespaces=sorted(set(namespace_counts) - set(expected)),
+        missing_namespaces=sorted(set(expected) - set(namespace_counts)),
+        declared_pages=declared_pages if isinstance(declared_pages, int) else None,
+        page_count_mismatch=isinstance(declared_pages, int) and declared_pages != len(load.pages),
+        status_counts=status_counts,
+        not_ok=not_ok,
+        removed=removed,
+    )
 
 
 def _ensure_wiki_entity(

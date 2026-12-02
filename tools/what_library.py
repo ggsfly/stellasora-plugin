@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import email.utils
 import gzip
 import hashlib
@@ -2102,12 +2102,16 @@ class WhatLibrary:
             }
         )
 
-    def load_wiki_pages(self) -> Tuple[List[Any], Dict[str, Any]]:
+    def load_wiki_pages(self) -> Tuple[List[what_parse.ParsedWikiPage], Dict[str, Any]]:
         """读本地 xtlrwiki 快照并把整批状态裁决到可发布/不可发布。
 
         返回 `(pages, info)`。`pages` 只有在**整批**都干净时才是完整的；任何一项不合格
         都抛 `_Stop`，调用方因此不会拿半份 wiki 数据去建代。这里只读本地文件，零网络：
         采集已在阶段 A 开头由 `_collect_wiki_snapshot` 完成（`what_wiki_collect`）。
+
+        正文只读一遍：缺文件/字节不符由 `what_db.load_wiki_snapshot` 的 `body_issues`
+        报成 `wiki_page_missing`；字节合法但 JSON 坏或结构不合格由页级状态报成
+        `wiki_page_not_ok`——两条失败原因不再各读一遍全量正文去判定。
         """
         snapshot = self.wiki_snapshot
         if snapshot is None:
@@ -2119,28 +2123,9 @@ class WhatLibrary:
                 f"xtlrwiki 快照清单不存在: {manifest_path}",
                 stage="wiki",
             )
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _Stop(
-                "wiki_snapshot_invalid",
-                f"xtlrwiki 快照清单不可读: {type(exc).__name__}: {exc}",
-                stage="wiki",
-            ) from exc
-
-        # 清单指着但正文不在/已被改动：先逐页核对一遍，好让失败原因精确到页，
-        # 而不是笼统的「快照不可读」。
-        missing_pages = _wiki_missing_bodies(snapshot, manifest)
-        if missing_pages:
-            head = ", ".join(f"ns{ns}:{pageid}" for ns, pageid in missing_pages[:5])
-            raise _Stop(
-                "wiki_page_missing",
-                f"{len(missing_pages)} 页正文缺失或与清单哈希不符（{head}），整批不发布",
-                stage="wiki",
-            )
 
         try:
-            pages = what_db.load_wiki_pages_from_snapshot(snapshot)
+            loaded = what_db.load_wiki_snapshot(snapshot)
         except Exception as exc:
             raise _Stop(
                 "wiki_snapshot_invalid",
@@ -2148,62 +2133,56 @@ class WhatLibrary:
                 stage="wiki",
             ) from exc
 
-        # 清单结构本身先对账：页数、三族齐全、页级状态。任何一项不合格都整批拒绝。
-        by_ns: Dict[int, int] = {}
-        for page in pages:
-            by_ns[page.namespace] = by_ns.get(page.namespace, 0) + 1
-        expected_ns = (what_parse.WIKI_NS_TRAVELER, what_parse.WIKI_NS_SIGIL, what_parse.WIKI_NS_ITEM)
-        unexpected = sorted(set(by_ns) - set(expected_ns))
-        if unexpected:
+        if loaded.body_issues:
+            head = ", ".join(f"ns{i.ns}:{i.pageid}" for i in loaded.body_issues[:5])
+            raise _Stop(
+                "wiki_page_missing",
+                f"{len(loaded.body_issues)} 页正文缺失或与清单哈希不符（{head}），整批不发布",
+                stage="wiki",
+            )
+
+        facts = what_db.audit_wiki_snapshot(loaded)
+        if facts.unexpected_namespaces:
             raise _Stop(
                 "wiki_unexpected_namespace",
-                f"xtlrwiki 快照含非三族命名空间 {unexpected}（只处理 {list(expected_ns)}）",
+                f"xtlrwiki 快照含非三族命名空间 {facts.unexpected_namespaces}"
+                f"（只处理 {list(facts.expected_namespaces)}）",
                 stage="wiki",
             )
-        missing = sorted(set(expected_ns) - set(by_ns))
-        if missing:
+        if facts.missing_namespaces:
             raise _Stop(
                 "wiki_namespace_missing",
-                f"xtlrwiki 快照缺命名空间 {missing}，缩水清单不发布",
+                f"xtlrwiki 快照缺命名空间 {facts.missing_namespaces}，缩水清单不发布",
                 stage="wiki",
             )
-
-        declared = (manifest.get("totals") or {}).get("pages")
-        if isinstance(declared, int) and declared != len(pages):
+        if facts.page_count_mismatch:
             raise _Stop(
                 "wiki_page_count_mismatch",
-                f"xtlrwiki 清单声明 {declared} 页，实际解析 {len(pages)} 页",
+                f"xtlrwiki 清单声明 {facts.declared_pages} 页，实际解析 {len(loaded.pages)} 页",
                 stage="wiki",
             )
-
-        not_ok = [p for p in pages if p.status != what_parse.STATUS_OK]
-        if not_ok:
-            head = ", ".join(f"ns{p.namespace}:{p.pageid}={p.status}" for p in not_ok[:5])
+        if facts.not_ok:
+            head = ", ".join(
+                f"ns{page.namespace}:{page.pageid}={page.status}" for page in facts.not_ok[:5]
+            )
             raise _Stop(
                 "wiki_page_not_ok",
-                f"{len(not_ok)}/{len(pages)} 页不是 ok（{head}），整批不发布",
+                f"{len(facts.not_ok)}/{len(loaded.pages)} 页不是 ok（{head}），整批不发布",
                 stage="wiki",
             )
 
-        digest = _wiki_digest(pages)
+        digest = _wiki_digest(loaded.pages)
         summary = {
-            "pages": len(pages),
-            "namespaces": {str(ns): n for ns, n in sorted(by_ns.items())},
-            "generated_at": manifest.get("generated_at"),
-            "removed": len(
-                [
-                    item
-                    for row in (manifest.get("namespaces") or [])
-                    if isinstance(row, dict)
-                    for item in (row.get("removed") or [])
-                ]
-            ),
+            "pages": len(loaded.pages),
+            "namespaces": {str(ns): n for ns, n in sorted(facts.namespace_counts.items())},
+            "generated_at": loaded.snapshot.generated_at,
+            "removed": len(facts.removed),
             "digest": digest,
         }
         self._parts.emit(
-            {"stage": "wiki", "done": 1, "total": 1, "label": f"{len(pages)} 页"}
+            {"stage": "wiki", "done": 1, "total": 1, "label": f"{len(loaded.pages)} 页"}
         )
-        return pages, {"digest": digest, "summary": summary}
+        return loaded.pages, {"digest": digest, "summary": summary}
 
     def _wiki_digest_changed(self, digest: Optional[str]) -> bool:
         """这一代的 wiki 内容与当前已发布代相比有没有变（只报告，不决定建不建）。
@@ -2487,34 +2466,7 @@ def _as_text(value: Any) -> Optional[str]:
     return str(value) if isinstance(value, str) and value else None
 
 
-def _wiki_missing_bodies(snapshot: Path, manifest: Dict[str, Any]) -> List[Tuple[int, int]]:
-    """清单里登记、但正文文件缺失或哈希对不上的页（`[(ns, pageid)]`）。
-
-    只做文件级核对，不解析内容：这样「缺页」与「正文坏了」是两条互不混淆的失败原因。
-    """
-    out: List[Tuple[int, int]] = []
-    for item in manifest.get("pages") or []:
-        if not isinstance(item, dict):
-            continue
-        ns = _as_int(item.get("ns"))
-        pageid = _as_int(item.get("pageid"))
-        rel = item.get("body_path")
-        if ns is None or pageid is None or not isinstance(rel, str) or not rel:
-            out.append((ns or -1, pageid or -1))
-            continue
-        try:
-            data = (snapshot / rel).read_bytes()
-        except OSError:
-            out.append((ns, pageid))
-            continue
-        if len(data) != item.get("body_bytes") or hashlib.sha256(data).hexdigest() != item.get(
-            "body_sha256"
-        ):
-            out.append((ns, pageid))
-    return out
-
-
-def _wiki_digest(pages: Sequence[Any]) -> str:
+def _wiki_digest(pages: Sequence[what_parse.ParsedWikiPage]) -> str:
     """这一批 wiki 页的内容摘要：按「身份 + 修订号 + 正文哈希」排序后取 SHA-256。
 
     只用稳定身份与修订号，不用抓取时间：同一批快照算出来永远一样，才算得出「有没有变」。

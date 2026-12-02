@@ -1110,6 +1110,43 @@ def test_wiki_bad_json_blocks_publish(tmp_path):
     assert len(generations_of(tmp_path / "data")) == 1
 
 
+def test_wiki_snapshot_single_pass_and_hash_mismatch_keeps_code(tmp_path, monkeypatch):
+    """A1: 一次刷新每页只读一遍正文；正文被改而清单没同步仍按缺页拦截。"""
+    upstream = FakeGameKee()
+    upstream.add(3001, "优叶", nodes=TRAVELER_NODES)
+    wiki = write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+
+    reads: List[int] = []
+    original_read_bytes = wiki_collect.Snapshot.read_bytes
+
+    def counting_read_bytes(snapshot: Any, record: Any) -> bytes:
+        reads.append(record.pageid)
+        return original_read_bytes(snapshot, record)
+
+    monkeypatch.setattr(wiki_collect.Snapshot, "read_bytes", counting_read_bytes)
+    good = library.refresh()
+    assert good.status == what_library.STATUS_PUBLISHED
+    # 三页各读一次：预扫与解析不再各读一遍（旧路径这里是 6 次）
+    assert reads == [5001, 5002, 5003]
+
+    # 正文被改动而清单没跟上（字节/哈希不符）：仍是缺页错误码，不降级成坏 JSON
+    victim = next((wiki / "pages" / "ns3002").glob("*.json"))
+    victim.write_bytes(victim.read_bytes() + b"\n")
+    report = library.refresh()
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "wiki_page_missing"
+    assert pointer_of(root)["generation"] == good.generation
+
+
 def test_identity_conflict_blocks_publish(tmp_path):
     """同名同类型多命中（身份无法裁决）→ 整代不发布，旧指针不动。"""
     upstream = FakeGameKee()
