@@ -1017,6 +1017,9 @@ class WhatLibrary:
                 reused_articles.clear()
 
             # 6) 站内受限链接发现（2 跳、每代上限 discovery_budget）＋ 预算外旧发现保留（不误删！）
+            result.stage = "assemble"
+            result.done = 0
+            result.total = 0
             discovery_sources: Dict[int, str] = {cid: "manifest" for cid in target_set}
             primary_articles_map: Dict[int, Any] = {}
             for cid in targets:
@@ -1124,6 +1127,8 @@ class WhatLibrary:
             wiki_info: Dict[str, Any] = {}
             if self.wiki_snapshot is not None:
                 result.stage = "wiki"
+                result.done = 0
+                result.total = 0
                 emit({"stage": "wiki", "done": 0, "total": 1, "label": "wiki"})
                 wiki_pages, wiki_info = self.load_wiki_pages()
                 result.wiki_pages = len(wiki_pages)
@@ -1164,6 +1169,8 @@ class WhatLibrary:
 
             # 7) 写 staging 并做完备校验
             result.stage = "build"
+            result.done = 0
+            result.total = 0
             emit({"stage": "build", "done": 0, "total": len(all_articles), "label": "build"})
             built_at = self._now_iso()
             self._parts.built_at = built_at
@@ -1204,6 +1211,8 @@ class WhatLibrary:
                 ) from exc
 
             result.stage = "verify"
+            result.done = 0
+            result.total = 0
             emit({"stage": "verify", "done": 0, "total": 1, "label": "verify"})
             # 发布校验只认当前 schema：v3 是唯一可发布的版本，这里不放宽
             self.verify_staging(

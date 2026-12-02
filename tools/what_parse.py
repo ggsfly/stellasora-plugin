@@ -3442,11 +3442,29 @@ def _sigil_panel(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
             ("main", "main_attname", "main_attvalue"),
             ("sub", "sub_attname", "sub_attvalue"),
         ):
+            if role == "sub" and (name_key not in entry or value_key not in entry):
+                missing_key = name_key if name_key not in entry else value_key
+                ctx.note("missing_key", _ptr(path, missing_key), f"面板缺 sub 键 {missing_key}")
+                continue
             label = str(entry.get(name_key) or "").strip()
             value = entry.get(value_key)
-            if not label or value in (None, ""):
-                ctx.note("missing_key", _ptr(path, name_key), f"面板缺 {role} 属性名或值")
-                continue
+            if role == "main":
+                if not label or value in (None, ""):
+                    ctx.note("missing_key", _ptr(path, name_key if not label else value_key), "面板缺 main 属性名或值")
+                    continue
+            else:
+                if not label and value not in (None, ""):
+                    ctx.note("missing_key", _ptr(path, name_key), "面板 sub 有值但缺属性名")
+                    continue
+                if value in (None, ""):
+                    # 上游偶发填了属性名占位但未填副属性数值（如《浮光掠影》全等级 sub_attvalue=""），
+                    # 记为非硬错误 field_absent 并跳过写入，不阻断整批合库
+                    ctx.note(
+                        "field_absent",
+                        _ptr(path, value_key),
+                        f"面板未填 sub {'属性值' if label else '属性名与值'}",
+                    )
+                    continue
             ctx.add_fact(
                 stat_field_key(label),
                 str(value),

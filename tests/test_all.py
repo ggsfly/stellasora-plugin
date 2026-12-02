@@ -5037,6 +5037,36 @@ async def section_update(runtime: FakeRuntime) -> None:
               and "旧库仍为上次发布版本" in fail_msg[0]
               and "network_error" not in fail_msg[0] and "504" not in fail_msg[0],
               fail_msg[0] if fail_msg else "no fail msg")
+        wiki_fail_text = plug.StellaSoraPlugin._what_update_report_text(
+            FakeRefreshResult(
+                status="failed", stage="wiki", done=0, total=0,
+                old_generation_ready=True, previous_last_verified=None,
+            )
+        )
+        wiki_cancel_text = plug.StellaSoraPlugin._what_update_report_text(
+            FakeRefreshResult(
+                status="cancelled", stage="wiki", done=0, total=0,
+                old_generation_ready=True, previous_last_verified=None,
+            )
+        )
+        empty_stage_text = plug.StellaSoraPlugin._what_update_report_text(
+            FakeRefreshResult(
+                status="failed", stage="", done=0, total=0,
+                old_generation_ready=True, previous_last_verified=None,
+            )
+        )
+        assemble_fail_text = plug.StellaSoraPlugin._what_update_report_text(
+            FakeRefreshResult(
+                status="failed", stage="assemble", done=0, total=0,
+                old_generation_ready=True, previous_last_verified=None,
+            )
+        )
+        check("W6i2 非条目阶段失败/取消只报停在阶段名且不重复阶段词",
+              wiki_fail_text == "资料库同步失败（停在WIKI阶段）；旧库仍为上次发布版本"
+              and wiki_cancel_text == "资料库同步已取消（停在WIKI阶段）；旧库仍为上次发布版本"
+              and empty_stage_text == "资料库同步失败（停在未知阶段）；旧库仍为上次发布版本"
+              and assemble_fail_text == "资料库同步失败（停在组装阶段）；旧库仍为上次发布版本",
+              f"fail={wiki_fail_text!r} empty={empty_stage_text!r} asm={assemble_fail_text!r}")
         await p.on_unload()
 
         p, ctx = new_plugin(runtime, what_enabled=True)

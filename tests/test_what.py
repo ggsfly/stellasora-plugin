@@ -3326,9 +3326,27 @@ class PublishGateTests(LibraryTestCase):
         ):
             report = library.refresh(full=True)
         self.assertEqual(report.status, what_library.STATUS_FAILED)
+        self.assertEqual(report.stage, "build")
+        self.assertEqual(report.done, 0)
+        self.assertEqual(report.total, 0)
         self.assertEqual(report.error_code, "build_failed")
         self.assertEqual(self.pointer()["generation"], first.generation)
         self.assertEqual(self.generations(), [f"{first.generation}.sqlite3"])
+
+    def test_assemble_failure_resets_detail_progress(self):
+        library = self.make()
+        library.refresh()
+        with mock.patch.object(
+            what_library.WhatLibrary,
+            "_count_buckets",
+            side_effect=lambda *args, **kwargs: None,
+        ):
+            report = library.refresh(full=True)
+        self.assertEqual(report.status, what_library.STATUS_FAILED)
+        self.assertEqual(report.stage, "assemble")
+        self.assertEqual(report.done, 0)
+        self.assertEqual(report.total, 0)
+        self.assertEqual(report.error_code, "internal")
 
     def test_verify_failure_keeps_old_generation(self):
         library = self.make()
@@ -6537,6 +6555,50 @@ def test_wiki_parse_sigil_panel_keeps_main_and_sub_identity():
     assert roles["sub"].value_text == "2%"
 
 
+def test_wiki_parse_sigil_panel_empty_sub_value_is_field_absent_not_hard_error():
+    """上游未填 sub_attvalue（如《浮光掠影》）记 field_absent 并跳过写入，不阻断整页。"""
+    doc = _wiki_parse_sigil_doc(
+        levelMap={
+            "1": {
+                "sub_attname": "生命",
+                "main_attname": "攻击力",
+                "sub_attvalue": "",
+                "main_attvalue": "15",
+            },
+            "90": {
+                "sub_attname": "",
+                "main_attname": "攻击力",
+                "sub_attvalue": "",
+                "main_attvalue": "981",
+            },
+        }
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_SIGIL)
+    assert page.status == what_parse.STATUS_OK
+    codes = _wiki_parse_note_codes(page)
+    assert "missing_key" not in codes
+    assert codes.count("field_absent") == 2
+    panel_facts = [f for f in page.facts if f.extra.get("axis") == "panel"]
+    assert [(f.extra["role"], f.field_key, f.qualifier, f.value_text) for f in panel_facts] == [
+        ("main", "stat.attack", "level:1", "15"),
+        ("main", "stat.attack", "level:90", "981"),
+    ]
+
+
+def test_wiki_parse_sigil_panel_main_or_broken_sub_stays_missing_key():
+    """主属性缺失、缺 sub 结构键、或 sub 有值无名仍按硬错误 missing_key 拦截。"""
+    cases = [
+        {"sub_attname": "生命", "main_attname": "攻击力", "sub_attvalue": "50", "main_attvalue": ""},
+        {"main_attname": "攻击力", "main_attvalue": "15"},
+        {"sub_attname": "", "main_attname": "攻击力", "sub_attvalue": "50", "main_attvalue": "15"},
+    ]
+    for entry in cases:
+        doc = _wiki_parse_sigil_doc(levelMap={"1": entry})
+        page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_SIGIL)
+        assert page.status == what_parse.STATUS_PARTIAL
+        assert "missing_key" in _wiki_parse_note_codes(page)
+
+
 def test_wiki_parse_sigil_main_effect_levels_are_per_level():
     page = _parse_wiki_test_page(_wiki_parse_sigil_doc(), namespace=what_parse.WIKI_NS_SIGIL)
     main = _wiki_parse_facts_of(page, "sigil.main_effect")
@@ -8916,6 +8978,9 @@ def test_wiki_integration_wiki_bad_json_blocks_publish(tmp_path):
 
     report = library.refresh()
     assert report.status == what_library.STATUS_FAILED
+    assert report.stage == "wiki"
+    assert report.done == 0
+    assert report.total == 0
     assert report.error_code == "wiki_page_not_ok"
     assert len(_wiki_integration_generations_of(tmp_path / "data")) == 1
 

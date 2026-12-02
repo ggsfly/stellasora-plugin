@@ -2435,13 +2435,29 @@ class StellaSoraPlugin(MaiBotPlugin):
         stage = str(report.stage or "")
         done, total = report.done, report.total
         stage_cn = {
-            "tree": "目录", "list": "清单", "detail": "详情", "build": "建库",
-            "verify": "校验", "publish": "发布", "cancel": "收尾",
-        }.get(stage, stage or "未知阶段")
-        if isinstance(done, int) and isinstance(total, int):
-            position = f"已完成 {done}/{total}"
+            "lock": "写锁",
+            "cooldown": "冷却",
+            "tree": "目录",
+            "list": "清单",
+            "home": "首页",
+            "index_v2": "索引",
+            "cdk": "兑换码",
+            "reuse": "复用",
+            "detail": "详情",
+            "fetch": "拉取",
+            "assemble": "组装",
+            "discovery_reuse": "外链复用",
+            "retained_discovered": "保留外链",
+            "wiki": "WIKI",
+            "build": "建库",
+            "verify": "校验",
+            "publish": "发布",
+            "cancel": "收尾",
+        }.get(stage, stage or "未知")
+        if isinstance(done, int) and isinstance(total, int) and total > 0:
+            detail_pos = f"{stage_cn}阶段，已完成 {done}/{total}"
         else:
-            position = f"停在{stage_cn}阶段"
+            detail_pos = f"停在{stage_cn}阶段"
         old_ready = bool(report.old_generation_ready)
         previous_verified = StellaSoraPlugin._what_format_time(report.previous_last_verified)
         fallback = (
@@ -2468,8 +2484,8 @@ class StellaSoraPlugin(MaiBotPlugin):
                 lines.append(f"· 检索模式：仅词面回退（lexical_only{reason_text}）")
             return "\n".join(lines)
         if status == "cancelled":
-            return f"资料库同步已取消（{position}）；{fallback}"
-        return f"资料库同步失败（{stage_cn}阶段，{position}）；{fallback}"
+            return f"资料库同步已取消（{detail_pos}）；{fallback}"
+        return f"资料库同步失败（{detail_pos}）；{fallback}"
 
     async def _send_update_msg(self, text: str, stream_id: str) -> None:
         """向触发流发送更新进度消息；失败仅告警（进度丢失不影响更新本身）。"""
