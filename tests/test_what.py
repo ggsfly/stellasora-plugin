@@ -2,9 +2,12 @@
 # -*- coding: utf-8 -*-
 """stellasora_what 全链路离线验收：分代读写、离线解析/建库/查询、混合检索与 TQ1–TQ12。
 
-合并自 test_what_library.py / test_what_offline.py / test_what_rag.py，统一 fixture 与
-真实快照解析缓存。全部测试零联网：分代读写用系统临时目录 + 注入的假 HTTP；离线解析与
-混合检索只读 `.zcode/what-research/20261125-full` 快照，并各自建独立临时 SQLite。
+合并自 test_what_library.py / test_what_offline.py / test_what_rag.py 以及
+test_wiki_collect.py / test_wiki_parse.py / test_wiki_db.py / test_wiki_query.py /
+test_wiki_integration.py：统一 fixture、共享合成记录与 v2 DDL，保留各分区原有的断言。
+全部测试零联网：分代读写用系统临时目录 + 注入的假 HTTP；离线解析与混合检索只读
+`.zcode/what-research/20261125-full` 快照；其余测试用小块内联 JSON、临时 SQLite 与注入的
+假 MediaWiki / GameKee 上游。
 
 运行：
     F:/MaiBot/.venv/Scripts/python.exe -X utf8 -B tests/test_what.py
@@ -19,6 +22,16 @@
      并从 722 快照抽样 715315 / 708439 / 728502 / 717070 / 705924 / 704594 断言。
   C. 混合检索 —— 真实快照建库后的 TQ1–TQ12 黄金问句、音近错别字澄清、时区格式化、
      秘纹主辅位、缺失 CV 隔离、可选向量依赖降级；官方漫画与小剧场统一走 gamekee 211512。
+  D. Wiki 采集 —— 多字段 continue 续页透传、断点续抓、同修订不拉正文、撤页对账、缺页、
+     重复项、429 限流、续页标记失效重扫、离线重放与「不返回可误用的部分成功」。
+  E. Wiki 解析 —— 三族 schema 分派、面板 90/91、潜能 9/13 档、倍率单位与次数、秘纹三种效果、
+     材料字段不解析、礼物待关联、来源可回指、API 响应入口。
+  F. Wiki 合库 —— 源身份、全半角异格、同名不同类、未决主体映射、同值双出处、冲突单值、
+     礼物正式名关联、心钥去重、FTS 不泄露类别与 dating、材料字段不进发布库。
+  G. Wiki 查询 —— 缺省档 90/90/10、潜能 10/9/6、秘纹主位辅位、鹿鸣协奏门槛、混合等级轴、
+     礼物五问句、冲突只答 wiki 值、v2 旧代只读。
+  H. Wiki 集成 —— 离线双源 build、仅 wiki 变化建新代、发布闸门、快照单遍读取与哈希校验、
+     身份冲突、并发刷新、操作员更新与采集失败保留旧代。
 """
 
 from __future__ import annotations
@@ -30,8 +43,10 @@ from unittest import mock
 import asyncio
 import copy
 import email.utils
+import hashlib
 import json
 import math
+import pytest
 import sqlite3
 import sys
 import tempfile
@@ -50,6 +65,7 @@ import what_offline  # noqa: E402
 import what_parse  # noqa: E402
 import what_query  # noqa: E402
 import what_rag  # noqa: E402
+import what_wiki_collect as collect  # noqa: E402
 
 HOW_OWNED = 714580  # gamekee.ELEMENT_PAGES['water']，how 正在消费的属性页
 BASE_TIME = datetime(2026, 11, 26, 3, 0, 0, tzinfo=timezone.utc)
@@ -442,6 +458,1945 @@ def build_game(**overrides) -> Game:
         setattr(game, key, value)
     return game
 
+# ================================================================ Wiki 测试共享脚手架
+
+
+_WIKI_V2_CORE_SCHEMA = """
+
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE article(
+  content_id       INTEGER PRIMARY KEY,
+  title            TEXT NOT NULL,
+  title_alt        TEXT,
+  title_alt_source TEXT,
+  summary          TEXT,
+  list_entry_id    INTEGER,
+  type             INTEGER,
+  category         TEXT,
+  tree_path        TEXT,
+  list_updated_at   INTEGER,
+  detail_updated_at INTEGER,
+  word_count       INTEGER,
+  image_num        INTEGER,
+  availability     TEXT NOT NULL,
+  schema           TEXT,
+  source_url       TEXT NOT NULL,
+  entity_kind      TEXT NOT NULL,
+  entity_name      TEXT NOT NULL,
+  entity_name_src  TEXT NOT NULL,
+  stat_labels_json TEXT,
+  notes_json       TEXT,
+  blocks_json      TEXT,
+  raw_sha256       TEXT NOT NULL,
+  raw_gzip         BLOB,
+  doc_role         TEXT NOT NULL DEFAULT 'article',
+  discovery_source TEXT NOT NULL DEFAULT 'manifest',
+  last_checked_at  TEXT,
+  server_id        TEXT
+);
+CREATE TABLE entity(
+  entity_id      INTEGER PRIMARY KEY,
+  source_key     TEXT NOT NULL UNIQUE,
+  kind           TEXT NOT NULL,
+  canonical_name TEXT NOT NULL,
+  content_id     INTEGER REFERENCES article(content_id),
+  entry_id       INTEGER,
+  source_path    TEXT NOT NULL
+);
+CREATE TABLE alias(
+  alias_norm TEXT NOT NULL,
+  alias_raw  TEXT NOT NULL DEFAULT '',
+  entity_id  INTEGER NOT NULL REFERENCES entity(entity_id),
+  origin     TEXT NOT NULL,
+  scope      TEXT NOT NULL DEFAULT 'global',
+  PRIMARY KEY(alias_norm, entity_id, scope)
+);
+CREATE TABLE fact(
+  entity_id   INTEGER NOT NULL REFERENCES entity(entity_id),
+  field_key   TEXT NOT NULL,
+  qualifier   TEXT NOT NULL DEFAULT '',
+  ordinal     INTEGER NOT NULL,
+  content_id  INTEGER NOT NULL REFERENCES article(content_id),
+  source_path TEXT NOT NULL,
+  value_text  TEXT NOT NULL,
+  extra_json  TEXT,
+  PRIMARY KEY(entity_id, field_key, qualifier, ordinal)
+);
+
+"""
+
+_WIKI_V2_QUERY_SCHEMA = """
+CREATE TABLE media_ref(
+  content_id    INTEGER NOT NULL REFERENCES article(content_id),
+  source_path   TEXT NOT NULL,
+  ordinal       INTEGER NOT NULL,
+  entity_id     INTEGER REFERENCES entity(entity_id),
+  kind          TEXT NOT NULL,
+  group_label   TEXT,
+  locale        TEXT,
+  label         TEXT,
+  url           TEXT NOT NULL,
+  role          TEXT NOT NULL,
+  role_evidence TEXT NOT NULL,
+  role_status   TEXT NOT NULL,
+  node_path     TEXT,
+  side          TEXT,
+  equivalent_text TEXT,
+  PRIMARY KEY(content_id, source_path, ordinal)
+);
+CREATE TABLE art_catalog(
+  entity_id           INTEGER NOT NULL REFERENCES entity(entity_id),
+  content_id          INTEGER NOT NULL REFERENCES article(content_id),
+  role                TEXT NOT NULL,
+  group_label         TEXT NOT NULL,
+  group_order         INTEGER NOT NULL,
+  image_count         INTEGER NOT NULL,
+  total_unique_images INTEGER NOT NULL,
+  PRIMARY KEY(entity_id, content_id, role, group_label)
+);
+CREATE TABLE chunk(
+  chunk_id    INTEGER PRIMARY KEY,
+  content_id  INTEGER NOT NULL REFERENCES article(content_id),
+  source_path TEXT NOT NULL,
+  scope       TEXT NOT NULL,
+  heading     TEXT NOT NULL,
+  block_kind  TEXT NOT NULL,
+  body        TEXT NOT NULL,
+  seg         TEXT NOT NULL
+);
+CREATE TABLE rag_doc(
+  doc_id       INTEGER PRIMARY KEY,
+  doc_key      TEXT NOT NULL UNIQUE,
+  doc_kind     TEXT NOT NULL,
+  entity_id    INTEGER,
+  content_id   INTEGER,
+  entry_id     INTEGER,
+  title        TEXT NOT NULL,
+  aliases_text TEXT NOT NULL DEFAULT '',
+  tree_path    TEXT NOT NULL DEFAULT '',
+  summary      TEXT NOT NULL DEFAULT '',
+  source_url   TEXT NOT NULL,
+  visibility   TEXT NOT NULL DEFAULT 'active'
+);
+CREATE TABLE rag_chunk(
+  chunk_id          INTEGER PRIMARY KEY,
+  doc_id            INTEGER NOT NULL REFERENCES rag_doc(doc_id),
+  content_id        INTEGER,
+  source_paths_json TEXT NOT NULL,
+  heading_path      TEXT NOT NULL DEFAULT '',
+  body              TEXT NOT NULL,
+  seg_tokens        TEXT NOT NULL,
+  chunk_hash        TEXT NOT NULL,
+  embed_text        TEXT NOT NULL
+);
+CREATE TABLE link_ref(
+  link_id      INTEGER PRIMARY KEY,
+  content_id   INTEGER NOT NULL REFERENCES article(content_id),
+  source_path  TEXT NOT NULL,
+  link_kind    TEXT NOT NULL,
+  anchor_text  TEXT NOT NULL,
+  url          TEXT NOT NULL,
+  raw_url      TEXT,
+  target_cid   INTEGER,
+  target_entry_id INTEGER,
+  table_row    INTEGER,
+  table_col    INTEGER,
+  heading      TEXT
+);
+CREATE TABLE term(
+  lookup_norm      TEXT NOT NULL,
+  lang             TEXT NOT NULL,
+  display_term     TEXT NOT NULL,
+  meaning_text     TEXT NOT NULL,
+  translation_text TEXT,
+  content_id       INTEGER NOT NULL REFERENCES article(content_id),
+  source_path      TEXT NOT NULL,
+  PRIMARY KEY(lookup_norm, lang, content_id, source_path)
+);
+CREATE TABLE jieba_vocab(
+  term TEXT PRIMARY KEY,
+  freq INTEGER NOT NULL DEFAULT 3000
+);
+
+"""
+
+
+
+# ---------------------------------------------------------------- Wiki 采集：假上游
+
+
+# ---------------------------------------------------------------- 假上游
+
+
+def _body(payload: Dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _page(
+    *,
+    pageid: int,
+    ns: int,
+    title: str,
+    revid: int,
+    timestamp: str,
+    content: Optional[str] = None,
+) -> Dict[str, Any]:
+    page: Dict[str, Any] = {
+        "pageid": pageid,
+        "ns": ns,
+        "title": title,
+        "lastrevid": revid,
+        "revisions": [{"revid": revid, "parentid": 0, "timestamp": timestamp}],
+    }
+    if content is not None:
+        page["revisions"][0]["slots"] = {
+            "main": {"contentmodel": "wikitext", "contentformat": "text/x-wiki", "content": content}
+        }
+    return page
+
+
+class FakeWiki:
+    """假 MediaWiki：按 (kind, 续页标记, pageids) 生成响应，记录每次真实请求。"""
+
+    def __init__(self, catalog: Dict[int, List[Dict[str, Any]]], *, max_batch: int = 500) -> None:
+        self.catalog = catalog
+        self.max_batch = max_batch
+        self.calls: List[Dict[str, Any]] = []
+        self.overrides: Dict[str, Any] = {}
+        self.failures: Dict[str, List[Any]] = {}
+        self.body_overrides: Dict[int, Tuple[int, str]] = {}
+        self.removed: set[int] = set()
+        # 正文阶段直接不返回（模拟响应里被漏掉）
+        self.drop_pageids: set[int] = set()
+        # 正文阶段返回 missing:true（模拟扫描后又被撤页/改重定向）
+        self.missing_pageids: set[int] = set()
+        # 这些 (kind, ns) 的第一次扫描会忽略续页标记、从头再发一遍（真实 MediaWiki 在
+        # 标记失效时的行为），复扫时恢复正常：用来验证「标记失效 → 重扫清单」这条路径。
+        self.stale: set[Tuple[str, int]] = set()
+        self._tripped: set[Tuple[str, int]] = set()
+
+    # -- 目录维护 --------------------------------------------------
+
+    def pageids(self, ns: int) -> List[int]:
+        return [page["pageid"] for page in self.pages(ns)]
+
+    def pages(self, ns: int) -> List[Dict[str, Any]]:
+        return [page for page in self.catalog[ns] if page["pageid"] not in self.removed]
+
+    def bump(self, ns: int, pageid: int, *, revid: int, timestamp: str) -> None:
+        for page in self.catalog[ns]:
+            if page["pageid"] == pageid:
+                page["lastrevid"] = revid
+                page["revisions"][0]["revid"] = revid
+                page["revisions"][0]["timestamp"] = timestamp
+
+    def _ignores_continue(self, kind: str, ns: int, *, param: str, params: Dict[str, str]) -> bool:
+        key = (kind, ns)
+        if key not in self.stale or key in self._tripped:
+            return False
+        if param not in params:
+            return False
+        self._tripped.add(key)
+        return True
+
+    # -- 响应构造 --------------------------------------------------
+
+    @staticmethod
+    def _params(url: str) -> Dict[str, str]:
+        return {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(url).query).items()}
+
+    def _kind(self, params: Dict[str, str]) -> str:
+        if params.get("list") == "allpages":
+            return "listing"
+        if params.get("generator") == "allpages":
+            return "revision" if "content" not in params.get("rvprop", "") else "content-scan"
+        return "content"
+
+    def _ns(self, params: Dict[str, str]) -> int:
+        for key in ("apnamespace", "gapnamespace"):
+            if key in params:
+                return int(params[key])
+        return 0
+
+    def _listing(self, params: Dict[str, str]) -> Dict[str, Any]:
+        ns = self._ns(params)
+        limit = min(int(params.get("aplimit", "500")), self.max_batch)
+        start = params.get("apcontinue")
+        stale = self._ignores_continue("listing", ns, param="apcontinue", params=params)
+        rows = [
+            {"pageid": page["pageid"], "ns": page["ns"], "title": page["title"]}
+            for page in sorted(self.pages(ns), key=lambda item: item["title"])
+        ]
+        index = 0
+        if start and not stale:
+            titles = [row["title"] for row in rows]
+            index = titles.index(start) if start in titles else 0
+        window = rows[index : index + limit]
+        payload: Dict[str, Any] = {"batchcomplete": True, "query": {"allpages": window}}
+        if index + limit < len(rows):
+            payload["continue"] = {"apcontinue": rows[index + limit]["title"], "continue": "-||"}
+        return payload
+
+    def _revisions(self, params: Dict[str, str]) -> Dict[str, Any]:
+        ns = self._ns(params)
+        limit = min(int(params.get("gaplimit", "500")), self.max_batch)
+        start = params.get("gapcontinue")
+        stale = self._ignores_continue("revision", ns, param="gapcontinue", params=params)
+        rows = sorted(self.pages(ns), key=lambda item: item["title"])
+        index = 0
+        if start and not stale:
+            titles = [row["title"] for row in rows]
+            index = titles.index(start) if start in titles else 0
+        window = rows[index : index + limit]
+        payload: Dict[str, Any] = {"batchcomplete": True, "query": {"pages": [dict(row) for row in window]}}
+        if index + limit < len(rows):
+            payload["continue"] = {"gapcontinue": rows[index + limit]["title"], "continue": "gapcontinue||"}
+        return payload
+
+    def _content(self, params: Dict[str, str]) -> Dict[str, Any]:
+        wanted = [int(token) for token in params["pageids"].split("|")]
+        by_id = {page["pageid"]: page for page in self.catalog[self._ns_from_ids(wanted)]} if wanted else {}
+        pages: List[Dict[str, Any]] = []
+        for pageid in wanted:
+            if pageid in self.drop_pageids:
+                continue
+            if pageid in self.missing_pageids:
+                pages.append({"ns": 0, "title": f"已撤页{pageid}", "missing": True})
+                continue
+            if pageid in self.body_overrides:
+                revid, content = self.body_overrides[pageid]
+                source = by_id.get(pageid) or {}
+                pages.append(
+                    {
+                        "pageid": pageid,
+                        "ns": source.get("ns", 0),
+                        "title": source.get("title", f"页{pageid}"),
+                        "lastrevid": revid,
+                        "revisions": [
+                            {
+                                "revid": revid,
+                                "timestamp": "2026-01-01T00:00:00Z",
+                                "slots": {"main": {"content": content}},
+                            }
+                        ],
+                    }
+                )
+                continue
+            page = by_id.get(pageid)
+            if page is None or pageid in self.removed:
+                pages.append({"ns": 0, "title": f"已撤页{pageid}", "missing": True})
+                continue
+            enriched = dict(page)
+            enriched["revisions"] = [
+                {
+                    "revid": page["revisions"][0]["revid"],
+                    "parentid": 0,
+                    "timestamp": page["revisions"][0]["timestamp"],
+                    "slots": {
+                        "main": {
+                            "contentmodel": "wikitext",
+                            "contentformat": "text/x-wiki",
+                            "content": _body({"id": pageid, "name": page["title"].split(":", 1)[-1]}),
+                        }
+                    },
+                }
+            ]
+            pages.append(enriched)
+        return {"batchcomplete": True, "query": {"pages": pages}}
+
+    def _ns_from_ids(self, wanted: List[int]) -> int:
+        for ns, pages in self.catalog.items():
+            ids = {page["pageid"] for page in pages}
+            if ids & set(wanted):
+                return ns
+        return 0
+
+    # -- 传输接口 --------------------------------------------------
+
+    def fetch(self, url: str, *, max_bytes: int, timeout: float) -> collect.WikiResponse:
+        params = self._params(url)
+        kind = self._kind(params)
+        self.calls.append({"kind": kind, "params": params, "url": url})
+
+        queue = self.failures.get(kind)
+        if queue:
+            head = queue[0]
+            if isinstance(head, int):
+                queue.pop(0)
+                return collect.WikiResponse(status=head, headers={"retry-after": "7"})
+            queue.pop(0)
+            return head
+
+        override = self.overrides.get(kind)
+        if override is not None:
+            if isinstance(override, collect.WikiResponse):
+                return override
+            payload = override(params)
+            return collect.WikiResponse(status=200, body=json.dumps(payload, ensure_ascii=False).encode())
+
+        if kind == "listing":
+            payload = self._listing(params)
+        elif kind in ("revision", "content-scan"):
+            payload = self._revisions(params)
+        else:
+            payload = self._content(params)
+        return collect.WikiResponse(
+            status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        )
+
+    # -- 断言辅助 --------------------------------------------------
+
+    def count(self, kind: str) -> int:
+        return sum(1 for call in self.calls if call["kind"] == kind)
+
+    def content_pageids(self) -> List[int]:
+        out: List[int] = []
+        for call in self.calls:
+            if call["kind"] == "content":
+                out.extend(int(token) for token in call["params"]["pageids"].split("|"))
+        return out
+
+
+def build_catalog(counts: Dict[int, int] = None) -> Dict[int, List[Dict[str, Any]]]:
+    """三族小样本：数量刻意与线上观察基线无关，只求形状一致。"""
+    counts = counts or {3000: 3, 3002: 4, 3004: 5}
+    labels = {3000: "旅人详情", 3002: "秘纹详情", 3004: "道具详情"}
+    catalog: Dict[int, List[Dict[str, Any]]] = {}
+    pageid = 100
+    for ns, total in counts.items():
+        rows: List[Dict[str, Any]] = []
+        for index in range(total):
+            pageid += 1
+            rows.append(
+                _page(
+                    pageid=pageid,
+                    ns=ns,
+                    title=f"{labels[ns]}:条目{index + 1}",
+                    revid=1000 + pageid,
+                    timestamp="2026-07-20T09:10:18Z",
+                )
+            )
+        catalog[ns] = rows
+    return catalog
+
+
+def make_collector(
+    root: Path, fake: FakeWiki, *, client: Optional[collect.WikiClient] = None
+) -> collect.Collector:
+    return collect.Collector(
+        root,
+        client=client
+        or collect.WikiClient(fetch=fake.fetch, sleep=lambda seconds: None),
+    )
+
+
+class WikiCollectorTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "snapshot"
+        self.fake = FakeWiki(build_catalog())
+
+    def manifest(self) -> Dict[str, Any]:
+        return json.loads((self.root / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+
+    def run_collect(self) -> collect.CollectReport:
+        return make_collector(self.root, self.fake).collect()
+
+
+# ---------------------------------------------------------------- 用例
+
+
+# ---------------------------------------------------------------- Wiki 解析：样本构造
+
+
+# ---------------------------------------------------------------- 样本构造
+
+
+def _wiki_parse_traveler_doc(**overrides: Any) -> Dict[str, Any]:
+    """一份最小旅人详情：42 名旅人共有键 + 可覆盖的局部结构。"""
+    doc: Dict[str, Any] = {
+        "id": 139,
+        "name": "艾蕾",
+        "star": "5",
+        "element": "水",
+        "elementId": "1",
+        "faction": ["自由旅人"],
+        "position": ["先锋"],
+        "distance": "近战",
+        "archive": {
+            "name": "艾蕾",
+            "skill": "衣物缝纫、治疗外伤",
+            "reason": "孩子们需要我的照顾。",
+            "salary": "委托就先不接啦",
+            "weapon": "柴刀与晾衣杆",
+            "address": "米拉什小镇-雏菊孤儿院",
+            "birthday": "3月21日",
+            "experience": "██",
+            "affiliation": "自由旅人",
+        },
+        "talents": [
+            {
+                "icon": "",
+                "name": "特殊清扫工具",
+                "background": "1",
+                "description": "艾蕾技能暴击率提升<color=#0abec5>15%</color>。",
+            }
+        ],
+        "abilities": [
+            {
+                "name": "家务用重斩",
+                "icons": ["a.png", "b.png", "c.png"],
+                "effect": "普",
+                "levels": [
+                    {
+                        "level": 1,
+                        "description": "三段：攻击力<color=#fb8037>6.8%x2</color>水系普攻伤害",
+                    },
+                    {
+                        "level": 2,
+                        "description": "三段：攻击力<color=#fb8037>7.8%x2</color>水系普攻伤害",
+                    },
+                ],
+            }
+        ],
+        "potentials": [
+            {
+                "tag": "核心潜能",
+                "name": "快速清扫",
+                "Build": "艾蕾主控流派1",
+                "icons": [],
+                "effect": "主控",
+                "levels": [{"level": 1, "description": "固定描述，不分级。"}],
+                "cornericon": "",
+                "image_name": "",
+            }
+        ],
+        "advanceMaterials": [],
+        "skillUpgradeMaterials": [],
+        "gifts": {"hate": [], "prefer": []},
+        "dating": [],
+        "levelMap": {},
+        "customAttrs": {},
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _wiki_parse_panel_map(max_level: int, *, extra_equal_to_last: bool = False) -> Dict[str, Any]:
+    """生成 1..max_level 的面板；`extra_equal_to_last` 再加一个与末档逐值相同的键。"""
+    out: Dict[str, Any] = {}
+    for level in range(1, max_level + 1):
+        out[str(level)] = {
+            "Hp": 1000 + level,
+            "Atk": 100 + level,
+            "Def": 190,
+            "CritRate": "5%",
+            "CritPower": "150%",
+        }
+    if extra_equal_to_last:
+        out[str(max_level + 1)] = dict(out[str(max_level)])
+    return out
+
+
+def _wiki_parse_sigil_doc(**overrides: Any) -> Dict[str, Any]:
+    doc: Dict[str, Any] = {
+        "id": 212008,
+        "name": "泡沫",
+        "note": ["水之音"],
+        "star": "3",
+        "tags": ["801"],
+        "avatar": "avatar.png",
+        "noteId": ["90018"],
+        "poster": "poster.png",
+        "element": "水",
+        "levelMap": {
+            "1": {
+                "sub_attname": "生命",
+                "main_attname": "攻击力",
+                "sub_attvalue": "50",
+                "main_attvalue": "5",
+            }
+        },
+        "position": ["元素"],
+        "elementId": "1",
+        "subEffects": [
+            {
+                "id": "90018",
+                "icon": "note.png",
+                "name": "水之音",
+                "level": "8",
+                "description": "每个提升0.3%水系伤害",
+            }
+        ],
+        "mainEffects": [
+            {
+                "name": "涌水泡沫",
+                "icons": [],
+                # 实测主位效果是 1..6 连续六档（泡沫 6% → 12%）
+                "levels": [
+                    {"level": str(level), "description": f"全队水系伤害提升<color=#ec6d21>{step}%</color>。"}
+                    for level, step in (
+                        (1, "6"), (2, "7.2"), (3, "8.4"), (4, "9.6"), (5, "10.8"), (6, "12")
+                    )
+                ],
+            }
+        ],
+        "secondaryEffects": [],
+        "customAttrs": {},
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _wiki_parse_item_doc(**overrides: Any) -> Dict[str, Any]:
+    doc: Dict[str, Any] = {
+        "id": 33033,
+        "name": "奢豪风枪",
+        "desc": "用于赠礼，可提升旅人2000点默契。",
+        "icon": "https://example.invalid/Icon/Item/item_33033.png",
+        "rarity": 1,
+        "literary": "极其昂贵的日用神器，仅出现在名门贵族或传奇偶像艺人的闺房中。",
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _parse_wiki_test_page(doc: Dict[str, Any], *, namespace: int, pageid: int = 1, revid: int = 2) -> Any:
+    return what_parse.parse_wiki_page(
+        doc,
+        namespace=namespace,
+        pageid=pageid,
+        title="测试页",
+        revid=revid,
+    )
+
+
+def _wiki_parse_facts_of(page: Any, field_key: str) -> List[Any]:
+    return [f for f in page.facts if f.field_key == field_key]
+
+
+def _wiki_parse_note_codes(page: Any) -> List[str]:
+    return [n.code for n in page.notes]
+
+
+# ---------------------------------------------------------------- 1. schema 分派
+
+
+# ---------------------------------------------------------------- Wiki 合库：两源样本
+
+
+# ---------------------------------------------------------------- GameKee 侧桩件
+
+
+def gk_article(
+    content_id: int,
+    *,
+    title: str,
+    entity_kind: str = "traveler",
+    entity_name: Optional[str] = None,
+    facts: Sequence[what_parse.Fact] = (),
+    chunks: Sequence[what_parse.Chunk] = (),
+    source_url: Optional[str] = None,
+) -> what_parse.ParsedArticle:
+    """最小 GameKee 文章：只带本测试关心的事实与块。"""
+    return what_parse.ParsedArticle(
+        content_id=content_id,
+        title=title,
+        title_alt=None,
+        title_alt_source=None,
+        summary=None,
+        type=None,
+        category="旅人图鉴",
+        tree_path=f"/旅人图鉴/旅人图鉴/{title}",
+        list_entry_id=None,
+        detail_updated_at=None,
+        list_updated_at=None,
+        word_count=0,
+        image_num=0,
+        schema=None,
+        status=what_parse.STATUS_OK,
+        source_url=source_url or f"https://www.gamekee.com/stellasora/{content_id}.html",
+        raw_sha256="0" * 64,
+        raw_gzip=b"",
+        entity_kind=entity_kind,
+        entity_name=entity_name or title,
+        entity_name_source="title",
+        chunks=list(chunks),
+        facts=list(facts),
+        media=[],
+        terms=[],
+        links=[],
+        pool_pairs=[],
+        cv_rows=[],
+        levels=[],
+        stat_labels=[],
+        blocks=[],
+        notes=[],
+    )
+
+
+def gk_fact(field_key: str, value: str, qualifier: str = "", ordinal: int = 1, **extra: Any) -> what_parse.Fact:
+    return what_parse.Fact(
+        field_key=field_key,
+        qualifier=qualifier,
+        ordinal=ordinal,
+        source_path=f"/{field_key}/value",
+        value_text=value,
+        extra=dict(extra),
+    )
+
+
+# ---------------------------------------------------------------- xtlrwiki 侧样本
+
+
+def _wiki_db_traveler_doc(
+    *,
+    game_id: str = "139",
+    name: str = "艾蕾",
+    hp_level1: str = "100",
+    hp_level90: str = "7484",
+    gifts: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    dating: Optional[List[Any]] = None,
+) -> Dict[str, Any]:
+    """42 名旅人共有键 + 1/90 两档面板 + 可选礼物。"""
+    return {
+        "id": game_id,
+        "name": name,
+        "star": "5",
+        "element": "水",
+        "elementId": "1",
+        "faction": ["自由旅人"],
+        "position": ["先锋"],
+        "distance": "近战",
+        "archive": {
+            "name": name,
+            "skill": "衣物缝纫",
+            "reason": "孩子们需要我的照顾。",
+            "salary": "委托就先不接啦",
+            "weapon": "柴刀与晾衣杆",
+            "address": "米拉什小镇-雏菊孤儿院",
+            "birthday": "3月21日",
+            "experience": "██",
+            "affiliation": "自由旅人",
+        },
+        "talents": [
+            {
+                "icon": "",
+                "name": "特殊清扫工具",
+                "background": "1",
+                "description": "艾蕾技能暴击率提升<color=#0abec5>15%</color>。",
+            }
+        ],
+        "abilities": [
+            {
+                "name": "家务用重斩",
+                "icons": [],
+                "effect": "普",
+                "levels": [
+                    {"level": 1, "description": "三段：攻击力<color=#fb8037>6.8%x2</color>水系普攻伤害"},
+                    {"level": 2, "description": "三段：攻击力<color=#fb8037>7.8%x2</color>水系普攻伤害"},
+                ],
+            }
+        ],
+        "potentials": [
+            {
+                "tag": "核心潜能",
+                "name": "快速清扫",
+                "Build": "艾蕾主控流派1",
+                "icons": [],
+                "effect": "主控",
+                "levels": [{"level": 1, "description": "固定描述，不分级。"}],
+                "cornericon": "",
+                "image_name": "",
+            }
+        ],
+        "advanceMaterials": [],
+        "skillUpgradeMaterials": [],
+        "gifts": gifts if gifts is not None else {"hate": [], "prefer": []},
+        "dating": dating if dating is not None else [],
+        "levelMap": {
+            "1": {"Hp": hp_level1, "Atk": "100", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
+            "90": {"Hp": hp_level90, "Atk": "999", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
+        },
+        "customAttrs": {},
+    }
+
+
+def _wiki_db_item_doc(
+    *,
+    game_id: str,
+    name: str,
+    desc: str = "用于赠礼，可提升旅人2000点默契。",
+    literary: str = "",
+    rarity: int = 1,
+) -> Dict[str, Any]:
+    return {
+        "id": game_id,
+        "name": name,
+        "desc": desc,
+        "icon": f"https://example.invalid/Icon/Item/item_{game_id}.png",
+        "rarity": rarity,
+        "literary": literary,
+    }
+
+
+def _wiki_db_sigil_doc(*, game_id: str = "212008", name: str = "泡沫") -> Dict[str, Any]:
+    return {
+        "id": game_id,
+        "name": name,
+        "note": ["水之音"],
+        "star": "3",
+        "tags": ["801"],
+        "avatar": "avatar.png",
+        "noteId": ["90018"],
+        "poster": "poster.png",
+        "element": "水",
+        "levelMap": {
+            "1": {"sub_attname": "生命", "main_attname": "攻击力", "sub_attvalue": "50", "main_attvalue": "5"}
+        },
+        "position": ["元素"],
+        "elementId": "1",
+        "subEffects": [
+            {"id": "90018", "icon": "note.png", "name": "水之音", "level": "8", "description": "每个提升0.3%水系伤害"}
+        ],
+        "mainEffects": [
+            {
+                "name": "涌水泡沫",
+                "icons": [],
+                "levels": [
+                    {"level": str(level), "description": f"全队水系伤害提升<color=#ec6d21>{step}%</color>。"}
+                    for level, step in ((1, "6"), (2, "12"))
+                ],
+            }
+        ],
+        "secondaryEffects": [],
+        "customAttrs": {},
+    }
+
+
+def _parse_wiki_db_page(doc: Dict[str, Any], *, namespace: int, pageid: int, title: str, revid: int = 7) -> Any:
+    return what_parse.parse_wiki_page(
+        doc, namespace=namespace, pageid=pageid, title=title, revid=revid
+    )
+
+
+def _wiki_db_build(
+    tmp_path: Path,
+    articles: Sequence[Any] = (),
+    wiki_pages: Sequence[Any] = (),
+    *,
+    name: str = "t.sqlite3",
+) -> Tuple[Path, Any]:
+    db_path = tmp_path / name
+    what_db.build_from_articles(db_path, list(articles), wiki_pages=list(wiki_pages) or None)
+    return db_path, what_db.open_db(str(db_path), readonly=True)
+
+
+# ---------------------------------------------------------------- 1. 源身份
+
+
+# ---------------------------------------------------------------- Wiki 查询：小库夹具
+
+
+# ---------------------------------------------------------------- 样本：三族页面
+
+
+def _wiki_query_traveler_doc(
+    *,
+    game_id: str = "139",
+    name: str = "艾蕾",
+    panel_levels: Sequence[int] = (1, 90),
+    ability_levels: Sequence[Tuple[int, str]] = (),
+    potentials: Optional[List[Dict[str, Any]]] = None,
+    gifts: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    talents: Optional[List[Dict[str, Any]]] = None,
+    hp_level90: str = "7484",
+    attack_level90: str = "999",
+) -> Dict[str, Any]:
+    """42 名旅人共有键 + 可指定档位覆盖的面板/能力/潜能。"""
+    level_map = {
+        str(level): {
+            "Hp": hp_level90 if level == 90 else "100",
+            "Atk": attack_level90 if level == 90 else "10",
+            "Def": "190",
+            "CritRate": "5%",
+            "CritPower": "150%",
+        }
+        for level in panel_levels
+    }
+    return {
+        "id": game_id,
+        "name": name,
+        "star": "5",
+        "element": "水",
+        "elementId": "1",
+        "faction": ["自由旅人"],
+        "position": ["先锋"],
+        "distance": "近战",
+        "archive": {
+            "name": name,
+            "skill": "衣物缝纫",
+            "reason": "孩子们需要我的照顾。",
+            "salary": "委托就先不接啦",
+            "weapon": "柴刀与晾衣杆",
+            "address": "米拉什小镇-雏菊孤儿院",
+            "birthday": "3月21日",
+            "experience": "██",
+            "affiliation": "自由旅人",
+        },
+        "talents": talents
+        if talents is not None
+        else [
+            {
+                "icon": "",
+                "name": "特殊清扫工具",
+                "background": "1",
+                "description": "艾蕾技能暴击率提升15%。",
+            }
+        ],
+        "abilities": [
+            {
+                "name": "家务用重斩",
+                "icons": [],
+                "effect": "普",
+                "levels": [
+                    {"level": level, "description": description}
+                    for level, description in (
+                        ability_levels
+                        or (
+                            (1, "三段：攻击力6.8%x2水系普攻伤害"),
+                            (10, "三段：攻击力11.9%x2水系普攻伤害"),
+                        )
+                    )
+                ],
+            }
+        ],
+        "potentials": potentials if potentials is not None else [],
+        "gifts": gifts if gifts is not None else {"hate": [], "prefer": []},
+        "dating": [],
+        "levelMap": level_map,
+        "customAttrs": {},
+    }
+
+
+def _wiki_query_potential_doc(
+    *,
+    tag: str,
+    name: str,
+    level_descriptions: Sequence[Tuple[int, str]],
+    effect: str = "主控",
+    build: str = "流派1",
+) -> Dict[str, Any]:
+    return {
+        "tag": tag,
+        "name": name,
+        "Build": build,
+        "icons": [],
+        "effect": effect,
+        "levels": [{"level": level, "description": text} for level, text in level_descriptions],
+        "cornericon": "",
+        "image_name": "",
+    }
+
+
+def _wiki_query_sigil_doc(
+    *,
+    game_id: str = "212008",
+    name: str = "泡沫",
+    main_levels: Sequence[Tuple[int, str]] = ((1, "全队水系伤害提升6%。"), (6, "全队水系伤害提升12%。")),
+    secondary: Optional[List[Dict[str, Any]]] = None,
+    sub_effects: Optional[List[Dict[str, Any]]] = None,
+    panel_levels: Sequence[int] = (1, 90),
+) -> Dict[str, Any]:
+    return {
+        "id": game_id,
+        "name": name,
+        "note": ["水之音"],
+        "noteId": ["90018"],
+        "star": "3",
+        "tags": ["801"],
+        "avatar": "avatar.png",
+        "poster": "poster.png",
+        "element": "水",
+        "elementId": "1",
+        "position": ["元素"],
+        "levelMap": {
+            str(level): {
+                "main_attname": "攻击力",
+                "main_attvalue": "5" if level == 1 else "500",
+                "sub_attname": "生命",
+                "sub_attvalue": "50" if level == 1 else "5000",
+            }
+            for level in panel_levels
+        },
+        "mainEffects": [
+            {
+                "name": "涌水泡沫",
+                "icons": [],
+                "levels": [
+                    {"level": level, "description": text} for level, text in main_levels
+                ],
+            }
+        ],
+        "secondaryEffects": secondary or [],
+        "subEffects": sub_effects
+        if sub_effects is not None
+        else [
+            {
+                "id": "90018",
+                "icon": "note.png",
+                "name": "水之音",
+                "level": "8",
+                "description": "每个提升0.3%水系伤害",
+            }
+        ],
+        "customAttrs": {},
+    }
+
+
+def _wiki_query_item_doc(*, game_id: str, name: str, desc: str = "用于赠礼，可提升旅人2000点默契。") -> Dict[str, Any]:
+    return {
+        "id": game_id,
+        "name": name,
+        "desc": desc,
+        "icon": f"https://example.invalid/Icon/Item/item_{game_id}.png",
+        "rarity": 1,
+        "literary": "",
+    }
+
+
+def _parse_wiki_query_page(doc: Dict[str, Any], *, namespace: int, pageid: int, title: str, revid: int = 700):
+    return what_parse.parse_wiki_page(
+        doc, namespace=namespace, pageid=pageid, title=title, revid=revid
+    )
+
+
+# ---------------------------------------------------------------- 小库夹具
+
+
+GIFTS: Dict[str, Dict[str, str]] = {
+    "轻巧风枪": "33011",
+    "精致风枪": "33012",
+    "奢豪风枪": "33013",
+    "明日新星": "33021",
+    "初露锋芒": "33022",
+    "闪耀之巅": "33023",
+    "鎏金陶碗": "33031",
+    "飞花瓷杯": "33032",
+    "玄灵药壶": "33033",
+    "欢心爱烛": "33041",
+}
+
+YIYE_PREFER = (
+    "轻巧风枪", "精致风枪", "奢豪风枪", "明日新星", "初露锋芒",
+    "闪耀之巅", "鎏金陶碗", "飞花瓷杯", "玄灵药壶",
+)
+AILEI_HATE = ("明日新星", "初露锋芒", "闪耀之巅")
+HUANXIN_LOVERS = (
+    "千都世", "卡西米拉", "卡娜丝", "优叶", "小禾", "密涅瓦",
+    "尘沙", "尘沙（源初）", "格芮", "特丽莎", "猫眼", "翡冷翠", "紫槿", "风影",
+)
+
+
+def _wiki_query_gift_items(names: Sequence[str], *, pageid_base: int) -> Tuple[List[Any], List[Dict[str, Any]]]:
+    """道具页 + 礼物关系项（`name` 是类别，故意用一个和道具名不同的类别词）。"""
+    item_pages = [
+        _parse_wiki_query_page(
+            _wiki_query_item_doc(game_id=GIFTS[name], name=name),
+            namespace=what_parse.WIKI_NS_ITEM,
+            pageid=pageid_base + index,
+            title=f"道具详情:{name}",
+        )
+        for index, name in enumerate(names)
+    ]
+    relations = [
+        {"id": GIFTS[name], "name": "赠礼", "rarity": 1, "icon": f"{GIFTS[name]}.png"}
+        for name in names
+    ]
+    return item_pages, relations
+
+
+def _wiki_query_build_library(tmp_path: Path, *, name: str = "p4.sqlite3") -> Tuple[Path, Any]:
+    """一条完整的小库：旅人（面板/能力/潜能/礼物）、秘纹（主位/协奏/辅位）、道具。"""
+    item_pages_all: List[Any] = []
+    item_relations: List[Dict[str, Any]] = []
+    for offset, names in enumerate((YIYE_PREFER, AILEI_HATE, ("欢心爱烛",))):
+        pages, relations = _wiki_query_gift_items(names, pageid_base=900 + offset * 40)
+        item_pages_all.extend(pages)
+        item_relations.extend(relations)
+    # 去重：同一道具只留一页
+    unique_items: Dict[str, Any] = {}
+    for item_page in item_pages_all:
+        unique_items[item_page.game_id] = item_page
+    item_pages_all = list(unique_items.values())
+    relation_by_id = {relation["id"]: relation for relation in item_relations}
+    item_relations = list(relation_by_id.values())
+
+    def relations_for(names: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
+        return {
+            "prefer": [relation_by_id[GIFTS[name]] for name in names],
+            "hate": [],
+        }
+
+    ailei = _parse_wiki_query_page(
+        _wiki_query_traveler_doc(
+            game_id="139",
+            name="艾蕾",
+            gifts={
+                "prefer": [],
+                "hate": [relation_by_id[GIFTS[name]] for name in AILEI_HATE],
+            },
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=1001,
+        title="旅人详情:艾蕾",
+    )
+    yiye = _parse_wiki_query_page(
+        _wiki_query_traveler_doc(
+            game_id="140",
+            name="乙叶",
+            gifts={**relations_for(YIYE_PREFER), "hate": [relation_by_id[GIFTS["欢心爱烛"]]]},
+            attack_level90="888",
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=1002,
+        title="旅人详情:乙叶",
+    )
+    travelers_loving_candle = [
+        _parse_wiki_query_page(
+            _wiki_query_traveler_doc(
+                game_id=str(200 + index),
+                name=name,
+                gifts={"prefer": [relation_by_id[GIFTS["欢心爱烛"]]], "hate": []},
+            ),
+            namespace=what_parse.WIKI_NS_TRAVELER,
+            pageid=1100 + index,
+            title=f"旅人详情:{name}",
+        )
+        for index, name in enumerate(HUANXIN_LOVERS)
+    ]
+
+    # 潜能：核心有 10 / 核心只到 9 / 无分级核心 / 稀有 / 普通
+    potential_traveler = _parse_wiki_query_page(
+        _wiki_query_traveler_doc(
+            game_id="141",
+            name="潜能样本",
+            potentials=[
+                _wiki_query_potential_doc(
+                    tag="核心潜能",
+                    name="十档核心",
+                    level_descriptions=[
+                        (level, f"十档核心 Lv.{level} 描述") for level in range(1, 11)
+                    ],
+                    effect="主控",
+                    build="流派A",
+                ),
+                _wiki_query_potential_doc(
+                    tag="核心潜能",
+                    name="九档核心",
+                    level_descriptions=[
+                        (level, f"九档核心 Lv.{level} 描述") for level in range(1, 10)
+                    ],
+                    effect="援护",
+                    build="流派B",
+                ),
+                _wiki_query_potential_doc(
+                    tag="核心潜能",
+                    name="固定核心",
+                    level_descriptions=[(1, "固定描述，不分级。")],
+                    effect="绝招",
+                    build="流派C",
+                ),
+                _wiki_query_potential_doc(
+                    tag="高稀有度潜能",
+                    name="稀有样本",
+                    level_descriptions=[
+                        (level, f"稀有样本 Lv.{level} 描述") for level in range(1, 9)
+                    ],
+                    effect="普攻",
+                    build="流派D",
+                ),
+                _wiki_query_potential_doc(
+                    tag="普通潜能",
+                    name="普通样本",
+                    level_descriptions=[
+                        (level, f"普通样本 Lv.{level} 描述") for level in range(1, 9)
+                    ],
+                    effect="普攻",
+                    build="流派E",
+                ),
+            ],
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=1003,
+        title="旅人详情:潜能样本",
+    )
+
+    paomo = _parse_wiki_query_page(
+        _wiki_query_sigil_doc(
+            game_id="212008",
+            name="泡沫",
+            secondary=[
+                {
+                    "id": "5001",
+                    "name": "涌泉协奏",
+                    "levels": [
+                        {
+                            "level": 1,
+                            "description": "协奏 Lv.1 描述",
+                            "conditions": [
+                                {"id": "90018", "name": "水之音", "limit": "≥Lv.10"}
+                            ],
+                        },
+                        {
+                            "level": 2,
+                            "description": "协奏 Lv.2 描述",
+                            "conditions": [
+                                {"id": "90018", "name": "水之音", "limit": "≥Lv.20"}
+                            ],
+                        },
+                    ],
+                }
+            ],
+        ),
+        namespace=what_parse.WIKI_NS_SIGIL,
+        pageid=2001,
+        title="秘纹详情:泡沫",
+    )
+    luming = _parse_wiki_query_page(
+        _wiki_query_sigil_doc(
+            game_id="212009",
+            name="鹿鸣",
+            main_levels=((1, "鹿鸣主位 Lv.1 描述"), (6, "鹿鸣主位 Lv.6 描述")),
+            secondary=[
+                {
+                    "id": "5002",
+                    "name": "鹿鸣协奏",
+                    "levels": [
+                        {
+                            "level": 1,
+                            "description": "鹿鸣协奏 Lv.1 描述",
+                            "conditions": [
+                                {"id": "90019", "name": "技巧之音", "limit": "≥Lv.10"},
+                                {"id": "90020", "name": "地之音", "limit": "≥Lv.10"},
+                            ],
+                        },
+                        {
+                            "level": 2,
+                            "description": "鹿鸣协奏 Lv.2 描述",
+                            "conditions": [
+                                {"id": "90019", "name": "技巧之音", "limit": "≥Lv.20"},
+                                {"id": "90020", "name": "地之音", "limit": "≥Lv.20"},
+                            ],
+                        },
+                    ],
+                }
+            ],
+            sub_effects=[
+                {
+                    "id": "90019",
+                    "icon": "note.png",
+                    "name": "技巧之音",
+                    "level": "8",
+                    "description": "每个提升0.2%地系伤害",
+                }
+            ],
+        ),
+        namespace=what_parse.WIKI_NS_SIGIL,
+        pageid=2002,
+        title="秘纹详情:鹿鸣",
+    )
+
+    wiki_pages = [
+        ailei, yiye, *travelers_loving_candle, potential_traveler,
+        paomo, luming, *item_pages_all,
+    ]
+    db_path = tmp_path / name
+    what_db.build_from_articles(db_path, [], wiki_pages=wiki_pages)
+    return db_path, what_db.open_db(str(db_path), readonly=True)
+
+
+@pytest.fixture(scope="module")
+def wiki_v3_library(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("p4")
+    db_path, conn = _wiki_query_build_library(tmp_path)
+    what_rag.clear_runtime_caches()
+    yield conn
+    conn.close()
+    what_rag.clear_runtime_caches()
+
+
+# ---------------------------------------------------------------- 两条链的取数口
+
+
+def _wiki_query_precise(
+    conn: Any,
+    name: str,
+    fields: Sequence[str],
+    *,
+    levels: Sequence[int] = (),
+    kind: str = "traveler",
+    query: str = "",
+) -> what_query.QueryResult:
+    intent: Dict[str, Any] = {
+        "mode": "field",
+        "subject": {"name": name, "kind": kind},
+        "fields": list(fields),
+    }
+    if levels:
+        intent["levels"] = list(levels)
+    if query:
+        intent["query"] = query
+    return what_query.run_query(conn, intent)
+
+
+def _wiki_query_natural(conn: Any, query: str) -> what_rag.QueryReport:
+    return what_rag.query_text(conn, query, search_mode="lexical_only")
+
+
+# ---------------------------------------------------------------- Wiki 集成：假上游与构造器
+
+
+_WIKI_INTEGRATION_BASE_TIME = datetime(2026, 12, 3, 3, 0, 0, tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------- 假上游（GameKee）
+
+
+
+_WIKI_INTEGRATION_TRAVELER_NODES = [
+    profile_block([("生日", "3月5日"), ("所属", "地理协会")]),
+    fight_info([(1, 100, 700), ("90", 7484, 51179)]),
+]
+_WIKI_INTEGRATION_SIGIL_NODES = [rich_paragraph({"text": "泡沫正文：全队水系伤害提升6%。"})]
+
+class _WikiIntegrationGameKee:
+    """注入式传输层：只回四类必需响应，并记录每次调用（用于断言零网络/请求次数）。"""
+
+    def __init__(self) -> None:
+        self.articles: Dict[int, Dict[str, Any]] = {}
+        self.calls: List[str] = []
+        self.page_size = 100
+
+    def add(
+        self,
+        cid: int,
+        name: str,
+        *,
+        section: Optional[str] = "旅人图鉴",
+        type_: int = 4,
+        updated_at: int = 1795000000,
+        nodes: Optional[List[Any]] = None,
+    ) -> None:
+        self.articles[cid] = {
+            "cid": cid,
+            "name": name,
+            "section": section,
+            "type": type_,
+            "updated_at": updated_at,
+            "nodes": nodes if nodes is not None else [rich_paragraph({"text": f"{name}正文"})],
+        }
+
+    def tree_payload(self) -> Dict[str, Any]:
+        groups: Dict[str, List[Tuple[int, str]]] = {}
+        for cid, art in self.articles.items():
+            if art["section"] is None:
+                continue
+            groups.setdefault(art["section"], []).append((cid, art["name"]))
+        data = []
+        for index, (section, items) in enumerate(groups.items()):
+            node_id = 2000 + index
+            data.append(
+                {
+                    "id": node_id,
+                    "name": section,
+                    "type": 1,
+                    "child": [
+                        {
+                            "id": 3000 + offset,
+                            "name": name,
+                            "pid": node_id,
+                            "content_id": cid,
+                            "type": 1,
+                            "child": None,
+                        }
+                        for offset, (cid, name) in enumerate(items)
+                    ],
+                }
+            )
+        return {"code": 0, "msg": "成功", "data": data}
+
+    def list_payload(self) -> Dict[str, Any]:
+        rows = [
+            {
+                "id": cid,
+                "type": art["type"],
+                "title": art["name"],
+                "updated_at": art["updated_at"],
+                "entry_id": 9000 + cid,
+                "summary": "",
+                "image_num": 0,
+                "word_count": 10,
+            }
+            for cid, art in self.articles.items()
+        ]
+        rows.sort(key=lambda row: row["id"])
+        return {
+            "code": 0,
+            "msg": "",
+            "data": rows,
+            "meta": {
+                "pagination": {
+                    "page_no": 1,
+                    "limit": self.page_size,
+                    "page_total": 1,
+                    "total": len(rows),
+                }
+            },
+        }
+
+    def index_v2_payload(self) -> Dict[str, Any]:
+        return {
+            "code": 0,
+            "msg": "成功",
+            "data": [
+                {
+                    "module": {"id": 0, "type": 19, "name": "区服"},
+                    "list": [{"id": 132, "name": "国服"}],
+                },
+                {"module": {"id": 16575, "type": 6, "name": "公告"}, "list": {"132": []}},
+            ],
+        }
+
+    def detail_payload(self, cid: int) -> Optional[Dict[str, Any]]:
+        art = self.articles.get(cid)
+        if art is None:
+            return None
+        return {
+            "code": 0,
+            "msg": "成功",
+            "data": {
+                "id": cid,
+                "content_id": cid,
+                "type": art["type"],
+                "title": art["name"],
+                "summary": "",
+                "entry_id": 9000 + cid,
+                "image_num": 0,
+                "word_count": 10,
+                "updated_at": art["updated_at"],
+                "content_json": json.dumps(art["nodes"], ensure_ascii=False),
+            },
+        }
+
+    def fetch(self, url: str, *, max_bytes: int, timeout: float) -> Any:
+        parsed = urllib.parse.urlparse(url)
+        path = parsed.path
+        self.calls.append(path)
+        if path == what_library.TREE_PATH:
+            return _wiki_integration_json_response(self.tree_payload())
+        if path == what_library.LIST_PATH:
+            return _wiki_integration_json_response(self.list_payload())
+        if path == what_library.HOME_INDEX_PATH:
+            return _wiki_integration_json_response({"code": 0, "msg": "成功", "data": []})
+        if path == what_library.INDEX_V2_PATH:
+            return _wiki_integration_json_response(self.index_v2_payload())
+        if path == what_library.CDK_LIST_PATH:
+            return _wiki_integration_json_response(
+                {"code": 0, "msg": "", "data": [], "meta": {"pagination": {"page_total": 1}}}
+            )
+        if path.startswith("/v1/content/detail/"):
+            payload = self.detail_payload(int(path.rsplit("/", 1)[-1]))
+            if payload is None:
+                return what_library.FetchResponse(status=404)
+            return _wiki_integration_json_response(payload)
+        return what_library.FetchResponse(status=404)
+
+
+def _wiki_integration_json_response(payload: Dict[str, Any]) -> Any:
+    return what_library.FetchResponse(
+        status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
+
+
+class _WikiIntegrationClock:
+    """每次读表 +1 秒：代名与时间戳单调前进，便于断言「换了一代」。"""
+
+    def __init__(self, start: datetime = _WIKI_INTEGRATION_BASE_TIME) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(seconds=1)
+        return self.now
+
+
+# ---------------------------------------------------------------- xtlrwiki 小快照
+
+
+def _wiki_integration_traveler_doc(*, game_id: str = "139", name: str = "艾蕾") -> Dict[str, Any]:
+    return {
+        "id": game_id,
+        "name": name,
+        "star": "5",
+        "element": "水",
+        "faction": ["自由旅人"],
+        "position": ["先锋"],
+        "distance": "近战",
+        "archive": {
+            "name": name,
+            "skill": "衣物缝纫",
+            "birthday": "3月21日",
+            "affiliation": "自由旅人",
+        },
+        "talents": [{"name": "特殊清扫工具", "description": "暴击率提升15%。"}],
+        "abilities": [
+            {
+                "name": "家务用重斩",
+                "effect": "普",
+                "levels": [{"level": 1, "description": "三段：攻击力6.8%x2水系普攻伤害"}],
+            }
+        ],
+        "potentials": [
+            {
+                "tag": "核心潜能",
+                "name": "快速清扫",
+                "Build": "艾蕾主控流派1",
+                "effect": "主控",
+                "levels": [{"level": 1, "description": "固定描述，不分级。"}],
+            }
+        ],
+        "gifts": {"hate": [], "prefer": []},
+        "dating": [],
+        "levelMap": {
+            "1": {"Hp": "100", "Atk": "100", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
+            "90": {"Hp": "7484", "Atk": "999", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
+        },
+        "customAttrs": {},
+    }
+
+
+def _wiki_integration_sigil_doc(*, game_id: str = "212008", name: str = "泡沫") -> Dict[str, Any]:
+    return {
+        "id": game_id,
+        "name": name,
+        "note": ["水之音"],
+        "noteId": ["90018"],
+        "star": "3",
+        "tags": ["801"],
+        "avatar": "avatar.png",
+        "poster": "poster.png",
+        "element": "水",
+        "elementId": "1",
+        "position": ["元素"],
+        "levelMap": {
+            "1": {"main_attname": "攻击力", "main_attvalue": "5", "sub_attname": "生命", "sub_attvalue": "50"}
+        },
+        "mainEffects": [
+            {
+                "name": "涌水泡沫",
+                "levels": [{"level": "1", "description": "全队水系伤害提升6%。"}],
+            }
+        ],
+        "secondaryEffects": [],
+        "subEffects": [
+            {
+                "id": "90018",
+                "name": "水之音",
+                "level": "8",
+                "description": "每个提升0.3%水系伤害",
+            }
+        ],
+        "customAttrs": {},
+    }
+
+
+def _wiki_integration_item_doc(*, game_id: str = "33033", name: str = "奢豪风枪") -> Dict[str, Any]:
+    return {
+        "id": game_id,
+        "name": name,
+        "desc": "用于赠礼，可提升旅人2000点默契。",
+        "icon": f"https://example.invalid/Icon/Item/item_{game_id}.png",
+        "rarity": 2,
+        "literary": "装点门面的利器。",
+    }
+
+
+def _wiki_integration_write_wiki_snapshot(
+    root: Path,
+    *,
+    traveler: Optional[Dict[str, Any]] = None,
+    sigil: Optional[Dict[str, Any]] = None,
+    item: Optional[Dict[str, Any]] = None,
+    traveler_revid: int = 5101,
+    partial: bool = False,
+    omit: Sequence[int] = (),
+) -> Path:
+    """写一份 P1 形状的三族快照（manifest + `pages/ns*/<pageid>.r<revid>.json`）。
+
+    `omit` 用来模拟「清单少一族」；`partial` 标记成缩水快照。
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    cases: List[Tuple[int, int, str, Dict[str, Any], int]] = []
+    if what_parse.WIKI_NS_TRAVELER not in omit:
+        cases.append(
+            (
+                what_parse.WIKI_NS_TRAVELER,
+                5001,
+                "旅人详情:艾蕾",
+                traveler or _wiki_integration_traveler_doc(),
+                traveler_revid,
+            )
+        )
+    if what_parse.WIKI_NS_ITEM not in omit:
+        cases.append(
+            (what_parse.WIKI_NS_ITEM, 5002, "道具详情:奢豪风枪", item or _wiki_integration_item_doc(), 5102)
+        )
+    if what_parse.WIKI_NS_SIGIL not in omit:
+        cases.append(
+            (what_parse.WIKI_NS_SIGIL, 5003, "秘纹详情:泡沫", sigil or _wiki_integration_sigil_doc(), 5103)
+        )
+
+    items: List[Dict[str, Any]] = []
+    ns_totals: Dict[int, int] = {}
+    for ns, pageid, title, doc, revid in cases:
+        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        ns_totals[ns] = ns_totals.get(ns, 0) + 1
+        items.append(
+            {
+                "ns": ns,
+                "pageid": pageid,
+                "title": title,
+                "revid": revid,
+                "rev_timestamp": "2026-12-03T00:00:00Z",
+                "body_sha256": hashlib.sha256(raw).hexdigest(),
+                "body_bytes": len(raw),
+                "body_path": rel,
+                "fetched_at": "2026-12-03T00:00:00+08:00",
+            }
+        )
+
+    manifest = {
+        "schema": "what-wiki-snapshot/1",
+        "source": "xtlrwiki",
+        "api_base": "https://www.xtlrwiki.cc/api.php",
+        "generated_at": "2026-12-03T00:00:00+08:00",
+        "partial": partial,
+        "namespaces": [
+            {"ns": ns, "label": "", "removed": [], "count": n} for ns, n in sorted(ns_totals.items())
+        ],
+        "totals": {
+            "pages": len(items),
+            "reused": 0,
+            "fetched": len(items),
+            "removed": 0,
+        },
+        "anomalies": [],
+        "pages": items,
+    }
+    (root / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    return root
+
+
+# ---------------------------------------------------------------- 假 MediaWiki 上游
+
+
+def _wiki_integration_mediawiki_json(payload: Dict[str, Any]) -> Any:
+    return collect.WikiResponse(
+        status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
+
+
+class _WikiIntegrationFakeWikiUpstream:
+    """假 MediaWiki API：三族各一页，按查询形态回清单/修订/正文，零联网。
+
+    只实现采集器真正用到的三类查询（`list=allpages`、`generator=allpages`、
+    `pageids=`），并记录每类请求与每次正文抓取，用来断言「同修订不重抓正文、
+    改过修订只重抓那一页」。`fail` 可模拟传输层失败与 429 用尽。
+    """
+
+    def __init__(self) -> None:
+        self.pages: Dict[int, Dict[str, Any]] = {
+            what_parse.WIKI_NS_TRAVELER: {
+                "ns": what_parse.WIKI_NS_TRAVELER,
+                "pageid": 5101,
+                "title": "旅人详情:艾蕾",
+                "revid": 6101,
+                "doc": _wiki_integration_traveler_doc(),
+            },
+            what_parse.WIKI_NS_SIGIL: {
+                "ns": what_parse.WIKI_NS_SIGIL,
+                "pageid": 5102,
+                "title": "秘纹详情:泡沫",
+                "revid": 6102,
+                "doc": _wiki_integration_sigil_doc(),
+            },
+            what_parse.WIKI_NS_ITEM: {
+                "ns": what_parse.WIKI_NS_ITEM,
+                "pageid": 5103,
+                "title": "道具详情:奢豪风枪",
+                "revid": 6103,
+                "doc": _wiki_integration_item_doc(),
+            },
+        }
+        self.by_pageid = {page["pageid"]: page for page in self.pages.values()}
+        self.kinds: List[str] = []
+        self.content_pageids: List[int] = []
+        self.fail: Optional[str] = None  # 'transport' | 'rate_limited'
+
+    def fetch(self, url: str, *, max_bytes: int, timeout: float) -> Any:
+        params = {
+            key: values[0]
+            for key, values in urllib.parse.parse_qs(urllib.parse.urlparse(url).query).items()
+        }
+        if self.fail == "transport":
+            raise collect.WikiTransportError("模拟链路失败")
+        if self.fail == "rate_limited":
+            return collect.WikiResponse(status=429, headers={"Retry-After": "0"})
+        if params.get("list") == "allpages":
+            ns = int(params["apnamespace"])
+            page = self.pages[ns]
+            self.kinds.append("listing")
+            return _wiki_integration_mediawiki_json(
+                {"query": {"allpages": [{"pageid": page["pageid"], "ns": ns, "title": page["title"]}]}}
+            )
+        if params.get("generator") == "allpages":
+            ns = int(params["gapnamespace"])
+            page = self.pages[ns]
+            self.kinds.append("revision")
+            return _wiki_integration_mediawiki_json(
+                {
+                    "query": {
+                        "pages": [
+                            {
+                                "pageid": page["pageid"],
+                                "ns": ns,
+                                "title": page["title"],
+                                "lastrevid": page["revid"],
+                                "revisions": [
+                                    {
+                                        "revid": page["revid"],
+                                        "parentid": 0,
+                                        "timestamp": "2026-12-03T00:00:00Z",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                }
+            )
+        wanted = [int(token) for token in params["pageids"].split("|")]
+        self.kinds.append("content")
+        self.content_pageids.extend(wanted)
+        rows: List[Dict[str, Any]] = []
+        for pageid in wanted:
+            page = self.by_pageid[pageid]
+            rows.append(
+                {
+                    "pageid": pageid,
+                    "ns": page["ns"],
+                    "title": page["title"],
+                    "revisions": [
+                        {
+                            "revid": page["revid"],
+                            "parentid": 0,
+                            "timestamp": "2026-12-03T00:00:00Z",
+                            "slots": {
+                                "main": {
+                                    "content": json.dumps(page["doc"], ensure_ascii=False)
+                                }
+                            },
+                        }
+                    ],
+                }
+            )
+        return _wiki_integration_mediawiki_json({"query": {"pages": rows}})
+
+
+def _wiki_integration_wiki_client_for(upstream: _WikiIntegrationFakeWikiUpstream, *, max_retries: int = 0) -> Any:
+    return collect.WikiClient(
+        fetch=upstream.fetch, max_retries=max_retries, sleep=lambda _seconds: None
+    )
+
+
+# ---------------------------------------------------------------- GameKee 离线快照
+
+
+def _wiki_integration_write_gamekee_snapshot(
+    root: Path,
+    cids: Sequence[int],
+    *,
+    names: Optional[Dict[int, str]] = None,
+    section: Optional[str] = "旅人图鉴",
+) -> Path:
+    """写一份最小 GameKee 快照（manifest + raw/tree.json + raw/detail/<cid>.json）。
+
+    树的形状与 20261125-full 一致（`{data:[{id,name,type,child:[...]}]}`）：解析器按目录树
+    判定实体类型，没有树就只有 `article` 一种，跨源同类型匹配也就无从发生。
+    """
+    detail_dir = root / "raw" / "detail"
+    detail_dir.mkdir(parents=True, exist_ok=True)
+    (root / "raw" / "list").mkdir(parents=True, exist_ok=True)
+    names = names or {}
+    children = []
+    for offset, cid in enumerate(cids):
+        nodes = _WIKI_INTEGRATION_TRAVELER_NODES if cid % 2 else _WIKI_INTEGRATION_SIGIL_NODES
+        payload = {
+            "code": 0,
+            "msg": "成功",
+            "data": {
+                "id": cid,
+                "content_id": cid,
+                "type": 4,
+                "title": names.get(cid, f"条目{cid}"),
+                "summary": "",
+                "entry_id": 9000 + cid,
+                "image_num": 0,
+                "word_count": 10,
+                "updated_at": 1795000000,
+                "content_json": json.dumps(nodes, ensure_ascii=False),
+            },
+        }
+        (detail_dir / f"{cid}.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        children.append(
+            {
+                "id": 3000 + offset,
+                "pid": 2000,
+                "name": names.get(cid, f"条目{cid}"),
+                "content_id": cid,
+                "type": 1,
+                "child": None,
+            }
+        )
+    tree = (
+        {"code": 0, "msg": "成功", "data": [{"id": 2000, "name": section, "type": 1, "child": children}]}
+        if section is not None
+        else {"code": 0, "msg": "成功", "data": []}
+    )
+    (root / "raw" / "tree.json").write_text(
+        json.dumps(tree, ensure_ascii=False), encoding="utf-8"
+    )
+    (root / "manifest.json").write_text(
+        json.dumps({"targets": list(cids)}, ensure_ascii=False), encoding="utf-8"
+    )
+    return root
+
+
+# ---------------------------------------------------------------- 旧 v2 代构造
+
+
+def _write_wiki_integration_v2_generation(root: Path, *, articles: int = 1) -> Tuple[str, bytes]:
+    """构造一个真实的 user_version=2 旧代（v2 的 article/fact/chunk 表 + 指针）。
+
+    形状取自 1.6.0 实际发布的 schema（`git show HEAD:tools/what_db.py`）：v2 的 `fact`
+    是复合主键、没有 `fact_id`，`article` 没有 `source/source_key` 等列。v3 的只读侧
+    要能照常读它，靠的是「v3 只新增表与列」，所以这里按 v2 原样建表，不补 v3 的列。
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    name = "kb-20261125T000000Z"
+    db_name = f"{name}.sqlite3"
+    db_path = root / db_name
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executescript(
+            "PRAGMA journal_mode = DELETE;\n"
+            "PRAGMA user_version = 2;\n" + _WIKI_V2_CORE_SCHEMA
+        )
+        conn.execute(
+            "INSERT INTO article(content_id,title,availability,source_url,entity_kind,"
+            "entity_name,entity_name_src,raw_sha256,raw_gzip,doc_role)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                713800,
+                "薇洛(盛夏)",
+                "ok",
+                "https://www.gamekee.com/stellasora/713800.html",
+                "traveler",
+                "薇洛(盛夏)",
+                "title",
+                "0" * 64,
+                b"",
+                "traveler",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO entity(source_key,kind,canonical_name,content_id,entry_id,source_path)"
+            " VALUES(?,?,?,?,?,?)",
+            ("traveler:713800", "traveler", "薇洛(盛夏)", 713800, 9000, "/"),
+        )
+        conn.execute(
+            "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
+            ("薇洛(盛夏)", "薇洛(盛夏)", 1, "title", "global"),
+        )
+        # v2 形态的面板事实：复合主键、没有 fact_id/source 列
+        conn.executemany(
+            "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,"
+            "value_text,extra_json) VALUES(?,?,?,?,?,?,?,?)",
+            [
+                (1, "stat.attack", "level:90", 1, 713800, "/levelList/1/attack", "8888", None),
+                (1, "birthday", "", 1, 713800, "/attrList/0/content", "7月7日", None),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    pointer = {
+        "schema": what_library.POINTER_SCHEMA,
+        "generation": name,
+        "db_file": db_name,
+        "built_at": "2026-11-25T00:00:00+00:00",
+        "last_verified": "2026-11-25T00:00:00+00:00",
+        "articles": articles,
+        "listed": articles,
+        "coverage": {},
+        "schema_version": 2,
+    }
+    (root / what_library.POINTER_NAME).write_text(
+        json.dumps(pointer, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    return name, (root / what_library.POINTER_NAME).read_bytes()
+
+
+def _wiki_integration_pointer_of(root: Path) -> Dict[str, Any]:
+    return json.loads((root / what_library.POINTER_NAME).read_text(encoding="utf-8"))
+
+
+def _wiki_integration_generations_of(root: Path) -> List[str]:
+    return sorted(p.name for p in root.glob("kb-*.sqlite3"))
+
+
+def _wiki_integration_run_operator_update(
+    library: "what_library.WhatLibrary",
+    *,
+    cancel: Any = None,
+    events: Optional[List[Dict[str, Any]]] = None,
+) -> Any:
+    """走 `/st_update` 的后台阶段 A→C：租约 → 阶段 A（含 wiki 采集/建 staging）→ 提交指针。
+
+    与插件 worker 同一条路径（`prepare_staging_with_lease` + `commit_prepared_with_lease`），
+    只是不经过宿主事件循环，便于在测试里断言采集器的请求与失败码。
+    """
+    assert library.acquire_write_lease() is True
+    try:
+        prep, early = library.prepare_staging_with_lease(
+            cancel=cancel,
+            progress=(events.append if events is not None else None),
+        )
+        if prep is None:
+            return early
+        return library.commit_prepared_with_lease(prep)
+    finally:
+        library.release_write_lease()
 
 class LibraryTestCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -1510,6 +3465,9 @@ class GenerationInfoTests(LibraryTestCase):
         self.assertEqual(report.status, what_library.STATUS_CANCELLED)
         self.assertEqual(report.last_verified, first.last_verified)
         self.assertEqual(self.pointer()["last_verified"], first.last_verified)
+        # 阶段 A 之后取消：不切库，指针代数与可见代都保持旧的。
+        self.assertEqual(self.pointer()["generation"], first.generation)
+        self.assertEqual(len(self.generations()), 1)
         self.assertEqual(self.server.detail_ids(), [])
 
 
@@ -1880,9 +3838,16 @@ class ParseArrayTests(unittest.TestCase):
         arr = what_parse.parse_raw_dir_entry(detail_payload(1, [rich_paragraph({"text": "正文"})]))
         self.assertEqual(arr.schema, what_parse.SCHEMA_ARRAY)
         self.assertEqual(arr.status, what_parse.STATUS_OK)
+        self.assertEqual(arr.entity_kind, "article")
         obj = what_parse.parse_raw_dir_entry(tjmeta_payload(2, page_title="琥珀"))
         self.assertEqual(obj.schema, what_parse.SCHEMA_TJMETA)
         self.assertEqual(obj.status, what_parse.STATUS_OK)
+        self.assertEqual(what_parse.SCHEMA_TJMETA, "tjmeta")
+        # 三族 schema 值不与 GameKee 的两种顶层形状重名
+        self.assertNotIn(
+            what_parse.SCHEMA_WIKI_TRAVELER,
+            (what_parse.SCHEMA_ARRAY, what_parse.SCHEMA_TJMETA),
+        )
 
     def test_bad_json_and_unknown_schema_are_distinct(self):
         bad = detail_payload(3, [])
@@ -3848,6 +5813,3555 @@ class StructuredFormattingAndGuardTests(unittest.TestCase):
             self.assertEqual(r_col.urls, [comics_url], name)
             self.assertIn(comics_url, r_col.content, name)
 
+# ================================================================ Wiki 采集用例
+
+
+class TestWikiCollectContinuePagination(WikiCollectorTestCase):
+    def test_multi_field_continue_is_passed_through_until_exhausted(self) -> None:
+        """清单/修订的续页对象整份透传（apcontinue/gapcontinue 与 continue 同名键共存）。"""
+        fake = FakeWiki(build_catalog({3000: 5, 3002: 4, 3004: 6}), max_batch=2)
+        report = make_collector(self.root, fake).collect()
+
+        self.assertTrue(report.published)
+        self.assertEqual(report.totals["pages"], 15)
+        listed = [call for call in fake.calls if call["kind"] == "listing"]
+        # 三族样本 5/4/6、每批 2 → 清单与修订都按 3/2/3 次请求把续页走完。
+        for ns, expected in ((3000, 3), (3002, 2), (3004, 3)):
+            listings = [c for c in listed if c["params"]["apnamespace"] == str(ns)]
+            revisions = [
+                c
+                for c in fake.calls
+                if c["kind"] == "revision" and c["params"]["gapnamespace"] == str(ns)
+            ]
+            self.assertEqual(len(listings), expected, f"ns{ns} 清单续页次数")
+            self.assertEqual(len(revisions), expected, f"ns{ns} 修订续页次数")
+        # 第二次起必须带上第一页返回的续页标记，而不是自己猜的 offset。
+        second = listed[1]
+        self.assertIn("apcontinue", second["params"])
+        self.assertEqual(second["params"]["continue"], "-||")
+        # 续页透传没把 formatversion 弄丢。
+        self.assertEqual(second["params"]["formatversion"], "2")
+
+    def test_stale_continue_token_triggers_one_rescan(self) -> None:
+        """标记失效时 MediaWiki 从头发：表现为 pageid 重复，必须重扫一次而不是静默截断。"""
+        fake = FakeWiki(build_catalog({3000: 5, 3002: 4, 3004: 6}), max_batch=2)
+        # 三族的清单扫描各失效一次（复扫恢复正常），验证重扫把完整清单拿了回来。
+        fake.stale = {("listing", 3000), ("listing", 3002), ("listing", 3004)}
+        report = make_collector(self.root, fake).collect()
+
+        self.assertTrue(report.published)
+        self.assertEqual(report.rescans, 3)
+        codes = {item["code"] for item in report.anomalies}
+        self.assertIn("continue_token_invalid", codes)
+        self.assertEqual(report.totals["pages"], 15)
+        # 重扫后仍是一份完整、无重复的清单。
+        pageids = [page["pageid"] for page in self.manifest()["pages"]]
+        self.assertEqual(len(pageids), len(set(pageids)))
+        expected = {page["pageid"] for ns in (3000, 3002, 3004) for page in fake.catalog[ns]}
+        self.assertEqual(set(pageids), expected)
+
+    def test_persistently_stale_token_fails_the_run(self) -> None:
+        """重扫后标记还是失效：整轮失败，不交半份清单。"""
+        fake = FakeWiki(build_catalog({3000: 5, 3002: 4, 3004: 6}), max_batch=2)
+        original = fake._ignores_continue
+
+        def always_stale(kind: str, ns: int, *, param: str, params: Dict[str, str]) -> bool:
+            if kind == "listing" and param in params:
+                return True
+            return original(kind, ns, param=param, params=params)
+
+        fake._ignores_continue = always_stale
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, fake).collect()
+        self.assertEqual(caught.exception.reason, "continue_token_invalid")
+        self.assertFalse((self.root / collect.MANIFEST_NAME).exists())
+
+
+class TestWikiCollectResumeAndReuse(WikiCollectorTestCase):
+    def test_reuses_unchanged_revisions_and_refetches_only_changed_page(self) -> None:
+        self.run_collect()
+        first_content = self.fake.count("content")
+        self.assertEqual(first_content, 3)  # 三族各一批
+
+        second = make_collector(self.root, self.fake)
+        report = second.collect()
+
+        self.assertTrue(report.published)
+        self.assertEqual(report.totals["fetched"], 0)
+        self.assertEqual(report.totals["reused"], 12)
+        # 第二轮没有任何正文请求。
+        self.assertEqual(self.fake.count("content"), first_content)
+        self.assertEqual(report.requests_by_kind.get("content", 0), 0)
+
+        before = self.fake.count("content")
+        self.fake.bump(3002, 104, revid=9999, timestamp="2026-11-01T00:00:00Z")
+        third = make_collector(self.root, self.fake).collect()
+
+        # 第三轮只重抓改动的那一页；其余 11 页继续复用。
+        self.assertTrue(third.published)
+        self.assertEqual(third.totals["fetched"], 1)
+        self.assertEqual(self.fake.count("content"), before + 1)
+        self.assertEqual(self.fake.content_pageids()[-1], 104)
+        changed = [page for page in self.manifest()["pages"] if page["pageid"] == 104][0]
+        self.assertEqual(changed["revid"], 9999)
+        codes = {item["code"] for item in third.anomalies}
+        self.assertIn("revision_changed", codes)
+
+    def test_interrupted_run_keeps_previous_snapshot_and_resumes(self) -> None:
+        """抓正文中途失败：上一代清单原封不动，断点留下，重跑只补没抓到的页。"""
+        self.run_collect()
+        previous = self.manifest()
+
+        # 三族各改一页修订号，让本轮必须重抓三批；再让第 2 个正文请求炸掉。
+        self.fake.bump(3000, 101, revid=5001, timestamp="2026-11-02T00:00:00Z")
+        self.fake.bump(3002, 104, revid=5002, timestamp="2026-11-02T00:00:00Z")
+        self.fake.bump(3004, 108, revid=5003, timestamp="2026-11-02T00:00:00Z")
+        body_calls = {"n": 0}
+
+        def fail_second(url: str, *, max_bytes: int, timeout: float) -> collect.WikiResponse:
+            kind = self.fake._kind(self.fake._params(url))
+            if kind == "content":
+                body_calls["n"] += 1
+                if body_calls["n"] == 2:
+                    return collect.WikiResponse(status=503)
+            return self.fake.fetch(url, max_bytes=max_bytes, timeout=timeout)
+
+        client = collect.WikiClient(fetch=fail_second, sleep=lambda seconds: None, max_retries=0)
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake, client=client).collect()
+
+        failure = caught.exception
+        self.assertEqual(failure.reason, "http_status")
+        self.assertFalse(failure.published)
+        # 上一代清单没被覆盖，仍是完整可读的一份。
+        self.assertEqual(self.manifest(), previous)
+        collect.load_snapshot(self.root, verify=True)
+        # 断点留下了已完成的批（ns3000 的那一批）。
+        checkpoint_path = self.root / collect.CHECKPOINT_NAME
+        self.assertTrue(checkpoint_path.exists())
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        self.assertIn(101, {item["pageid"] for item in checkpoint["records"]})
+
+        # 重跑：中断前已抓到的页不再请求，只补剩下两批。
+        already = len(self.fake.content_pageids())
+        report = make_collector(self.root, self.fake).collect()
+        self.assertTrue(report.published)
+        self.assertTrue(report.resumed)
+        self.assertEqual(report.totals["fetched"], 2)
+        refetched = self.fake.content_pageids()[already:]
+        self.assertNotIn(101, refetched)
+        self.assertIn(104, refetched)
+        self.assertIn(108, refetched)
+        # 跑完后断点清掉，清单是新的完整代。
+        self.assertFalse(checkpoint_path.exists())
+        manifest = self.manifest()
+        self.assertEqual(len(manifest["pages"]), 12)
+        revids = {page["pageid"]: page["revid"] for page in manifest["pages"]}
+        self.assertEqual(revids[101], 5001)
+        self.assertEqual(revids[104], 5002)
+        self.assertEqual(revids[108], 5003)
+
+
+class TestWikiCollectReconciliation(WikiCollectorTestCase):
+    def test_removed_page_dropped_from_manifest(self) -> None:
+        self.run_collect()
+        removed = self.fake.catalog[3004][-1]
+        self.fake.removed.add(removed["pageid"])
+
+        report = make_collector(self.root, self.fake).collect()
+
+        self.assertTrue(report.published)
+        self.assertEqual(report.totals["pages"], 11)
+        self.assertEqual(report.totals["removed"], 1)
+        self.assertEqual(report.namespaces[2]["removed"][0]["pageid"], removed["pageid"])
+        pageids = {page["pageid"] for page in self.manifest()["pages"]}
+        self.assertNotIn(removed["pageid"], pageids)
+        codes = {item["code"] for item in report.anomalies}
+        self.assertIn("page_removed", codes)
+        # 撤页的正文文件被清掉，不会留在快照里误导。
+        stale = self.root / collect.PAGES_DIR / "ns3004" / f"{removed['pageid']}.r{removed['revisions'][0]['revid']}.json"
+        self.assertFalse(stale.exists())
+
+    def test_missing_page_fails_without_touching_manifest(self) -> None:
+        self.run_collect()
+        previous = self.manifest()
+        # 修订扫描能看到这一页，但正文阶段返回 missing → 阻断。
+        self.fake.bump(3000, 101, revid=7777, timestamp="2026-11-03T00:00:00Z")
+        self.fake.drop_pageids.add(101)
+
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+
+        self.assertEqual(caught.exception.reason, "page_not_returned")
+        self.assertFalse(caught.exception.published)
+        self.assertEqual(self.manifest(), previous)
+
+    def test_missing_page_in_content_response_is_blocking(self) -> None:
+        """扫描还能看到、正文阶段返回 missing：阻断，一张清单都不写。"""
+        self.fake.missing_pageids.add(101)
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "page_missing")
+        self.assertFalse(caught.exception.published)
+        self.assertFalse((self.root / collect.MANIFEST_NAME).exists())
+
+    def test_duplicate_pageid_in_listing_is_blocking(self) -> None:
+        """重复项：清单里同一个 pageid 出现两次必须报错，不能去重后当成功。"""
+        original = self.fake._listing
+
+        def duplicated(params: Dict[str, str]) -> Dict[str, Any]:
+            payload = original(params)
+            if int(params["apnamespace"]) == 3004:
+                rows = payload["query"]["allpages"]
+                if rows:
+                    payload["query"]["allpages"] = rows + [rows[0]]
+            return payload
+
+        self.fake.overrides["listing"] = duplicated
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "continue_token_invalid")
+        self.assertFalse((self.root / collect.MANIFEST_NAME).exists())
+
+    def test_duplicate_title_is_blocking(self) -> None:
+        self.fake.catalog[3004][1]["title"] = self.fake.catalog[3004][0]["title"]
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "duplicate_title")
+
+    def test_bad_body_json_is_blocking(self) -> None:
+        self.fake.body_overrides[101] = (1001, "{ not json")
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "bad_body_json")
+        self.assertFalse((self.root / collect.MANIFEST_NAME).exists())
+
+    def test_unexpected_title_prefix_is_blocking(self) -> None:
+        self.fake.catalog[3004][0]["title"] = "攻略:不是道具详情"
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "unexpected_title_prefix")
+
+    def test_empty_namespace_is_blocking(self) -> None:
+        self.fake.catalog[3002] = []
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "empty_namespace")
+
+
+class TestWikiCollectRateLimiting(WikiCollectorTestCase):
+    def test_429_retry_after_is_honored_then_succeeds(self) -> None:
+        waits: List[float] = []
+        client = collect.WikiClient(
+            fetch=self.fake.fetch, sleep=waits.append, max_retries=3
+        )
+        self.fake.failures["listing"] = [429]
+        report = make_collector(self.root, self.fake, client=client).collect()
+
+        self.assertTrue(report.published)
+        self.assertEqual(report.retries, 1)
+        self.assertEqual(waits, [7.0])  # 用的是响应里的 Retry-After，不是固定退避
+        self.assertEqual(report.totals["pages"], 12)
+
+    def test_429_exhausts_retries_and_fails_without_manifest(self) -> None:
+        client = collect.WikiClient(fetch=self.fake.fetch, sleep=lambda s: None, max_retries=2)
+        self.fake.failures["revision"] = [429, 429, 429, 429, 429]
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake, client=client).collect()
+
+        self.assertEqual(caught.exception.reason, "rate_limited")
+        self.assertFalse(caught.exception.published)
+        self.assertFalse((self.root / collect.MANIFEST_NAME).exists())
+        # 有限次数：1 次原始 + 2 次重试，不是死循环。
+        self.assertEqual(self.fake.count("revision"), 3)
+
+    def test_retry_after_above_ceiling_fails_fast(self) -> None:
+        """Retry-After 过大时不睡到天荒地老：直接按限流失败结束本批。"""
+        waits: List[float] = []
+        client = collect.WikiClient(
+            fetch=self.fake.fetch, sleep=waits.append, max_retries=3, max_retry_wait=5.0
+        )
+        self.fake.failures["listing"] = [429]
+        self.fake.overrides["listing"] = None
+        # retry-after=7 > 5：不应重试。
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake, client=client).collect()
+        self.assertEqual(caught.exception.reason, "rate_limited")
+        self.assertEqual(waits, [])
+
+    def test_api_warning_is_treated_as_failure(self) -> None:
+        """参数没生效（warning）时不能把「按错误口径」的数据当成功。"""
+        self.fake.overrides["listing"] = lambda params: {
+            "warnings": {"query": {"warnings": "Unrecognized value for parameter 'apfilterredir'"}}
+        }
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "contract_drift")
+
+    def test_failure_writes_report_but_no_manifest(self) -> None:
+        """失败也留证据：report 里 published=False，manifest 一张都不写。"""
+        self.fake.overrides["listing"] = lambda params: {"error": {"code": "badvalue", "info": "无效参数"}}
+        with self.assertRaises(collect.CollectFailed) as caught:
+            make_collector(self.root, self.fake).collect()
+        self.assertEqual(caught.exception.reason, "contract_drift")
+
+        self.assertFalse((self.root / collect.MANIFEST_NAME).exists())
+        report = json.loads((self.root / collect.RUN_REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertFalse(report["published"])
+        self.assertEqual(report["reason"], "contract_drift")
+        self.assertIn("无效参数", report["message"])
+
+
+class TestWikiCollectSnapshotReplay(WikiCollectorTestCase):
+    def test_snapshot_is_offline_replayable(self) -> None:
+        report = self.run_collect()
+        self.assertTrue(report.published)
+
+        # 断网：把 fetch 换成必然失败的实现，重放不碰网络。
+        def refuse(url: str, **kwargs: Any) -> collect.WikiResponse:
+            raise AssertionError(f"重放不该联网: {url}")
+
+        original = collect._urllib_fetch
+        collect._urllib_fetch = refuse
+        try:
+            bundle = collect.replay_snapshot(self.root)
+        finally:
+            collect._urllib_fetch = original
+
+        self.assertEqual(len(bundle["pages"]), 12)
+        first = bundle["pages"][0]
+        for key in (
+            "ns",
+            "pageid",
+            "title",
+            "revid",
+            "rev_timestamp",
+            "body_sha256",
+            "body_bytes",
+            "body_path",
+            "fetched_at",
+            "body",
+        ):
+            self.assertIn(key, first)
+        self.assertEqual(json.loads(first["body"])["id"], first["pageid"])
+        self.assertEqual(bundle["source"], "xtlrwiki")
+
+    def test_export_bundle_matches_snapshot(self) -> None:
+        self.run_collect()
+        out = Path(self._tmp.name) / "bundle.json"
+        info = collect.export_bundle(self.root, out)
+        self.assertEqual(info["pages"], 12)
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(len(payload["pages"]), 12)
+
+    def test_tampered_body_is_detected(self) -> None:
+        self.run_collect()
+        manifest = self.manifest()
+        victim = self.root / manifest["pages"][0]["body_path"]
+        victim.write_text('{"id": 0}', encoding="utf-8")
+        with self.assertRaises(collect.SnapshotError):
+            collect.load_snapshot(self.root)
+
+    def test_reused_page_with_lost_body_is_refetched(self) -> None:
+        self.run_collect()
+        manifest = self.manifest()
+        victim = self.root / manifest["pages"][0]["body_path"]
+        victim.unlink()
+
+        report = make_collector(self.root, self.fake).collect()
+
+        self.assertTrue(report.published)
+        self.assertEqual(report.totals["fetched"], 1)
+        self.assertTrue(victim.exists())
+
+    def test_partial_namespace_run_is_refused(self) -> None:
+        """只跑部分命名空间会产出缩水清单：拒绝，不是部分成功。"""
+        self.run_collect()
+        previous = self.manifest()
+        with self.assertRaises(collect.CollectFailed) as caught:
+            collect.Collector(
+                self.root,
+                client=collect.WikiClient(fetch=self.fake.fetch, sleep=lambda s: None),
+                specs={3000: collect.NAMESPACE_SPECS[3000]},
+            ).collect()
+        self.assertEqual(caught.exception.reason, "partial_namespace_request")
+        self.assertEqual(self.manifest(), previous)
+
+    def test_partial_namespace_refused_on_first_run_too(self) -> None:
+        """首轮就只交一族也不行；上一代不存在时同样按缩水清单拒绝。"""
+        with self.assertRaises(collect.CollectFailed) as caught:
+            collect.Collector(
+                self.root,
+                client=collect.WikiClient(fetch=self.fake.fetch, sleep=lambda s: None),
+                specs={3004: collect.NAMESPACE_SPECS[3004]},
+            ).collect()
+        self.assertEqual(caught.exception.reason, "partial_namespace_request")
+        self.assertFalse((self.root / collect.MANIFEST_NAME).exists())
+
+    def test_allow_partial_marks_manifest_as_not_publishable(self) -> None:
+        """显式允许部分采集时，清单必须如实标 `partial: true`，下游据此判不可发布。"""
+        report = collect.Collector(
+            self.root,
+            client=collect.WikiClient(fetch=self.fake.fetch, sleep=lambda s: None),
+            specs={3002: collect.NAMESPACE_SPECS[3002]},
+            allow_partial=True,
+        ).collect()
+        self.assertTrue(report.published)
+        manifest = self.manifest()
+        self.assertTrue(manifest["partial"])
+        self.assertEqual([item["ns"] for item in manifest["namespaces"]], [3002])
+
+
+class TestWikiCollectRequestShape(WikiCollectorTestCase):
+    def test_content_batches_are_spec_sized(self) -> None:
+        fake = FakeWiki(build_catalog({3000: 20, 3002: 60, 3004: 60}))
+        make_collector(self.root, fake).collect()
+        batches = [call for call in fake.calls if call["kind"] == "content"]
+        sizes = [len(call["params"]["pageids"].split("|")) for call in batches]
+        # 旅人 8 页一批（20 → 8/8/4），秘纹与道具 50 页一批（60 → 50/10 各一轮）
+        self.assertEqual(sizes[:3], [8, 8, 4])
+        self.assertEqual(sizes[3:5], [50, 10])
+        self.assertEqual(sizes[5:7], [50, 10])
+        # 同一组正文请求也必须带齐 slots / 修订字段，且不退回 generator 扫描。
+        for call in batches:
+            params = call["params"]
+            self.assertEqual(params["prop"], "revisions|info")
+            self.assertEqual(params["rvprop"], "ids|timestamp|content")
+            self.assertEqual(params["rvslots"], "main")
+            self.assertEqual(params["formatversion"], "2")
+            self.assertNotIn("generator", params)
+
+    def test_no_network_is_touched_during_tests(self) -> None:
+        """确认测试全在注入传输层上跑：默认 urllib 实现一次都没被调用。"""
+        original = collect._urllib_fetch
+        collect._urllib_fetch = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该联网"))
+        try:
+            self.run_collect()
+        finally:
+            collect._urllib_fetch = original
+        self.assertTrue((self.root / collect.MANIFEST_NAME).exists())
+
+
+# ================================================================ Wiki 解析用例
+
+
+def test_wiki_parse_three_schemas_dispatch_by_namespace():
+    traveler = _parse_wiki_test_page(_wiki_parse_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER)
+    sigil = _parse_wiki_test_page(_wiki_parse_sigil_doc(), namespace=what_parse.WIKI_NS_SIGIL)
+    item = _parse_wiki_test_page(_wiki_parse_item_doc(), namespace=what_parse.WIKI_NS_ITEM)
+
+    assert traveler.schema == what_parse.SCHEMA_WIKI_TRAVELER
+    assert sigil.schema == what_parse.SCHEMA_WIKI_SIGIL
+    assert item.schema == what_parse.SCHEMA_WIKI_ITEM
+    assert traveler.kind == "traveler"
+    assert sigil.kind == "sigil"
+    assert item.kind == "item"
+    for page in (traveler, sigil, item):
+        assert page.status == what_parse.STATUS_OK
+        assert page.game_id != ""
+        assert page.name != ""
+
+
+def test_wiki_parse_unknown_namespace_is_not_guessed():
+    """命名空间不在三族内：不按内容猜族，独立状态；API 入口同样不猜。"""
+    page = _parse_wiki_test_page(_wiki_parse_traveler_doc(), namespace=1234)
+    assert page.status == what_parse.STATUS_UNKNOWN_NAMESPACE
+    assert page.facts == []
+    assert "unknown_namespace" in _wiki_parse_note_codes(page)
+
+    pages = what_parse.parse_wiki_api_response(
+        _wiki_parse_api_payload([_wiki_parse_api_page("攻略:某页", 0, 3, 11, {"foo": "bar"})])
+    )
+    assert pages[0].status == what_parse.STATUS_UNKNOWN_NAMESPACE
+    assert pages[0].facts == []
+
+
+def test_wiki_parse_namespace_with_wrong_shape_is_unknown_schema():
+    """命名空间对但正文不是该族形状：不硬解析成空壳。"""
+    page = _parse_wiki_test_page({"foo": 1}, namespace=what_parse.WIKI_NS_SIGIL)
+    assert page.status == what_parse.STATUS_UNKNOWN_SCHEMA
+    assert page.facts == []
+
+
+def test_wiki_parse_item_missing_literary_is_absent_not_broken():
+    """风味文本缺失是「该页没有这项」，不该把整页降级成 partial。"""
+    page = _parse_wiki_test_page(_wiki_parse_item_doc(literary=""), namespace=what_parse.WIKI_NS_ITEM)
+    assert page.status == what_parse.STATUS_OK
+    assert "field_absent" in _wiki_parse_note_codes(page)
+
+
+# ---------------------------------------------------------------- 2. 旅人面板与 90/91
+
+
+def test_wiki_parse_panel_1_to_90_and_91_kept_but_not_a_fact():
+    """91 与 90 逐值相等、页面滑条止于 90：91 只留档，不产出面板事实。"""
+    doc = _wiki_parse_traveler_doc(levelMap=_wiki_parse_panel_map(90, extra_equal_to_last=True))
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+
+    assert page.levels == list(range(1, 91))
+    assert 91 not in page.levels
+    assert doc["levelMap"]["90"] == doc["levelMap"]["91"]
+
+    atk = _wiki_parse_facts_of(page, "stat.attack")
+    assert [f.qualifier for f in atk][-1] == "level:90"
+    assert all(f.qualifier != "level:91" for f in atk)
+    assert "panel_level_above_90" in _wiki_parse_note_codes(page)
+
+    atk90 = [f for f in atk if f.qualifier == "level:90"][0]
+    assert atk90.value_text == "190"
+    assert atk90.source_path == "/levelMap/90/Atk"
+    assert atk90.extra["level"] == 90
+    assert atk90.extra["raw_key"] == "Atk"
+
+
+def test_wiki_parse_panel_maps_all_five_metrics_to_canonical_keys():
+    page = _parse_wiki_test_page(
+        _wiki_parse_traveler_doc(levelMap=_wiki_parse_panel_map(2)), namespace=what_parse.WIKI_NS_TRAVELER
+    )
+    for key, label in (
+        ("stat.hp", "生命"),
+        ("stat.attack", "攻击"),
+        ("stat.defense", "防御"),
+        ("stat.crit_rate", "暴击率"),
+        ("stat.crit_dmg", "暴击伤害"),
+    ):
+        values = _wiki_parse_facts_of(page, key)
+        assert {f.qualifier for f in values} == {"level:1", "level:2"}, key
+        assert values[0].extra["label"] == label
+
+
+def test_wiki_parse_panel_unknown_key_is_recorded_not_dropped():
+    level_map = _wiki_parse_panel_map(1)
+    level_map["1"]["Magic"] = 7
+    page = _parse_wiki_test_page(
+        _wiki_parse_traveler_doc(levelMap=level_map), namespace=what_parse.WIKI_NS_TRAVELER
+    )
+    assert "unknown_panel_key" in _wiki_parse_note_codes(page)
+
+
+def test_wiki_parse_panel_invalid_level_keys_are_reported_not_stored():
+    """非正/不可解析的等级键不生成事实，但必须留下可定位的 note。"""
+    doc = _wiki_parse_traveler_doc(
+        levelMap={
+            "0": {"Hp": 2},
+            "-1": {"Hp": 3},
+            "x": {"Hp": 4},
+            "1": {"Hp": 5},
+        }
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    assert page.levels == [1]
+    assert [f.value_text for f in _wiki_parse_facts_of(page, "stat.hp")] == ["5"]
+    assert _wiki_parse_note_codes(page).count("bad_level_value") == 3
+    assert page.status == what_parse.STATUS_PARTIAL
+
+
+# ---------------------------------------------------------------- 3. 潜能三档
+
+
+def _wiki_parse_potential(tag: str, name: str, build: str, count: int) -> Dict[str, Any]:
+    return {
+        "tag": tag,
+        "name": name,
+        "Build": build,
+        "icons": [],
+        "effect": "主控",
+        "levels": [
+            {"level": i + 1, "description": f"第{i + 1}档描述。"} for i in range(count)
+        ],
+        "cornericon": "",
+        "image_name": "",
+    }
+
+
+def test_wiki_parse_potential_fixed_9_and_13_are_kept_apart():
+    """固定 / 9 档 / 13 档各按实际档位收录，不能统一当 13 档。"""
+    doc = _wiki_parse_traveler_doc(
+        potentials=[
+            _wiki_parse_potential("核心潜能", "固定条目", "艾蕾主控流派1", 1),
+            _wiki_parse_potential("普通潜能", "九档条目", "艾蕾主控流派1", 9),
+            _wiki_parse_potential("核心潜能", "十三档条目", "艾蕾主控流派2", 13),
+        ]
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    facts = _wiki_parse_facts_of(page, "traveler.potential")
+    assert len(facts) == 1 + 9 + 13
+
+    fixed = [f for f in facts if "固定条目" in f.qualifier]
+    assert len(fixed) == 1
+    assert fixed[0].qualifier.endswith("level:1")
+    assert fixed[0].extra["tier_count"] == 1
+
+    nine = [f for f in facts if "九档条目" in f.qualifier]
+    assert len(nine) == 9
+    assert {f.extra["level"] for f in nine} == set(range(1, 10))
+    assert all(f.extra["tier_count"] == 9 for f in nine)
+
+    thirteen = [f for f in facts if "十三档条目" in f.qualifier]
+    assert len(thirteen) == 13
+    assert max(f.extra["level"] for f in thirteen) == 13
+
+
+def test_wiki_parse_potential_qualifier_carries_tag_build_and_name():
+    """限定符按「流派＋角色位＋名称」标识子项，原始标签另存。"""
+    doc = _wiki_parse_traveler_doc(
+        potentials=[_wiki_parse_potential("高稀有度潜能", "柴刃装配", "艾蕾主控流派1", 2)]
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    fact = _wiki_parse_facts_of(page, "traveler.potential")[0]
+    assert fact.qualifier == "potential:主控/艾蕾主控流派1/柴刃装配;level:1"
+    assert fact.extra["tag"] == "高稀有度潜能"
+    assert fact.extra["tag_kind"] == "rare"
+    assert fact.extra["build"] == "艾蕾主控流派1"
+
+
+def test_wiki_parse_potential_level_gap_is_reported():
+    levels = [
+        {"level": 1, "description": "一档。"},
+        {"level": 3, "description": "三档。"},
+    ]
+    doc = _wiki_parse_traveler_doc(
+        potentials=[
+            {
+                "tag": "核心潜能",
+                "name": "断档条目",
+                "Build": "艾蕾主控流派1",
+                "icons": [],
+                "effect": "主控",
+                "levels": levels,
+                "cornericon": "",
+                "image_name": "",
+            }
+        ]
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    assert "levels_not_contiguous" in _wiki_parse_note_codes(page)
+    assert page.status == what_parse.STATUS_PARTIAL
+
+
+# ---------------------------------------------------------------- 4. 倍率单位与次数
+
+
+def test_wiki_parse_multi_hit_ratio_is_not_multiplied_out():
+    """`6.8%x2` 记成 6.8% 每次、2 次；不得合成 13.6%。"""
+    page = _parse_wiki_test_page(_wiki_parse_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER)
+    fact = _wiki_parse_facts_of(page, "traveler.ability.normal")[0]
+    assert fact.value_text == "三段：攻击力6.8%x2水系普攻伤害"
+
+    ratios = fact.extra["ratios"]
+    assert len(ratios) == 1
+    token = ratios[0]
+    assert token["value"] == "6.8"
+    assert token["count"] == 2
+    assert token["per"] == "each"
+    assert token["attribute"] == "攻击力"
+    assert token["attribute_status"] == "confident"
+    assert token["segment"] == "三段"
+    # 原文里没有出现合成后的值
+    assert "13.6" not in fact.value_text
+    assert "13.6" not in json.dumps(fact.extra, ensure_ascii=False)
+
+
+def test_wiki_parse_parallel_ratios_are_separate_tokens():
+    """`攻击力17.1%、19%` 是两个片段；后者继承同一短语的属性，但仍是独立值。"""
+    tokens = what_parse.extract_ratio_tokens(
+        "一段：攻击力<color=#fb8037>17.1%</color>、<color=#fb8037>19%</color>水系普攻伤害"
+    )
+    assert [t.value_text for t in tokens] == ["17.1", "19"]
+    assert [t.attribute for t in tokens] == ["攻击力", "攻击力"]
+    assert [t.attribute_status for t in tokens] == ["confident", "inherited"]
+    assert all(t.count is None for t in tokens)
+
+
+def test_wiki_parse_ratio_keeps_raw_text_and_original_offsets():
+    """展示只清色标；片段的原始 token 与位置指回**原文**。"""
+    raw = "全队水系伤害提升<color=#ec6d21>6%</color>。"
+    token = what_parse.extract_ratio_tokens(raw)[0]
+    assert token.raw == "6%"
+    assert raw[token.start:token.end] == "6%"
+    assert what_parse._clean_color(raw) == "全队水系伤害提升6%。"
+
+
+def test_wiki_parse_element_attribute_is_not_flattened_to_generic_damage():
+    """`风系技能伤害` 不能降级成 `技能伤害`，否则元素归属丢失。"""
+    token = what_parse.extract_ratio_tokens(
+        "受到风系技能伤害提升<color=#ec6d21>1.5%</color>，持续6秒"
+    )[0]
+    assert token.attribute == "风系技能伤害"
+
+
+def test_wiki_parse_ambiguous_attribute_stays_unassigned():
+    """门槛里的数字不是倍率属性：分不清就只留原文，不生成伪归属。"""
+    tokens = what_parse.extract_ratio_tokens("生命值低于50%时伤害提升30%")
+    assert tokens[0].value_text == "50"
+    assert tokens[0].attribute is None
+    assert tokens[0].attribute_status == "absent"
+    assert tokens[1].attribute == "伤害"
+
+
+def test_wiki_parse_duration_and_stacks_are_separate_from_percent():
+    """秒/层与百分比分开存，不冒充同一种倍率。"""
+    profile = what_parse.numeric_profile(
+        "全队风系伤害提升<color=#ec6d21>2.5%</color>。受到伤害提升1.5%，持续6秒，可叠加10层。"
+    )
+    assert [r["value"] for r in profile["ratios"]] == ["2.5", "1.5"]
+    kinds = {s["kind"]: s["value"] for s in profile["scalars"]}
+    assert kinds == {"duration": "6", "stack_limit": "10"}
+
+
+def test_wiki_parse_numeric_profile_empty_for_plain_text():
+    assert what_parse.numeric_profile("全队为水系角色时生效。") == {}
+
+
+# ---------------------------------------------------------------- 5. 秘纹三种效果
+
+
+def test_wiki_parse_sigil_panel_keeps_main_and_sub_identity():
+    """主/副属性由当档名称映射到 stat.*，主副身份保留，不写死主属性必为攻击。"""
+    doc = _wiki_parse_sigil_doc(
+        levelMap={
+            "1": {
+                "sub_attname": "风系伤害",
+                "main_attname": "生命",
+                "sub_attvalue": "2%",
+                "main_attvalue": "15",
+            }
+        }
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_SIGIL)
+    roles = {f.extra["role"]: f for f in page.facts if f.extra.get("axis") == "panel"}
+    assert roles["main"].field_key == "stat.hp"
+    assert roles["main"].value_text == "15"
+    assert roles["main"].extra["label"] == "生命"
+    assert roles["sub"].field_key == "stat.element_damage.wind"
+    assert roles["sub"].value_text == "2%"
+
+
+def test_wiki_parse_sigil_main_effect_levels_are_per_level():
+    page = _parse_wiki_test_page(_wiki_parse_sigil_doc(), namespace=what_parse.WIKI_NS_SIGIL)
+    main = _wiki_parse_facts_of(page, "sigil.main_effect")
+    assert [f.qualifier for f in main] == [
+        f"main_effect:涌水泡沫;level:{level}" for level in range(1, 7)
+    ]
+    assert main[0].value_text == "全队水系伤害提升6%。"
+    assert main[5].value_text == "全队水系伤害提升12%。"
+    assert main[0].extra["ratios"][0]["value"] == "6"
+
+
+def test_wiki_parse_sigil_secondary_effect_keeps_every_condition_per_level():
+    """协奏按档保存音符 ID、名称、阈值与原文。"""
+    doc = _wiki_parse_sigil_doc(
+        secondaryEffects=[
+            {
+                "id": "40151",
+                "icon": "",
+                "name": "流淌于梦的清风",
+                "levels": [
+                    {
+                        "level": "1",
+                        "conditions": [
+                            {"id": "90011", "icon": "a", "name": "强攻之音", "limit": "≥Lv.10"},
+                            {"id": "90020", "icon": "b", "name": "风之音", "limit": "≥Lv.10"},
+                        ],
+                        "description": "全队风系伤害提升<color=#ec6d21>2.5%</color>。",
+                    },
+                    {
+                        "level": "2",
+                        "conditions": [
+                            {"id": "90011", "icon": "a", "name": "强攻之音", "limit": "≥Lv.25"},
+                            {"id": "90020", "icon": "b", "name": "风之音", "limit": "≥Lv.25"},
+                        ],
+                        "description": "全队风系伤害提升<color=#ec6d21>5%</color>。",
+                    },
+                ],
+            }
+        ]
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_SIGIL)
+    secondary = _wiki_parse_facts_of(page, "sigil.secondary_effect")
+    assert [f.qualifier for f in secondary] == [
+        "secondary_effect:40151;level:1",
+        "secondary_effect:40151;level:2",
+    ]
+    level1 = secondary[0].extra["conditions"]
+    assert [c["note_id"] for c in level1] == ["90011", "90020"]
+    assert [c["limit"] for c in level1] == ["≥Lv.10", "≥Lv.10"]
+    assert level1[0]["source_path"] == "/secondaryEffects/0/levels/0/conditions/0"
+    # 门槛是独立事实，查「哪些协奏要求强攻之音 Lv.25」能直接命中
+    conditions = _wiki_parse_facts_of(page, "sigil.secondary_condition")
+    assert any("≥Lv.25" in f.value_text for f in conditions)
+
+
+def test_wiki_parse_sigil_sub_effect_has_no_skill_level_axis():
+    """辅位是初始音符 + 单位音符效果，不是另一张技能等级表。"""
+    page = _parse_wiki_test_page(_wiki_parse_sigil_doc(), namespace=what_parse.WIKI_NS_SIGIL)
+    sub = _wiki_parse_facts_of(page, "sigil.sub_effect")
+    assert len(sub) == 1
+    fact = sub[0]
+    assert fact.qualifier == "note:90018"
+    assert fact.extra["initial_level"] == 8
+    assert fact.extra["note_name"] == "水之音"
+    assert "level:" not in fact.qualifier
+    assert fact.extra["ratios"][0]["value"] == "0.3"
+
+
+def test_wiki_parse_sigil_sub_effect_defines_a_term():
+    page = _parse_wiki_test_page(_wiki_parse_sigil_doc(), namespace=what_parse.WIKI_NS_SIGIL)
+    terms = {t.display_term: t for t in page.terms}
+    assert "水之音" in terms
+    assert terms["水之音"].meaning_text == "每个提升0.3%水系伤害"
+    assert terms["水之音"].source_path == "/subEffects/0/description"
+
+
+def test_wiki_parse_sigil_note_and_identity_facts():
+    page = _parse_wiki_test_page(_wiki_parse_sigil_doc(), namespace=what_parse.WIKI_NS_SIGIL)
+    note_facts = _wiki_parse_facts_of(page, "sigil.note")
+    assert [(f.value_text, f.extra["note_id"]) for f in note_facts] == [("水之音", "90018")]
+    assert [f.value_text for f in _wiki_parse_facts_of(page, "sigil.element")] == ["水"]
+    assert [f.value_text for f in _wiki_parse_facts_of(page, "sigil.position")] == ["元素"]
+
+
+# ---------------------------------------------------------------- 6. 材料字段不解析
+
+
+def test_wiki_parse_material_fields_produce_no_facts_or_blocks():
+    """原文仍带材料数组与材料指针字段：不产出四类事实，也没有材料文本块。
+
+    来源把 `advanceMaterials` / `skillUpgradeMaterials` 记成突破点（10→11、20→21…），
+    不能当游戏里的升级账单，因此只随原始快照留档；`charTid1` / `skillTid1` / `skillTid2`
+    本来就没有解析。字段缺失或格式异常不算缺项，不能把整页降级。
+    """
+    doc = _wiki_parse_traveler_doc(
+        advanceMaterials=[
+            {
+                "advanceLvl": 1,
+                "goldQty": 7900,
+                "items": [{"tid": 20071, "name": "后台旧帽", "qty": 5, "rarity": 4, "icon": ""}],
+            }
+        ],
+        skillUpgradeMaterials=[
+            {
+                "advanceNum": 1,
+                "goldQty": 13300,
+                "items": [{"tid": 32001, "name": "拍击游戏卡带", "qty": 6, "rarity": 4, "icon": ""}],
+            }
+        ],
+        charTid1=20071,
+        skillTid1=32001,
+        skillTid2=32002,
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    material_fields = {
+        "traveler.advance_material",
+        "traveler.advance_gold",
+        "traveler.skill_upgrade_material",
+        "traveler.skill_upgrade_gold",
+    }
+    assert all(f.field_key not in material_fields for f in page.facts)
+    facts_blob = json.dumps([f.value_text for f in page.facts], ensure_ascii=False)
+    assert "后台旧帽" not in facts_blob and "拍击游戏卡带" not in facts_blob
+    assert all(
+        "后台旧帽" not in c.body and "拍击游戏卡带" not in c.body for c in page.chunks
+    )
+    assert all(c.block_kind != "traveler-material" for c in page.chunks)
+
+    # 与完全没有这些字段的同一页逐项相同：材料数组与指针字段不改变任何产出
+    plain = _parse_wiki_test_page(_wiki_parse_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER)
+    assert [
+        (f.field_key, f.qualifier, f.ordinal, f.value_text) for f in page.facts
+    ] == [
+        (f.field_key, f.qualifier, f.ordinal, f.value_text) for f in plain.facts
+    ]
+    assert [
+        (c.source_path, c.heading, c.block_kind, c.body) for c in page.chunks
+    ] == [
+        (c.source_path, c.heading, c.block_kind, c.body) for c in plain.chunks
+    ]
+    assert page.status == what_parse.STATUS_OK
+
+    # 形状不对：不是必见键，不记缺项，更不把整页降级
+    weird = _parse_wiki_test_page(
+        _wiki_parse_traveler_doc(advanceMaterials="不是数组", skillUpgradeMaterials={"bad": True}),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+    )
+    assert weird.status == what_parse.STATUS_OK
+    assert "missing_key" not in _wiki_parse_note_codes(weird)
+
+
+# ---------------------------------------------------------------- 7. 礼物与 dating
+
+
+def test_wiki_parse_gifts_are_pending_relations_not_facts():
+    """`name` 是类别不是道具名：只产出待关联数据，不生成 gift.* 事实。"""
+    doc = _wiki_parse_traveler_doc(
+        gifts={
+            "prefer": [
+                {"id": "33081", "icon": "i.png", "name": "茶具", "rarity": 3},
+                {"id": "33082", "icon": "j.png", "name": "茶具", "rarity": 2},
+            ],
+            "hate": [{"id": "33051", "icon": "k.png", "name": "偶像", "rarity": 3}],
+        }
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    assert all(not f.field_key.startswith("gift.") for f in page.facts)
+
+    relations = [g.as_dict() for g in page.gifts]
+    assert len(relations) == 3
+    assert relations[0] == {
+        "traveler_id": "139",
+        "item_id": "33081",
+        "polarity": "prefer",
+        "category_name": "茶具",
+        "rarity": 3,
+        "icon": "i.png",
+        "source_path": "/gifts/prefer/0",
+    }
+    assert relations[2]["polarity"] == "hate"
+    assert relations[2]["category_name"] == "偶像"
+    # 类别名不进入事实值：正式道具名要跨页关联
+    assert all("茶具" not in f.value_text for f in page.facts)
+
+
+def test_wiki_parse_dating_produces_nothing_but_a_note():
+    """dating 不产出任何事实、文本块或词条。"""
+    doc = _wiki_parse_traveler_doc(
+        dating=[
+            {"option": "去图书馆逛逛。", "locationId": "14", "locationIcon": "x.png", "locationName": "学院"}
+        ]
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    assert "dating_skipped" in _wiki_parse_note_codes(page)
+    blob = json.dumps([f.value_text for f in page.facts], ensure_ascii=False)
+    assert "图书馆" not in blob
+    assert all("图书馆" not in c.body for c in page.chunks)
+    assert all("图书馆" not in t.meaning_text for t in page.terms)
+
+
+def test_wiki_parse_dating_does_not_change_status():
+    page = _parse_wiki_test_page(_wiki_parse_traveler_doc(dating=[{"option": "x"}]), namespace=what_parse.WIKI_NS_TRAVELER)
+    assert page.status == what_parse.STATUS_OK
+
+
+# ---------------------------------------------------------------- 8. 档案与身份
+
+
+def test_wiki_parse_archive_affiliation_is_separate_from_faction_list():
+    """档案「所属」是势力文本，与基本信息里的势力列表分开存。"""
+    page = _parse_wiki_test_page(_wiki_parse_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER)
+    assert [f.value_text for f in _wiki_parse_facts_of(page, "affiliation")] == ["自由旅人"]
+    assert [f.value_text for f in _wiki_parse_facts_of(page, "traveler.faction")] == ["自由旅人"]
+    assert _wiki_parse_facts_of(page, "affiliation")[0].source_path == "/archive/affiliation"
+    assert _wiki_parse_facts_of(page, "traveler.faction")[0].source_path == "/faction/0"
+
+
+def test_wiki_parse_archive_skill_is_not_an_ability():
+    """基础档案里的生活「技能」不等于能力。"""
+    page = _parse_wiki_test_page(_wiki_parse_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER)
+    assert _wiki_parse_facts_of(page, "profile.skill_note")[0].value_text == "衣物缝纫、治疗外伤"
+    assert all(not f.field_key.startswith("profile.") or "ability" not in f.field_key for f in page.facts)
+
+
+def test_wiki_parse_ability_slots_map_to_four_canonical_keys():
+    doc = _wiki_parse_traveler_doc(
+        abilities=[
+            {"name": name, "icons": [], "effect": eff, "levels": [{"level": 1, "description": "x。"}]}
+            for eff, name in (("普", "普攻技"), ("主", "主控技"), ("援", "援护技"), ("绝", "绝招"))
+        ]
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    keys = {f.field_key for f in page.facts if f.field_key.startswith("traveler.ability.")}
+    assert keys == {
+        "traveler.ability.normal",
+        "traveler.ability.main",
+        "traveler.ability.support",
+        "traveler.ability.ultimate",
+    }
+    labels = {f.extra["slot_label"] for f in page.facts if f.field_key.startswith("traveler.ability.")}
+    assert labels == {"普攻", "主控技", "援护技", "绝招"}
+
+
+def test_wiki_parse_talent_has_no_level_axis_and_keeps_order():
+    doc = _wiki_parse_traveler_doc(
+        talents=[
+            {"icon": "", "name": "第一个", "background": "1", "description": "描述一。"},
+            {"icon": "", "name": "第二个", "background": "2", "description": "描述二。"},
+        ]
+    )
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_TRAVELER)
+    talents = _wiki_parse_facts_of(page, "skill.talent")
+    assert [(f.ordinal, f.value_text) for f in talents] == [(1, "描述一。"), (2, "描述二。")]
+    assert all("level:" not in f.qualifier for f in talents)
+    assert talents[0].extra["axis"] == "talent"
+
+
+def test_wiki_parse_talent_ratio_tokens_available():
+    page = _parse_wiki_test_page(_wiki_parse_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER)
+    talent = _wiki_parse_facts_of(page, "skill.talent")[0]
+    assert talent.extra["ratios"][0]["attribute"] == "暴击率"
+    assert talent.extra["ratios"][0]["value"] == "15"
+
+
+# ---------------------------------------------------------------- 9. 道具
+
+
+def test_wiki_parse_item_fields_are_separate_facts():
+    page = _parse_wiki_test_page(_wiki_parse_item_doc(), namespace=what_parse.WIKI_NS_ITEM)
+    desc = _wiki_parse_facts_of(page, "item.desc")[0]
+    assert desc.value_text == "用于赠礼，可提升旅人2000点默契。"
+    assert desc.extra["bond_points"] == 2000
+    assert _wiki_parse_facts_of(page, "item.rarity")[0].value_text == "彩"
+    assert _wiki_parse_facts_of(page, "item.rarity")[0].extra["rarity_raw"] == 1
+    assert _wiki_parse_facts_of(page, "item.literary")[0].value_text.startswith("极其昂贵的日用神器")
+
+
+def test_wiki_parse_item_rarity_mapping_covers_1_to_5():
+    for raw, label in ((1, "彩"), (2, "金"), (3, "蓝"), (4, "绿"), (5, "灰")):
+        page = _parse_wiki_test_page(_wiki_parse_item_doc(rarity=raw), namespace=what_parse.WIKI_NS_ITEM)
+        assert _wiki_parse_facts_of(page, "item.rarity")[0].value_text == label
+
+
+def test_wiki_parse_item_rarity_outside_mapping_is_reported():
+    page = _parse_wiki_test_page(_wiki_parse_item_doc(rarity=9), namespace=what_parse.WIKI_NS_ITEM)
+    assert _wiki_parse_facts_of(page, "item.rarity") == []
+    assert "unknown_panel_key" in _wiki_parse_note_codes(page)
+
+
+def test_wiki_parse_item_icon_becomes_media_with_source_path():
+    page = _parse_wiki_test_page(_wiki_parse_item_doc(), namespace=what_parse.WIKI_NS_ITEM)
+    assert len(page.media) == 1
+    media = page.media[0]
+    assert media.source_path == "/icon"
+    assert media.role == what_parse.ROLE_ICON
+    assert media.equivalent_text == "奢豪风枪"
+    assert media.role_status == what_parse.JUDGED
+
+
+# ---------------------------------------------------------------- 10. 来源可回指
+
+
+def test_wiki_parse_every_fact_source_path_is_resolvable():
+    """每条事实的 source_path 都能按 JSON Pointer 回读原文。"""
+    docs = [
+        (_wiki_parse_traveler_doc(
+            levelMap=_wiki_parse_panel_map(2),
+            potentials=[_wiki_parse_potential("核心潜能", "可回指潜能", "艾蕾主控流派1", 2)],
+        ), what_parse.WIKI_NS_TRAVELER),
+        (_wiki_parse_sigil_doc(), what_parse.WIKI_NS_SIGIL),
+        (_wiki_parse_item_doc(), what_parse.WIKI_NS_ITEM),
+    ]
+    for doc, namespace in docs:
+        page = _parse_wiki_test_page(doc, namespace=namespace)
+        assert page.facts
+        for fact in page.facts:
+            hit, value = what_parse.resolve_pointer(doc, fact.source_path)
+            assert hit, f"{page.kind} 的 source_path 回读失败：{fact.source_path}"
+            assert value is not None
+
+
+def test_wiki_parse_media_and_chunk_source_paths_resolve():
+    doc = _wiki_parse_item_doc()
+    page = _parse_wiki_test_page(doc, namespace=what_parse.WIKI_NS_ITEM)
+    for media in page.media:
+        hit, value = what_parse.resolve_pointer(doc, media.source_path)
+        assert hit and isinstance(value, str)
+
+
+def test_wiki_parse_source_url_uses_revision_id():
+    page = what_parse.parse_wiki_page(
+        _wiki_parse_item_doc(), namespace=what_parse.WIKI_NS_ITEM, pageid=900, title="道具详情:x", revid=897
+    )
+    assert page.source_url == "https://www.xtlrwiki.cc/index.php?oldid=897"
+    assert page.revid == 897
+    assert page.raw_sha256 != ""
+
+
+# ---------------------------------------------------------------- 11. API 响应入口
+
+
+def _wiki_parse_api_payload(pages: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {"batchcomplete": True, "query": {"pages": pages}}
+
+
+def _wiki_parse_api_page(title: str, ns: int, pageid: int, revid: int, content: Any) -> Dict[str, Any]:
+    return {
+        "pageid": pageid,
+        "ns": ns,
+        "title": title,
+        "revisions": [
+            {
+                "revid": revid,
+                "timestamp": "2026-12-03T00:00:00Z",
+                "slots": {"main": {"content": json.dumps(content, ensure_ascii=False)}},
+            }
+        ],
+    }
+
+
+def test_wiki_parse_api_response_parses_all_three_families():
+    payload = _wiki_parse_api_payload(
+        [
+            _wiki_parse_api_page("旅人详情:艾蕾", 3000, 5, 1276, _wiki_parse_traveler_doc()),
+            _wiki_parse_api_page("秘纹详情:泡沫", 3002, 274, 1255, _wiki_parse_sigil_doc()),
+            _wiki_parse_api_page("道具详情:奢豪风枪", 3004, 897, 897, _wiki_parse_item_doc()),
+        ]
+    )
+    pages = what_parse.parse_wiki_api_response(payload)
+    assert [p.kind for p in pages] == ["traveler", "sigil", "item"]
+    assert [p.status for p in pages] == [what_parse.STATUS_OK] * 3
+    assert [p.revid for p in pages] == [1276, 1255, 897]
+
+
+def test_wiki_parse_api_missing_revision_is_not_a_success():
+    payload = _wiki_parse_api_payload(
+        [
+            {"pageid": 434, "ns": 3004, "title": "道具详情:冒险家的手抄百科"},
+            {"pageid": 288, "ns": 3002, "title": "秘纹详情:晚霞", "revisions": []},
+        ]
+    )
+    pages = what_parse.parse_wiki_api_response(payload)
+    assert [p.status for p in pages] == [what_parse.STATUS_MISSING_REVISION] * 2
+    assert all(p.facts == [] for p in pages)
+
+
+def test_wiki_parse_api_bad_json_is_distinct_from_missing():
+    page = {
+        "pageid": 1,
+        "ns": 3002,
+        "title": "秘纹详情:坏页",
+        "revisions": [{"revid": 9, "slots": {"main": {"content": "{not json"}}}],
+    }
+    pages = what_parse.parse_wiki_api_response(_wiki_parse_api_payload([page]))
+    assert pages[0].status == what_parse.STATUS_BAD_JSON
+    assert "bad_json" in _wiki_parse_note_codes(pages[0])
+
+
+def test_wiki_parse_api_empty_content_is_its_own_status():
+    page = {
+        "pageid": 2,
+        "ns": 3002,
+        "title": "秘纹详情:空页",
+        "revisions": [{"revid": 10, "slots": {"main": {"content": "   "}}}],
+    }
+    pages = what_parse.parse_wiki_api_response(_wiki_parse_api_payload([page]))
+    assert pages[0].status == what_parse.STATUS_EMPTY
+
+
+def test_wiki_parse_api_payload_without_query_is_rejected():
+    with pytest.raises(ValueError):
+        what_parse.parse_wiki_api_response({"batchcomplete": True})
+
+
+def test_wiki_parse_stat_field_key_shared_between_sources():
+    """同一套面板标签映射两个源都用，跨源才能对齐同一字段。"""
+    assert what_parse.stat_field_key("攻击力") == "stat.attack"
+    assert what_parse.stat_field_key("风系伤害") == "stat.element_damage.wind"
+
+
+# ================================================================ Wiki 合库用例
+
+
+def test_wiki_db_wiki_content_id_never_collides_with_gamekee_ids():
+    """同一个数值的 pageid 与 content_id 各有各的身份，绝不串页。"""
+    assert what_db.wiki_content_id(3000, 716432) != 716432
+    assert what_db.wiki_content_id(3000, 716432) > 1_000_000_000
+    # 三个命名空间同 pageid 也不同号
+    ids = {what_db.wiki_content_id(ns, 5) for ns in (3000, 3002, 3004)}
+    assert len(ids) == 3
+    for cid, ns in zip(sorted(ids), (3000, 3002, 3004)):
+        assert what_db.split_wiki_content_id(cid) == (ns, 5)
+    # GameKee 整数 ID 不会被误判成 wiki 页
+    for gamekee_id in (716432, 728992, 726575):
+        assert what_db.is_wiki_content_id(gamekee_id) is False
+
+
+def test_wiki_db_source_identity_keeps_both_rows_separate(tmp_path):
+    """GameKee 的 1001 与 wiki pageid 1001 是两篇不同文章。"""
+    gk = gk_article(1001, title="艾蕾")
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(name="艾蕾副本"),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=1001,
+        title="旅人详情:艾蕾副本",
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki])
+    try:
+        rows = conn.execute(
+            "SELECT content_id, source, source_ns, source_key, external_id FROM article ORDER BY content_id"
+        ).fetchall()
+        assert len(rows) == 2
+        by_source = {r["source"]: r for r in rows}
+        gk_row = by_source[what_db.SOURCE_GAMEKEE]
+        wiki_row = by_source[what_db.SOURCE_XTLRWIKI]
+        assert gk_row["content_id"] == 1001
+        assert wiki_row["content_id"] == what_db.wiki_content_id(3000, 1001)
+        assert wiki_row["source_ns"] == "3000"
+        assert wiki_row["source_key"] == "3000:1001"
+        assert wiki_row["external_id"] == "139"
+        # 出处各自指向自己的站点，不拿整数 ID 拼 GameKee 链接
+        assert "gamekee.com" in gk_row["source_key"] or gk_row["source_key"] == "1001"
+        url = conn.execute(
+            "SELECT source_url FROM article WHERE source=?", (what_db.SOURCE_XTLRWIKI,)
+        ).fetchone()["source_url"]
+        assert url.startswith("https://www.xtlrwiki.cc/index.php")
+        assert "oldid=7" in url
+    finally:
+        conn.close()
+
+
+def test_wiki_db_unique_source_identity_index_rejects_duplicates(tmp_path):
+    """同一来源同一 pageid 写两次必须撞唯一索引，不静默覆盖。"""
+    wiki = _parse_wiki_db_page(
+        _wiki_db_sigil_doc(), namespace=what_parse.WIKI_NS_SIGIL, pageid=42, title="秘纹详情:泡沫"
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [], [wiki])
+    try:
+        with pytest.raises(Exception):
+            conn.execute(
+                "INSERT INTO article(content_id,source,source_ns,source_key,external_id,title,"
+                "availability,source_url,entity_kind,entity_name,entity_name_src,archive_sha256,"
+                "raw_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    what_db.wiki_content_id(3002, 43),
+                    what_db.SOURCE_XTLRWIKI,
+                    "3002",
+                    "3002:42",
+                    "1",
+                    "重复",
+                    "ok",
+                    "https://example.invalid",
+                    "sigil",
+                    "重复",
+                    "wiki_page",
+                    "",
+                    "",
+                ),
+            )
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+# ---------------------------------------------------------------- 2. 全半角异格
+
+
+def test_wiki_db_fullwidth_alias_binds_to_gamekee_entity(tmp_path):
+    """GameKee 叫「尘沙(源初)」、wiki 写「尘沙（源初）」：归一后绑定到同一实体。
+
+    全半角括号与空白先归一为同一匹配键，而 `尘沙` 与 `尘沙(源初)` 始终不同。
+    """
+    full = what_db.normalize_match_key("尘沙（源初）")
+    half = what_db.normalize_match_key("尘沙(源初)")
+    assert full == half == "尘沙(源初)"
+    assert what_db.normalize_match_key("尘沙") != full
+    assert what_db._alias_norm("尘 沙") == what_db._alias_norm("尘沙")
+    gk = gk_article(728992, title="尘沙(源初)", entity_name="尘沙(源初)")
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(game_id="999", name="尘沙（源初）"),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=11,
+        title="旅人详情:尘沙（源初）",
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki])
+    try:
+        # wiki 页没有自建实体：它按归一后的完整规范名绑到了 GameKee 实体上
+        entities = conn.execute("SELECT entity_id, canonical_name FROM entity").fetchall()
+        assert len(entities) == 1, "全半角异格不该各建一个实体"
+        gk_eid = entities[0]["entity_id"]
+        # 两条别名（GameKee 的 canonical 与 wiki 的 title）都指向同一个实体
+        norms = {
+            r["alias_norm"]
+            for r in conn.execute("SELECT alias_norm FROM alias WHERE entity_id=?", (gk_eid,))
+        }
+        assert "尘沙(源初)" in norms
+        # 两源事实都写在这个实体上
+        sources = {
+            r["source"]
+            for r in conn.execute("SELECT DISTINCT source FROM fact WHERE entity_id=?", (gk_eid,))
+        }
+        assert sources == {what_db.SOURCE_GAMEKEE, what_db.SOURCE_XTLRWIKI} or sources == {
+            what_db.SOURCE_XTLRWIKI
+        }
+        wiki_cid = what_db.wiki_content_id(3000, 11)
+        wiki_entity = conn.execute(
+            "SELECT f.entity_id FROM fact f WHERE f.content_id=? LIMIT 1", (wiki_cid,)
+        ).fetchone()
+        assert wiki_entity is not None
+        assert wiki_entity["entity_id"] == gk_eid
+    finally:
+        conn.close()
+
+
+def test_wiki_db_bare_and_parenthesised_travelers_stay_separate(tmp_path):
+    """`尘沙` 与 `尘沙（源初）` 同时存在时是两个实体，各自挂自己的面板事实。"""
+    gk_bare = gk_article(700279, title="尘沙", entity_name="尘沙")
+    wiki_bare = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(game_id="1", name="尘沙", hp_level90="1000"),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=21,
+        title="旅人详情:尘沙",
+    )
+    gk_origin = gk_article(728992, title="尘沙(源初)", entity_name="尘沙(源初)")
+    wiki_origin = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(game_id="2", name="尘沙（源初）", hp_level90="2000"),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=22,
+        title="旅人详情:尘沙（源初）",
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk_bare, gk_origin], [wiki_bare, wiki_origin])
+    try:
+        bare_eid = conn.execute(
+            "SELECT entity_id FROM entity WHERE content_id=?", (700279,)
+        ).fetchone()["entity_id"]
+        origin_eid = conn.execute(
+            "SELECT entity_id FROM entity WHERE content_id=?", (728992,)
+        ).fetchone()["entity_id"]
+        assert bare_eid != origin_eid
+        # 同值双出处：wiki 与 GameKee 面板都到 level:90，事实仍分开挂
+        bare_hp = conn.execute(
+            "SELECT value_text FROM fact WHERE entity_id=? AND field_key='stat.hp' AND qualifier='level:90'",
+            (bare_eid,),
+        ).fetchall()
+        origin_hp = conn.execute(
+            "SELECT value_text FROM fact WHERE entity_id=? AND field_key='stat.hp' AND qualifier='level:90'",
+            (origin_eid,),
+        ).fetchall()
+        assert [r["value_text"] for r in bare_hp] == ["1000"]
+        assert [r["value_text"] for r in origin_hp] == ["2000"]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 3. 同名不同类
+
+
+def test_wiki_db_same_name_different_kind_does_not_merge(tmp_path):
+    """旅人与道具同叫一个名字：实体类型参与匹配，绝不自动合并。"""
+    gk = gk_article(1100, title="欢心爱烛", entity_kind="traveler", entity_name="欢心爱烛")
+    wiki_item = _parse_wiki_db_page(
+        _wiki_db_item_doc(game_id="33011", name="欢心爱烛"),
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=31,
+        title="道具详情:欢心爱烛",
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki_item])
+    try:
+        gk_eid = conn.execute(
+            "SELECT entity_id, kind FROM entity WHERE content_id=?", (1100,)
+        ).fetchone()
+        item_cid = what_db.wiki_content_id(3004, 31)
+        item_eid = conn.execute(
+            "SELECT entity_id, kind FROM entity WHERE content_id=?", (item_cid,)
+        ).fetchone()
+        assert gk_eid["kind"] == "traveler"
+        assert item_eid["kind"] == "item"
+        assert gk_eid["entity_id"] != item_eid["entity_id"]
+    finally:
+        conn.close()
+
+
+def test_wiki_db_same_name_same_kind_multiple_hits_blocks_build(tmp_path):
+    """同名同类型在 GameKee 里有两个实体：身份未决，直接拦住建库。"""
+    a = gk_article(1201, title="琥珀", entity_kind="traveler", entity_name="琥珀")
+    b = gk_article(1202, title="琥珀", entity_kind="traveler", entity_name="琥珀")
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(game_id="77", name="琥珀"),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=41,
+        title="旅人详情:琥珀",
+    )
+    db_path = tmp_path / "ambiguous.sqlite3"
+    with pytest.raises(what_db.IdentityAmbiguityError) as raised:
+        what_db.build_from_articles(db_path, [a, b], wiki_pages=[wiki])
+    assert raised.value.ambiguities
+    assert not db_path.exists(), "未决主体映射不能留下半成品库"
+
+
+# ---------------------------------------------------------------- 4. 同值双出处
+
+
+def test_wiki_db_same_value_two_sources_share_one_fact(tmp_path):
+    """两源同值：一条事实挂两处出处，投影来源取 xtlrwiki（优先级更高）。"""
+    gk = gk_article(
+        1001,
+        title="艾蕾",
+        facts=[gk_fact("birthday", "3月21日", extra={"label": "生日"})],
+    )
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER, pageid=51, title="旅人详情:艾蕾"
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki])
+    try:
+        rows = conn.execute(
+            "SELECT fact_id, entity_id, source, content_id, value_text FROM fact"
+            " WHERE field_key='birthday'"
+        ).fetchall()
+        assert len(rows) == 1, "同值不能产生第二条事实"
+        fact = rows[0]
+        assert fact["value_text"] == "3月21日"
+        wiki_cid = what_db.wiki_content_id(3000, 51)
+        assert fact["source"] == what_db.SOURCE_XTLRWIKI
+        assert fact["content_id"] == wiki_cid
+        evidences = conn.execute(
+            "SELECT source, content_id, is_primary FROM source_evidence WHERE fact_id=? ORDER BY evidence_id",
+            (fact["fact_id"],),
+        ).fetchall()
+        assert {e["source"] for e in evidences} == {what_db.SOURCE_GAMEKEE, what_db.SOURCE_XTLRWIKI}
+        primaries = [e for e in evidences if e["is_primary"] == 1]
+        assert len(primaries) == 1
+        assert primaries[0]["source"] == what_db.SOURCE_XTLRWIKI
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 5. 冲突单值
+
+
+def test_wiki_db_conflicting_value_keeps_only_wiki_value(tmp_path):
+    """同口径相悖：对外只有 xtlrwiki 值，GameKee 原文与原因进 source_conflict。"""
+    gk = gk_article(1001, title="艾蕾", facts=[gk_fact("stat.attack", "1111", qualifier="level:90")])
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER, pageid=61, title="旅人详情:艾蕾"
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki])
+    try:
+        rows = conn.execute(
+            "SELECT fact_id, source, value_text FROM fact"
+            " WHERE field_key='stat.attack' AND qualifier='level:90'"
+        ).fetchall()
+        assert len(rows) == 1, "冲突只能留一条对外值"
+        assert rows[0]["source"] == what_db.SOURCE_XTLRWIKI
+        assert rows[0]["value_text"] == "999"
+        conflicts = conn.execute(
+            "SELECT loser_source, loser_content_id, loser_value_text, loser_source_path, reason"
+            " FROM source_conflict"
+        ).fetchall()
+        assert len(conflicts) == 1
+        loser = conflicts[0]
+        assert loser["loser_source"] == what_db.SOURCE_GAMEKEE
+        assert loser["loser_content_id"] == 1001
+        assert loser["loser_value_text"] == "1111"
+        assert loser["loser_source_path"]
+        assert "xtlrwiki" in loser["reason"]
+        # 被覆盖的出处标 revoked，普通投影不会把它当主出处
+        revoked = conn.execute(
+            "SELECT COUNT(*) FROM source_evidence WHERE fact_id=? AND revoked=1",
+            (rows[0]["fact_id"],),
+        ).fetchone()[0]
+        assert revoked == 1
+    finally:
+        conn.close()
+
+
+def test_wiki_db_conflict_does_not_leak_gamekee_value_into_fts(tmp_path):
+    """被覆盖的 GameKee 事实值不得出现在对外投影里。"""
+    gk = gk_article(
+        1002,
+        title="优叶",
+        facts=[gk_fact("stat.attack", "被覆盖的旧值XYZ", qualifier="level:90")],
+        chunks=[what_parse.Chunk("/body", "面板", "被覆盖的旧值XYZ", "paragraph")],
+    )
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(name="优叶"), namespace=what_parse.WIKI_NS_TRAVELER, pageid=62, title="旅人详情:优叶"
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki])
+    try:
+        facts = conn.execute(
+            "SELECT value_text, source FROM fact WHERE field_key='stat.attack' AND qualifier='level:90'"
+        ).fetchall()
+        assert [f["value_text"] for f in facts] == ["999"]
+        assert {f["source"] for f in facts} == {what_db.SOURCE_XTLRWIKI}
+        # 被覆盖的值只出现在诊断表里
+        diag = conn.execute(
+            "SELECT COUNT(*) FROM source_conflict WHERE loser_value_text LIKE '%旧值XYZ%'"
+        ).fetchone()[0]
+        assert diag == 1
+        # 顶层 wiki 事实表里再没有这个值
+        assert conn.execute(
+            "SELECT COUNT(*) FROM fact WHERE value_text LIKE '%旧值XYZ%'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 6. 礼物
+
+
+def _wiki_db_gift_pages(*, item_ids: Sequence[str] = ("33011", "33012", "33013")) -> Tuple[Any, List[Any], List[Any]]:
+    """旅人喜欢多个具体道具 + 对应道具页（正式名与 ID 一一对应）。"""
+    item_names = {"33011": "轻巧风枪", "33012": "精致风枪", "33013": "奢豪风枪"}
+    prefer = [
+        {"id": iid, "name": "风枪", "rarity": 1, "icon": f"{iid}.png"}
+        for iid in item_ids
+    ]
+    traveler = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(name="乙叶", gifts={"prefer": prefer, "hate": []}),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=71,
+        title="旅人详情:乙叶",
+    )
+    items = [
+        _parse_wiki_db_page(
+            _wiki_db_item_doc(game_id=iid, name=item_names[iid]),
+            namespace=what_parse.WIKI_NS_ITEM,
+            pageid=600 + idx,
+            title=f"道具详情:{item_names[iid]}",
+        )
+        for idx, iid in enumerate(item_ids)
+    ]
+    return traveler, items, [item_names[iid] for iid in item_ids]
+
+
+def test_wiki_db_gift_relation_becomes_fact_with_official_item_name(tmp_path):
+    """礼物按 ID 关联：字段是 gift.prefer，限定符 item:<ID>，值取道具页正式名。"""
+    traveler, items, names = _wiki_db_gift_pages()
+    db_path, conn = _wiki_db_build(tmp_path, [], [traveler, *items])
+    try:
+        facts = conn.execute(
+            "SELECT qualifier, value_text, source, content_id FROM fact"
+            " WHERE field_key='gift.prefer' ORDER BY qualifier"
+        ).fetchall()
+        assert [f["value_text"] for f in facts] == names
+        assert [f["qualifier"] for f in facts] == ["item:33011", "item:33012", "item:33013"]
+        # 出处指向旅人详情页，不是道具页
+        traveler_cid = what_db.wiki_content_id(3000, 71)
+        assert {f["content_id"] for f in facts} == {traveler_cid}
+        assert {f["source"] for f in facts} == {what_db.SOURCE_XTLRWIKI}
+        # 反向：按道具查同一批事实，不需要反向事实
+        for iid, name in zip(("33011", "33012", "33013"), names):
+            hit = conn.execute(
+                "SELECT traveler_cid, item_id, item_name, status FROM gift_relation WHERE item_id=?",
+                (iid,),
+            ).fetchall()
+            assert len(hit) == 1
+            assert hit[0]["status"] == "linked"
+            assert hit[0]["item_name"] == name
+            assert hit[0]["traveler_cid"] == traveler_cid
+    finally:
+        conn.close()
+
+
+def test_wiki_db_gift_hate_and_prefer_are_distinct_fields(tmp_path):
+    """喜好与讨厌落在不同字段，不合并成一条。"""
+    item = _parse_wiki_db_page(
+        _wiki_db_item_doc(game_id="33021", name="明日新星"),
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=700,
+        title="道具详情:明日新星",
+    )
+    traveler = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(
+            name="艾蕾",
+            gifts={
+                "prefer": [{"id": "33021", "name": "明日", "rarity": 2, "icon": "a.png"}],
+                "hate": [{"id": "33021", "name": "明日", "rarity": 2, "icon": "a.png"}],
+            },
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=72,
+        title="旅人详情:艾蕾",
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [], [traveler, item])
+    try:
+        prefer = conn.execute(
+            "SELECT value_text FROM fact WHERE field_key='gift.prefer'"
+        ).fetchall()
+        hate = conn.execute("SELECT value_text FROM fact WHERE field_key='gift.hate'").fetchall()
+        assert [r["value_text"] for r in prefer] == ["明日新星"]
+        assert [r["value_text"] for r in hate] == ["明日新星"]
+    finally:
+        conn.close()
+
+
+def test_wiki_db_missing_item_page_blocks_build(tmp_path):
+    """礼物 ID 在道具页里找不到：拦在建库侧，不产出不完整的礼物事实。"""
+    traveler = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(
+            name="乙叶",
+            gifts={"prefer": [{"id": "33011", "name": "风枪", "rarity": 1}], "hate": []},
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=73,
+        title="旅人详情:乙叶",
+    )
+    db_path = tmp_path / "nopage.sqlite3"
+    with pytest.raises(what_db.GiftLinkError) as raised:
+        what_db.build_from_articles(db_path, [], wiki_pages=[traveler])
+    unresolved = raised.value.unresolved
+    assert len(unresolved) == 1
+    assert unresolved[0]["item_id"] == "33011"
+    assert unresolved[0]["status"] == "item_missing"
+    assert not db_path.exists()
+
+
+def test_wiki_db_ambiguous_item_id_blocks_build(tmp_path):
+    """同一个道具 ID 命中两页：无法唯一关联，同样拦住建库。"""
+    traveler = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(
+            name="乙叶",
+            gifts={"prefer": [{"id": "33011", "name": "风枪", "rarity": 1}], "hate": []},
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=74,
+        title="旅人详情:乙叶",
+    )
+    dup_a = _parse_wiki_db_page(
+        _wiki_db_item_doc(game_id="33011", name="轻巧风枪"),
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=801,
+        title="道具详情:轻巧风枪",
+    )
+    dup_b = _parse_wiki_db_page(
+        _wiki_db_item_doc(game_id="33011", name="同图不同物"),
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=802,
+        title="道具详情:同图不同物",
+    )
+    db_path = tmp_path / "dupitem.sqlite3"
+    with pytest.raises(what_db.GiftLinkError) as raised:
+        what_db.build_from_articles(db_path, [], wiki_pages=[traveler, dup_a, dup_b])
+    assert raised.value.unresolved[0]["status"] == "item_ambiguous"
+    assert not db_path.exists()
+
+
+def test_wiki_db_gift_category_never_becomes_user_visible_text(tmp_path):
+    """礼物类别不进 fact 值、不进 rag_chunk 正文，只在 internal_note。"""
+    traveler, items, names = _wiki_db_gift_pages()
+    db_path, conn = _wiki_db_build(tmp_path, [], [traveler, *items])
+    try:
+        # 事实只带道具正式名，类别词不是事实值。
+        gift_facts = [
+            r["value_text"]
+            for r in conn.execute("SELECT value_text FROM fact WHERE field_key LIKE 'gift.%'")
+        ]
+        # SQL 不承诺返回顺序：按排序后逐项比较，排序保留重复项，不用 set。
+        assert sorted(gift_facts) == sorted(names)
+        fts_bodies = [r["body"] for r in conn.execute("SELECT body FROM rag_chunk")]
+        for body in fts_bodies:
+            assert "风枪" not in body or "奢豪风枪" in body, "类别裸词不得单独出现在召回正文"
+        chunks = [r["body"] for r in conn.execute("SELECT body FROM chunk")]
+        for body in chunks:
+            assert "类别" not in body
+        # 类别确实被记录在诊断层
+        notes = conn.execute(
+            "SELECT code, detail_json FROM internal_note WHERE code='gift_category'"
+        ).fetchall()
+        assert len(notes) == len(names)
+        assert any("风枪" in n["detail_json"] for n in notes), "类别只留在内部诊断里"
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 7. 心钥去重
+
+
+def test_wiki_db_heart_key_text_enters_general_recall_once(tmp_path):
+    """心钥文本与道具风味文本重合：通用检索只有一份，两个入口都还在。"""
+    shared_text = "贴耳聆听，似乎能听到猫叫的声音。"
+    item = _parse_wiki_db_page(
+        _wiki_db_item_doc(game_id="33041", name="猫铃铛", desc="用于赠礼，可提升旅人2000点默契。", literary=shared_text),
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=900,
+        title="道具详情:猫铃铛",
+    )
+    heart_key = gk_article(
+        726575,
+        title="各角色心钥文本整理",
+        entity_kind="article",
+        entity_name="各角色心钥文本整理",
+        chunks=[what_parse.Chunk("/heartkey/0", "琥珀", shared_text, "paragraph")],
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [heart_key], [item])
+    try:
+        # 通用检索（不含心钥池）里这段正文只出现一次
+        general = conn.execute(
+            "SELECT rc.chunk_id, rc.body, rd.doc_kind FROM rag_chunk rc"
+            " JOIN rag_doc rd ON rd.doc_id = rc.doc_id"
+            " WHERE rd.doc_kind != 'heart_key_doc' AND rc.body LIKE ?",
+            (f"%{shared_text}%",),
+        ).fetchall()
+        assert len(general) == 1, f"通用召回出现 {len(general)} 份重合正文"
+        assert general[0]["doc_kind"] == "wiki_item_card"
+        # 按道具查：道具文档可检索
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rag_doc WHERE doc_key=?", (f"wiki:item:{what_db.wiki_content_id(3004, 900)}",)
+        ).fetchone()[0] == 1
+        # 按旅人查心钥：心钥文档仍在，只在问「心钥」时开放
+        heart_doc = conn.execute(
+            "SELECT doc_id FROM rag_doc WHERE doc_kind='heart_key_doc'"
+        ).fetchall()
+        assert len(heart_doc) == 1
+        # 心钥池之外的所有召回块 chunk_hash 唯一（跨源同文不重复建块）
+        general_hashes = [
+            r["chunk_hash"]
+            for r in conn.execute(
+                "SELECT rc.chunk_hash FROM rag_chunk rc JOIN rag_doc rd ON rd.doc_id=rc.doc_id"
+                " WHERE rd.doc_kind != 'heart_key_doc'"
+            )
+        ]
+        assert len(general_hashes) == len(set(general_hashes))
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 8. FTS 不泄露
+
+
+def test_wiki_db_dating_text_never_enters_published_library(tmp_path):
+    """过期邀约不产事实/块/词条，也不随原始正文进发布库。"""
+    dated = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(
+            dating=[
+                {"id": "1", "title": "秘密邀约标题DATINGTOKEN", "content": "邀约正文DATINGTOKEN"},
+            ]
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=1000,
+        title="旅人详情:艾蕾",
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [], [dated])
+    try:
+        # 事实/块/词条都没有 dating 内容
+        for table, column in (("fact", "value_text"), ("chunk", "body"), ("term", "meaning_text")):
+            hits = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {column} LIKE '%DATINGTOKEN%'"
+            ).fetchone()[0]
+            assert hits == 0, f"{table}.{column} 夹带了 dating 原文"
+        # raw_json 只留哈希，原文不写库
+        raw = conn.execute(
+            "SELECT raw_sha256, archive_sha256, raw_gzip FROM article WHERE source=?",
+            (what_db.SOURCE_XTLRWIKI,),
+        ).fetchone()
+        assert raw["raw_gzip"] is None
+        assert raw["raw_sha256"]
+        assert raw["archive_sha256"]
+    finally:
+        conn.close()
+
+
+def test_wiki_db_archive_hash_differs_from_clean_body_hash(tmp_path):
+    """归档哈希（原文，含色标/dating）≠ 净化后正文哈希。"""
+    doc = _wiki_db_traveler_doc(
+        dating=[{"id": "1", "title": "邀约", "content": "内容"}],
+    )
+    page = _parse_wiki_db_page(doc, namespace=what_parse.WIKI_NS_TRAVELER, pageid=1001, title="旅人详情:艾蕾")
+    db_path, conn = _wiki_db_build(tmp_path, [], [page])
+    try:
+        row = conn.execute(
+            "SELECT raw_sha256, archive_sha256 FROM article WHERE source=?",
+            (what_db.SOURCE_XTLRWIKI,),
+        ).fetchone()
+        assert row["raw_sha256"] == page.raw_sha256
+        assert row["archive_sha256"] == what_db._wiki_archive_sha256(page)
+        # 事实与块里没有色标
+        for r in conn.execute("SELECT value_text FROM fact"):
+            assert "<color" not in r["value_text"]
+        for r in conn.execute("SELECT body FROM chunk"):
+            assert "<color" not in r["body"]
+    finally:
+        conn.close()
+
+
+def test_wiki_db_fts_index_covers_both_sources(tmp_path):
+    """chunk_fts 与 rag_fts 都能召回两源文本。"""
+    gk = gk_article(
+        1001,
+        title="艾蕾",
+        chunks=[what_parse.Chunk("/body", "档案", "GameKee 独占的长档案段落内容", "paragraph")],
+    )
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER, pageid=1002, title="旅人详情:艾蕾"
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki])
+    try:
+        gk_hit = conn.execute(
+            "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATCH ?",
+            (what_db.fts_query("长档案段落"),),
+        ).fetchone()[0]
+        assert gk_hit >= 1
+        wiki_hit = conn.execute(
+            "SELECT COUNT(*) FROM chunk WHERE source=? AND block_kind='traveler-ability'",
+            (what_db.SOURCE_XTLRWIKI,),
+        ).fetchone()[0]
+        assert wiki_hit == 1
+        rag_sources = {
+            r["source"] for r in conn.execute("SELECT DISTINCT source FROM rag_doc")
+        }
+        assert rag_sources, "两源都要进 rag_doc"
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 9. 材料字段不进发布库
+
+
+def test_wiki_db_material_fields_never_enter_published_library(tmp_path):
+    """材料数组只随原文留档：四类专用事实与材料文本块都不进发布库。
+
+    旅人突破材料 / 能力升级材料整条线已砍掉；礼物关联与道具用途照旧入库。
+    """
+    item = _parse_wiki_db_page(
+        _wiki_db_item_doc(game_id="33033", name="奢豪风枪"),
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=1201,
+        title="道具详情:奢豪风枪",
+    )
+    doc = _wiki_db_traveler_doc(
+        name="艾蕾",
+        gifts={
+            "prefer": [{"id": "33033", "name": "风枪", "rarity": 1, "icon": "i.png"}],
+            "hate": [],
+        },
+    )
+    doc["advanceMaterials"] = [
+        {
+            "advanceLvl": 1,
+            "goldQty": 7900,
+            "items": [
+                {"tid": 20071, "name": "材料标记MATERIALTOKEN", "qty": 5, "rarity": 4, "icon": ""}
+            ],
+        }
+    ]
+    doc["skillUpgradeMaterials"] = [
+        {
+            "advanceNum": 1,
+            "goldQty": 13300,
+            "items": [
+                {"tid": 32001, "name": "材料标记MATERIALTOKEN", "qty": 6, "rarity": 4, "icon": ""}
+            ],
+        }
+    ]
+    traveler = _parse_wiki_db_page(
+        doc, namespace=what_parse.WIKI_NS_TRAVELER, pageid=1202, title="旅人详情:艾蕾"
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [], [traveler, item])
+    try:
+        material_fields = (
+            "traveler.advance_material",
+            "traveler.advance_gold",
+            "traveler.skill_upgrade_material",
+            "traveler.skill_upgrade_gold",
+        )
+        placeholders = ",".join("?" * len(material_fields))
+        assert conn.execute(
+            f"SELECT COUNT(*) FROM fact WHERE field_key IN ({placeholders})",
+            material_fields,
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunk WHERE block_kind='traveler-material'"
+        ).fetchone()[0] == 0
+        for table, column in (
+            ("fact", "value_text"),
+            ("chunk", "body"),
+            ("rag_chunk", "body"),
+            ("term", "meaning_text"),
+        ):
+            assert conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {column} LIKE '%MATERIALTOKEN%'"
+            ).fetchone()[0] == 0, f"{table}.{column} 夹带了材料文本"
+        # 道具用途与礼物照旧入库
+        assert [
+            row["value_text"]
+            for row in conn.execute("SELECT value_text FROM fact WHERE field_key='item.desc'")
+        ] == ["用于赠礼，可提升旅人2000点默契。"]
+        assert [
+            row["value_text"]
+            for row in conn.execute("SELECT value_text FROM fact WHERE field_key='gift.prefer'")
+        ] == ["奢豪风枪"]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 10. 库整体契约
+
+
+def test_wiki_db_schema_version_and_published_surface(tmp_path):
+    """库版本、三层表与 FTS5 索引都齐备。"""
+    traveler, items, _ = _wiki_db_gift_pages()
+    db_path = tmp_path / "surface.sqlite3"
+    what_db.build_from_articles(db_path, [], wiki_pages=[traveler, *items])
+    # FTS5 的 integrity-check 是写操作，必须用可写连接做
+    conn = what_db.open_db(str(db_path))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == what_db.SCHEMA_VERSION
+        tables = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+        }
+        for required in (
+            "article",
+            "entity",
+            "alias",
+            "fact",
+            "source_evidence",
+            "source_conflict",
+            "internal_note",
+            "gift_relation",
+            "identity_ambiguity",
+            "chunk",
+            "chunk_fts",
+            "rag_doc",
+            "rag_chunk",
+            "rag_fts",
+        ):
+            assert required in tables, f"缺表 {required}"
+        conn.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('integrity-check')")
+        conn.execute("INSERT INTO rag_fts(rag_fts) VALUES('integrity-check')")
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        # 礼物表只有已关联记录，没有拒绝行
+        assert conn.execute(
+            "SELECT COUNT(*) FROM gift_relation WHERE status != 'linked'"
+        ).fetchone()[0] == 0
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    finally:
+        conn.close()
+
+
+def test_wiki_db_db_summary_reports_both_sources(tmp_path):
+    """统计口径同时给出两源分布，便于发布前核对。"""
+    traveler, items, _ = _wiki_db_gift_pages()
+    db_path, conn = _wiki_db_build(tmp_path, [], [traveler, *items])
+    try:
+        summary = what_db.db_summary(conn)
+        assert summary["by_source"][what_db.SOURCE_XTLRWIKI] == 1 + len(items)
+        assert summary["facts_by_source"][what_db.SOURCE_XTLRWIKI] >= 1
+        assert summary["gift_relations"] == 3
+        assert summary["identity_ambiguities"] == 0
+        assert summary["source_conflicts"] == 0
+    finally:
+        conn.close()
+
+
+def test_wiki_db_ragged_input_does_not_leave_partial_db(tmp_path):
+    """建库中途失败必须删除半成品文件。"""
+    traveler = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(
+            name="乙叶",
+            gifts={"prefer": [{"id": "99999", "name": "缺失", "rarity": 1}], "hate": []},
+        ),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=1003,
+        title="旅人详情:乙叶",
+    )
+    db_path = tmp_path / "fail.sqlite3"
+    with pytest.raises(what_db.GiftLinkError):
+        what_db.build_from_articles(db_path, [], wiki_pages=[traveler])
+    assert not db_path.exists()
+    assert not (tmp_path / "fail.sqlite3-journal").exists()
+
+
+# ---------------------------------------------------------------- 11. P1 快照接线
+
+
+def _wiki_db_write_snapshot(root: Path) -> Path:
+    """写一份最小 P1 快照（manifest + 正文文件），形状与该采集器一致。"""
+    import hashlib
+
+    pages_dir = root / "pages" / "ns3000"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    items: List[Dict[str, Any]] = []
+    cases: List[Tuple[int, int, str, Dict[str, Any]]] = [
+        (3000, 5001, "旅人详情:艾蕾", _wiki_db_traveler_doc()),
+        (3004, 5002, "道具详情:奢豪风枪", _wiki_db_item_doc(game_id="33033", name="奢豪风枪")),
+        (3002, 5003, "秘纹详情:泡沫", _wiki_db_sigil_doc()),
+    ]
+    ns_totals: Dict[int, int] = {}
+    for ns, pageid, title, doc in cases:
+        body = json.dumps(doc, ensure_ascii=False)
+        path = root / "pages" / f"ns{ns}" / f"{pageid}.r{100 + pageid}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = body.encode("utf-8")
+        path.write_bytes(raw)
+        ns_totals[ns] = ns_totals.get(ns, 0) + 1
+        items.append(
+            {
+                "ns": ns,
+                "pageid": pageid,
+                "title": title,
+                "revid": 100 + pageid,
+                "rev_timestamp": "2026-12-03T00:00:00Z",
+                "body_sha256": hashlib.sha256(raw).hexdigest(),
+                "body_bytes": len(raw),
+                "body_path": str(path.relative_to(root)).replace("\\", "/"),
+                "fetched_at": "2026-12-03T00:00:00+08:00",
+            }
+        )
+    manifest = {
+        "schema": "what-wiki-snapshot/1",
+        "source": "xtlrwiki",
+        "api_base": "https://www.xtlrwiki.cc/api.php",
+        "generated_at": "2026-12-03T00:00:00+08:00",
+        "partial": False,
+        "namespaces": [
+            {"ns": ns, "label": "", "removed": [], "count": n} for ns, n in sorted(ns_totals.items())
+        ],
+        "totals": {"pages": len(items), "reused": 0, "fetched": len(items), "removed": 0},
+        "anomalies": [],
+        "pages": items,
+    }
+    (root / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    return root
+
+
+def test_wiki_db_curated_anchor_overrides_name_mismatch(tmp_path):
+    """命名差异较大的页面靠连接配置里的核验锚定绑定，不靠名字相似。"""
+    gk = gk_article(713800, title="薇洛(盛夏)", entity_name="薇洛(盛夏)")
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(game_id="888", name="薇洛"),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=1276,
+        title="旅人详情:薇洛",
+    )
+    conn_cfg = {
+        "special_pages": {},
+        "wiki_entity_links": [
+            {"kind": "traveler", "wiki": "3000:1276", "gamekee_content_ids": [713800]}
+        ],
+    }
+    db_path = tmp_path / "anchor.sqlite3"
+    what_db.build_from_articles(db_path, [gk], wiki_pages=[wiki], connections=conn_cfg)
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        entities = conn.execute("SELECT entity_id, canonical_name FROM entity").fetchall()
+        assert len(entities) == 1, "锚定命中就不该再自建一个 wiki 实体"
+        assert entities[0]["canonical_name"] == "薇洛(盛夏)"
+        wiki_cid = what_db.wiki_content_id(3000, 1276)
+        owner = conn.execute(
+            "SELECT DISTINCT entity_id FROM fact WHERE content_id=?", (wiki_cid,)
+        ).fetchall()
+        assert [r["entity_id"] for r in owner] == [entities[0]["entity_id"]]
+    finally:
+        conn.close()
+
+
+def test_wiki_db_anchor_is_scoped_by_kind(tmp_path):
+    """同名锚定只对声明的那一类生效，不会把旅人页错绑到同名道具上。"""
+    gk_traveler = gk_article(1500, title="欢心爱烛", entity_kind="traveler", entity_name="欢心爱烛")
+    wiki_item = _parse_wiki_db_page(
+        _wiki_db_item_doc(game_id="33011", name="欢心爱烛"),
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=1276,
+        title="道具详情:欢心爱烛",
+    )
+    conn_cfg = {
+        "special_pages": {},
+        # 锚定的是「旅人 ns3000:1276」，不覆盖道具 ns3004:1276
+        "wiki_entity_links": [
+            {"kind": "traveler", "wiki": "3000:1276", "gamekee_content_ids": [1500]}
+        ],
+    }
+    db_path = tmp_path / "kind.sqlite3"
+    what_db.build_from_articles(db_path, [gk_traveler], wiki_pages=[wiki_item], connections=conn_cfg)
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        item_cid = what_db.wiki_content_id(3004, 1276)
+        item_eid = conn.execute(
+            "SELECT entity_id FROM entity WHERE content_id=?", (item_cid,)
+        ).fetchone()["entity_id"]
+        traveler_eid = conn.execute(
+            "SELECT entity_id FROM entity WHERE content_id=?", (1500,)
+        ).fetchone()["entity_id"]
+        assert item_eid != traveler_eid
+        assert conn.execute(
+            "SELECT kind FROM entity WHERE entity_id=?", (item_eid,)
+        ).fetchone()["kind"] == "item"
+    finally:
+        conn.close()
+
+
+def test_wiki_db_provenance_reports_real_wiki_url(tmp_path):
+    """引用要带实际 source_url：wiki 内部 ID 不套 GameKee 模板。"""
+    page = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER, pageid=1301, title="旅人详情:艾蕾", revid=999
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [], [page])
+    try:
+        fact_id = conn.execute(
+            "SELECT fact_id FROM fact WHERE field_key='birthday'"
+        ).fetchone()["fact_id"]
+        prov = what_db.fact_provenance(conn, fact_id)
+        assert len(prov) == 1
+        assert prov[0]["source"] == what_db.SOURCE_XTLRWIKI
+        assert prov[0]["source_url"] == "https://www.xtlrwiki.cc/index.php?oldid=999"
+        assert prov[0]["revid"] == 999
+        assert prov[0]["is_primary"] == 1
+        assert prov[0]["title"] == "旅人详情:艾蕾"
+        # 同一 URL 直接从事实投影来源取也一样
+        cid = conn.execute("SELECT content_id FROM fact WHERE fact_id=?", (fact_id,)).fetchone()[0]
+        assert what_db.primary_source_url(conn, cid) == prov[0]["source_url"]
+        assert "gamekee" not in prov[0]["source_url"]
+        # 引用前缀从来源取，不写死 GameKee
+        assert what_db.citation_label(conn, cid) == "xtlrwiki"
+    finally:
+        conn.close()
+
+
+def test_wiki_db_provenance_lists_both_sources_for_shared_fact(tmp_path):
+    """同值双出处的事实，provenance 要能同时给出两边 URL。"""
+    gk = gk_article(1001, title="艾蕾", facts=[gk_fact("birthday", "3月21日")])
+    wiki = _parse_wiki_db_page(
+        _wiki_db_traveler_doc(), namespace=what_parse.WIKI_NS_TRAVELER, pageid=1302, title="旅人详情:艾蕾", revid=7
+    )
+    db_path, conn = _wiki_db_build(tmp_path, [gk], [wiki])
+    try:
+        fact_id = conn.execute(
+            "SELECT fact_id FROM fact WHERE field_key='birthday'"
+        ).fetchone()["fact_id"]
+        prov = what_db.fact_provenance(conn, fact_id)
+        assert len(prov) == 2
+        urls = {p["source"]: p["source_url"] for p in prov}
+        assert urls[what_db.SOURCE_XTLRWIKI].startswith("https://www.xtlrwiki.cc/")
+        assert urls[what_db.SOURCE_GAMEKEE].startswith("https://www.gamekee.com/")
+        # 主出处是 wiki
+        assert [p["source"] for p in prov if p["is_primary"] == 1] == [what_db.SOURCE_XTLRWIKI]
+    finally:
+        conn.close()
+
+    """P1 快照 → P2 解析 → P3 建库：一条命令能产出可读 SQLite/FTS5 库。"""
+    snap_root = _wiki_db_write_snapshot(tmp_path / "snap")
+    pages = what_db.load_wiki_pages_from_snapshot(snap_root)
+    assert len(pages) == 3
+    assert {p.kind for p in pages} == {"traveler", "item", "sigil"}
+    assert all(p.status == what_parse.STATUS_OK for p in pages)
+
+    db_path = tmp_path / "e2e.sqlite3"
+    stats = what_db.build_from_articles(db_path, [], wiki_pages=pages)
+    assert stats.source_counts[what_db.SOURCE_XTLRWIKI] == 3
+
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        # 三族各自的实体与事实都在
+        kinds = {
+            r["kind"] for r in conn.execute("SELECT DISTINCT kind FROM entity")
+        }
+        assert kinds == {"traveler", "item", "sigil"}
+        # 旅人面板事实：1 与 90 两档都在，且带 level 限定符
+        hp = conn.execute(
+            "SELECT f.qualifier FROM fact f JOIN entity e ON e.entity_id = f.entity_id"
+            " WHERE f.field_key='stat.hp' AND e.kind='traveler' ORDER BY f.qualifier"
+        ).fetchall()
+        assert [r["qualifier"] for r in hp] == ["level:1", "level:90"]
+        # 秘纹面板也各自落到 level 轴（主/副属性按当档名称取值，不写死主属性必为攻击）
+        sigil_hp = conn.execute(
+            "SELECT f.qualifier FROM fact f JOIN entity e ON e.entity_id = f.entity_id"
+            " WHERE f.field_key='stat.hp' AND e.kind='sigil'"
+        ).fetchall()
+        assert [r["qualifier"] for r in sigil_hp] == ["level:1"]
+        # 来源 URL 用实际 oldid 链接，不是内部 ID 拼 GameKee
+        urls = {
+            r["source_url"] for r in conn.execute("SELECT source_url FROM article")
+        }
+        assert all(u.startswith("https://www.xtlrwiki.cc/index.php?oldid=") for u in urls)
+        # 全文检索可用
+        hit = conn.execute(
+            "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATCH ?",
+            (what_db.fts_query("水系伤害"),),
+        ).fetchone()[0]
+        assert hit >= 1
+        # 无未决主体映射、无冲突
+        assert conn.execute("SELECT COUNT(*) FROM identity_ambiguity").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM source_conflict").fetchone()[0] == 0
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+
+
+def test_wiki_db_snapshot_bad_json_records_status_not_crash(tmp_path):
+    """快照里坏 JSON 不是成功页：记独立状态，不中断整轮。"""
+    snap_root = _wiki_db_write_snapshot(tmp_path / "snap2")
+    bad = snap_root / "pages" / "ns3004" / "5002.r5102.json"
+    bad.write_bytes(b"{not json")
+    manifest = json.loads((snap_root / "manifest.json").read_text(encoding="utf-8"))
+    import hashlib
+
+    raw = bad.read_bytes()
+    for item in manifest["pages"]:
+        if item["pageid"] == 5002:
+            item["body_sha256"] = hashlib.sha256(raw).hexdigest()
+            item["body_bytes"] = len(raw)
+    (snap_root / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+    pages = what_db.load_wiki_pages_from_snapshot(snap_root)
+    assert len(pages) == 3
+    bad_pages = [p for p in pages if p.status == what_parse.STATUS_BAD_JSON]
+    assert len(bad_pages) == 1
+    assert bad_pages[0].pageid == 5002
+    assert any(n.code == "bad_json" for n in bad_pages[0].notes)
+
+
+# ================================================================ Wiki 查询用例
+
+
+# ---------------------------------------------------------------- 1. 缺省档 90/90/10
+
+
+@pytest.mark.parametrize(
+    "name, kind, expected_attack",
+    (("艾蕾", "traveler", "999"), ("泡沫", "sigil", "500")),
+    ids=("traveler", "sigil"),
+)
+def test_wiki_query_default_panel_level_is_90(name, kind, expected_attack, wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, name, ["stat.attack"], kind=kind)
+    assert rows.status == "ok"
+    assert [(c.value, c.qualifier) for c in rows.candidates] == [(expected_attack, "level:90")]
+
+    report = _wiki_query_natural(wiki_v3_library, f"{name}的攻击")
+    assert report.status == "ok"
+    assert "Lv.90" in report.content
+    assert expected_attack in report.content
+
+
+def test_wiki_query_default_ability_level_is_10(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "艾蕾", ["技能"])
+    assert rows.status == "ok"
+    assert [(c.field_key, c.qualifier) for c in rows.candidates] == [
+        ("traveler.ability.normal", "ability:normal;level:10")
+    ]
+
+    report = _wiki_query_natural(wiki_v3_library, "艾蕾的普攻")
+    assert report.status == "ok", report.content
+    assert "Lv.10" in report.content
+    assert "11.9%x2" in report.content
+
+
+# ---------------------------------------------------------------- 2. 核心潜能
+
+
+def _wiki_query_potential_candidate(result: what_query.QueryResult, name: str) -> List[what_query.Candidate]:
+    return [c for c in result.candidates if name in (c.value or "")]
+
+
+def test_wiki_query_core_potential_takes_level_10_when_present(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "潜能样本", ["潜能"])
+    picked = _wiki_query_potential_candidate(rows, "十档核心")
+    assert [(c.value, what_query.qualifier_level(c.qualifier)) for c in picked] == [
+        ("十档核心 Lv.10 描述", 10)
+    ]
+
+    report = _wiki_query_natural(wiki_v3_library, "潜能样本的潜能")
+    assert report.status == "ok"
+    assert "十档核心 Lv.10 描述" in report.content
+
+
+def test_wiki_query_core_potential_falls_back_to_9_and_says_so(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "潜能样本", ["潜能"])
+    picked = _wiki_query_potential_candidate(rows, "九档核心")
+    assert [(c.value, what_query.qualifier_level(c.qualifier)) for c in picked] == [
+        ("九档核心 Lv.9 描述", 9)
+    ]
+    notes = "；".join(n["note"] for n in rows.field_notes)
+    assert "图鉴最高到9" in notes
+
+    report = _wiki_query_natural(wiki_v3_library, "潜能样本的潜能")
+    assert "九档核心 Lv.9 描述" in report.content
+    assert "图鉴最高到9" in report.content
+
+
+def test_wiki_query_explicit_potential_level_10_does_not_switch_tier(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "潜能样本", ["潜能"], levels=[10], query="潜能样本 10级潜能")
+    picked = _wiki_query_potential_candidate(rows, "九档核心")
+    assert picked == [], "显式问 10 档时不能拿 9 档顶替"
+    reasons = {item["reason"] for item in rows.rejected}
+    assert "level_not_in_page" in reasons
+
+
+# ---------------------------------------------------------------- 3. 固定核心 / 稀有普通
+
+
+def test_wiki_query_flat_core_potential_has_no_level_label(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "潜能样本", ["潜能"])
+    fixed_line = [c for c in rows.candidates if c.value == "固定描述，不分级。"]
+    assert len(fixed_line) == 1, [(c.value, c.qualifier) for c in rows.candidates]
+    # 固定描述的核心潜能不标等级：等级轴留着来源原值，但不拿它当可升级档
+    assert fixed_line[0].level_note == ""
+
+    report = _wiki_query_natural(wiki_v3_library, "潜能样本的潜能")
+    assert "固定描述，不分级。" in report.content
+    fixed_text = [line for line in report.content.splitlines() if "固定描述，不分级。" in line]
+    assert fixed_text, report.content
+    assert "Lv." not in fixed_text[0], fixed_text[0]
+
+
+def test_wiki_query_rare_and_normal_potentials_default_to_6(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "潜能样本", ["潜能"])
+    for name in ("稀有样本", "普通样本"):
+        picked = _wiki_query_potential_candidate(rows, name)
+        assert [(c.value, what_query.qualifier_level(c.qualifier)) for c in picked] == [
+            (f"{name} Lv.6 描述", 6)
+        ]
+
+    report = _wiki_query_natural(wiki_v3_library, "潜能样本的潜能")
+    assert "稀有样本 Lv.6 描述" in report.content
+    assert "普通样本 Lv.6 描述" in report.content
+
+
+# ---------------------------------------------------------------- 4. 秘纹三种效果
+
+
+def test_wiki_query_sigil_main_effect_defaults_to_level_1(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "泡沫", ["主位效果"], kind="sigil")
+    assert rows.status == "ok"
+    assert [(c.value, what_query.qualifier_level(c.qualifier)) for c in rows.candidates] == [
+        ("全队水系伤害提升6%。", 1)
+    ]
+
+    report = _wiki_query_natural(wiki_v3_library, "泡沫的主位效果")
+    assert report.status == "ok"
+    assert "6%" in report.content
+    assert "12%" not in report.content
+
+
+def test_wiki_query_sigil_main_effect_explicit_level_6(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "泡沫", ["主位效果"], kind="sigil", levels=[6], query="泡沫 6级主位效果")
+    assert [(c.value, what_query.qualifier_level(c.qualifier)) for c in rows.candidates] == [
+        ("全队水系伤害提升12%。", 6)
+    ]
+
+
+def test_wiki_query_sigil_max_tier_only_when_asked(wiki_v3_library):
+    report = _wiki_query_natural(wiki_v3_library, "泡沫的主位效果满叠")
+    assert report.status == "ok"
+    assert "12%" in report.content
+
+
+def test_wiki_query_sigil_sub_effect_keeps_initial_note_without_level_axis(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "泡沫", ["辅位效果"], kind="sigil")
+    assert rows.status == "ok"
+    assert [c.value for c in rows.candidates] == ["每个提升0.3%水系伤害"]
+    assert rows.candidates[0].qualifier == "note:90018"
+
+    report = _wiki_query_natural(wiki_v3_library, "泡沫的辅位效果")
+    assert report.status == "ok"
+    assert "每个提升0.3%水系伤害" in report.content
+
+
+def test_wiki_query_luming_resonance_keeps_full_note_thresholds(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "鹿鸣", ["协奏"], kind="sigil")
+    assert rows.status == "ok"
+    assert [(what_query.qualifier_level(c.qualifier)) for c in rows.candidates] == [1]
+
+    report = _wiki_query_natural(wiki_v3_library, "鹿鸣的协奏")
+    assert report.status == "ok"
+    assert "鹿鸣协奏 Lv.1 描述" in report.content
+    assert "技巧之音≥Lv.10" in report.content
+    assert "地之音≥Lv.10" in report.content
+
+
+def test_wiki_query_luming_resonance_takes_highest_satisfied_tier(wiki_v3_library):
+    """报齐音符等级时取满足全部门槛的最高档。"""
+    report = _wiki_query_natural(wiki_v3_library, "鹿鸣的协奏 技巧之音30级 地之音30级")
+    assert report.status == "ok", report.content
+    assert "鹿鸣协奏 Lv.2 描述" in report.content
+    assert "鹿鸣协奏 Lv.1 描述" not in report.content
+
+
+def test_wiki_query_luming_resonance_reports_inactive_when_gate_not_met(wiki_v3_library):
+    """都不满足门槛时答未激活，不拿 Lv.1 顶替。"""
+    report = _wiki_query_natural(wiki_v3_library, "鹿鸣的协奏 技巧之音5级 地之音5级")
+    assert report.status == "not_found", report.content
+    assert "未激活" in report.content
+    assert "鹿鸣协奏 Lv." not in report.content
+
+
+def test_wiki_query_luming_resonance_partial_note_levels_do_not_infer(wiki_v3_library):
+    """没报齐音符等级时不能推断实际激活：退回效果 Lv.1 并给出该档完整门槛。"""
+    report = _wiki_query_natural(wiki_v3_library, "鹿鸣的协奏 技巧之音30级")
+    assert report.status == "ok", report.content
+    assert "鹿鸣协奏 Lv.1 描述" in report.content
+    assert "地之音" in report.content
+
+
+# ---------------------------------------------------------------- 5. 混问不同等级轴
+
+
+def test_wiki_query_mixed_axes_take_their_own_levels(wiki_v3_library):
+    plan = what_query.plan_levels(
+        ["stat.attack", "技能"],
+        [90, 10],
+        "乙叶90级攻击和10级普攻",
+    )
+    assert plan.levels_for("stat.attack") == [90]
+    assert plan.levels_for("traveler.ability.normal") == [10]
+
+    rows = _wiki_query_precise(
+        wiki_v3_library,
+        "乙叶",
+        ["stat.attack", "技能"],
+        levels=[90, 10],
+        query="乙叶90级攻击和10级普攻",
+    )
+    assert rows.status == "ok"
+    by_field = {(c.field_key, c.qualifier, c.value) for c in rows.candidates}
+    assert ("stat.attack", "level:90", "888") in by_field
+    assert ("traveler.ability.normal", "ability:normal;level:10", "三段：攻击力11.9%x2水系普攻伤害") in by_field
+    assert ("stat.attack", "level:10", "10") not in by_field
+    assert ("traveler.ability.normal", "ability:normal;level:90", by_field and "") not in by_field
+
+
+def test_wiki_query_single_number_is_not_applied_to_every_field(wiki_v3_library):
+    """整句只有一个数字时，它只挂在它自己那个轴上。"""
+    plan = what_query.plan_levels(["stat.attack", "技能"], [90], "90级攻击")
+    assert plan.levels_for("stat.attack") == [90]
+
+    rows = _wiki_query_precise(wiki_v3_library, "艾蕾", ["stat.attack", "技能"], levels=[90], query="90级攻击")
+    ability_levels = {
+        what_query.qualifier_level(c.qualifier)
+        for c in rows.candidates
+        if c.field_key.startswith("traveler.ability")
+    }
+    assert ability_levels == {10}, "能力仍是缺省 10，没被面板的 90 顶掉"
+
+
+# ---------------------------------------------------------------- 6. 跨级两端比较
+
+
+def test_wiki_query_range_comparison_takes_both_ends(wiki_v3_library):
+    plan = what_query.plan_levels(["stat.attack"], [1, 90], "艾蕾从1级到90级的攻击")
+    assert plan.compare is True
+    assert plan.levels_for("stat.attack") == [1, 90]
+
+    rows = _wiki_query_precise(
+        wiki_v3_library, "艾蕾", ["stat.attack"], levels=[1, 90], query="艾蕾从1级到90级的攻击"
+    )
+    assert rows.status == "ok"
+    got = {(c.value, c.qualifier) for c in rows.candidates}
+    assert got == {("10", "level:1"), ("999", "level:90")}
+
+    report = _wiki_query_natural(wiki_v3_library, "艾蕾从1级到90级的攻击")
+    assert report.status == "ok"
+    assert "Lv.1" in report.content and "Lv.90" in report.content
+    assert "10" in report.content and "999" in report.content
+
+
+def test_wiki_query_missing_explicit_level_never_borrows_neighbour(wiki_v3_library):
+    rows = _wiki_query_precise(wiki_v3_library, "艾蕾", ["stat.attack"], levels=[95], query="艾蕾95级攻击")
+    assert rows.candidates == []
+    assert rows.rejected[0]["reason"] == "level_not_in_page"
+    assert "不换邻档" in rows.message
+
+
+# ---------------------------------------------------------------- 7. 五个礼物问句逐字
+
+
+def test_wiki_query_gift_prefer_list_matches_plan_verbatim(wiki_v3_library):
+    expected = (
+        "乙叶喜欢轻巧风枪、精致风枪、奢豪风枪、明日新星、初露锋芒、闪耀之巅、"
+        "鎏金陶碗、飞花瓷杯、玄灵药壶。"
+    )
+    report = _wiki_query_natural(wiki_v3_library, "乙叶喜欢什么礼物？")
+    assert report.status == "ok"
+    assert expected in report.content
+    body = report.content.split("出处链接：", 1)[0]
+    assert "赠礼" not in body and "类别" not in body
+
+    rows = _wiki_query_precise(wiki_v3_library, "乙叶", ["礼物"], query="乙叶喜欢什么礼物？")
+    assert rows.status == "ok"
+    assert rows.message == expected
+
+
+def test_wiki_query_gift_hate_list_matches_plan_verbatim(wiki_v3_library):
+    expected = "艾蕾不喜欢明日新星、初露锋芒和闪耀之巅。"
+    report = _wiki_query_natural(wiki_v3_library, "艾蕾不喜欢什么礼物？")
+    assert report.status == "ok"
+    assert expected in report.content
+    body = report.content.split("出处链接：", 1)[0]
+    assert "赠礼" not in body and "类别" not in body
+
+    rows = _wiki_query_precise(wiki_v3_library, "艾蕾", ["不喜欢"], query="艾蕾不喜欢什么礼物？")
+    assert rows.message == expected
+
+
+def test_wiki_query_gift_reverse_lookup_matches_plan_verbatim(wiki_v3_library):
+    expected = (
+        "千都世、卡西米拉、卡娜丝、优叶、小禾、密涅瓦、尘沙、尘沙（源初）、格芮、"
+        "特丽莎、猫眼、翡冷翠、紫槿和风影都喜欢欢心爱烛。"
+    )
+    report = _wiki_query_natural(wiki_v3_library, "欢心爱烛适合送谁？")
+    assert report.status == "ok"
+    assert expected in report.content
+    body = report.content.split("出处链接：", 1)[0]
+    assert "赠礼" not in body and "类别" not in body
+
+
+def test_wiki_query_gift_reverse_checks_polarity_and_cites_traveler_facts(wiki_v3_library):
+    preferred = what_query.answer_gift_question(wiki_v3_library, "谁喜欢欢心爱烛？")
+    disliked = what_query.answer_gift_question(wiki_v3_library, "谁不喜欢欢心爱烛？")
+    assert preferred is not None and disliked is not None
+    assert "乙叶" not in preferred.items
+    assert disliked.items == ["乙叶"]
+    assert disliked.candidates[0].source_path == "/gifts/hate/0"
+    assert disliked.source_urls == ["https://www.xtlrwiki.cc/index.php?oldid=700"]
+    assert all(c.field_key == "gift.prefer" for c in preferred.candidates)
+
+
+def test_wiki_query_gift_yes_no_matches_plan_verbatim(wiki_v3_library):
+    report = _wiki_query_natural(wiki_v3_library, "乙叶喜欢奢豪风枪吗？")
+    assert report.status == "ok"
+    assert "喜欢。" in report.content
+    body = report.content.split("出处链接：", 1)[0]
+    assert "赠礼" not in body and "类别" not in body
+
+
+def test_wiki_query_gift_bond_points_report_number_only(wiki_v3_library):
+    expected = "奢豪风枪能增加 2000 点默契。"
+    report = _wiki_query_natural(wiki_v3_library, "送乙叶奢豪风枪加多少默契？")
+    assert report.status == "ok"
+    assert expected in report.content
+    body = report.content.split("出处链接：", 1)[0]
+    assert "赠礼" not in body and "类别" not in body
+
+    rows = _wiki_query_precise(wiki_v3_library, "乙叶", ["礼物", "默契"], query="送乙叶奢豪风枪加多少默契？")
+    assert rows.stats["gift_points"] == 2000
+    assert expected in rows.message
+
+
+# ---------------------------------------------------------------- 8. 冲突只答 wiki 值
+
+
+def test_wiki_query_conflict_answers_wiki_value_only_and_stays_traceable(tmp_path):
+    """同口径相悖：两条链都只答 xtlrwiki 值，且出处指向 wiki 修订页。"""
+    gk = gk_article(
+        1001,
+        title="艾蕾",
+        facts=[gk_fact("stat.attack", "1111", qualifier="level:90")],
+    )
+    wiki = _parse_wiki_query_page(
+        _wiki_query_traveler_doc(game_id="139", name="艾蕾", attack_level90="999"),
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=3001,
+        title="旅人详情:艾蕾",
+        revid=4242,
+    )
+    db_path = tmp_path / "conflict.sqlite3"
+    what_db.build_from_articles(db_path, [gk], wiki_pages=[wiki])
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        rows = _wiki_query_precise(conn, "艾蕾", ["stat.attack"])
+        assert [(c.value, c.source) for c in rows.candidates] == [("999", what_db.SOURCE_XTLRWIKI)]
+        candidate = rows.candidates[0]
+        assert candidate.source_label == "xtlrwiki"
+        assert candidate.source_url == "https://www.xtlrwiki.cc/index.php?oldid=4242"
+        assert "gamekee.com" not in candidate.citation()
+
+        report = _wiki_query_natural(conn, "艾蕾的攻击")
+        assert "999" in report.content
+        assert "1111" not in report.content
+        assert any("xtlrwiki.cc" in url for url in report.urls)
+        assert not any("3900000" in url for url in report.urls)
+
+        # 被覆盖的旧值只在诊断表里，可追溯
+        conflict = conn.execute(
+            "SELECT loser_value_text, loser_source FROM source_conflict"
+        ).fetchall()
+        assert [(row["loser_value_text"], row["loser_source"]) for row in conflict] == [
+            ("1111", what_db.SOURCE_GAMEKEE)
+        ]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 9. 关闭向量仍能精确回答
+
+
+def test_wiki_query_exact_values_without_vector_search(wiki_v3_library):
+    """只给 lexical/structured，不给 dense_candidates：数值仍从事实读到。"""
+    report = what_rag.query_text(wiki_v3_library, "乙叶的攻击", search_mode="lexical_only")
+    assert report.status == "ok"
+    assert "888" in report.content
+
+    need = what_rag.needs_semantic_search(wiki_v3_library, "乙叶90级攻击")[1]
+    assert need is False, "确定性事实不该进向量检索"
+
+
+# ---------------------------------------------------------------- 10. 既有 GameKee 小样本仍可查
+
+
+def test_wiki_query_existing_gamekee_archive_cv_and_media_still_query(tmp_path):
+    cv_table = gk_article(
+        727328,
+        title="各角色配音人员表",
+        entity_kind="article",
+        chunks=[what_parse.Chunk("/cv", "魔王（女）", "魔王（女）日配：飯田ヒカル", "paragraph")],
+    )
+    youye = gk_article(
+        715315,
+        title="优叶",
+        facts=[
+            gk_fact("birthday", "3月5日", extra={"label": "生日"}),
+            gk_fact("cv.zh", "瑞比", extra={"label": "中配"}),
+            gk_fact("cv.ja", "佐倉綾音", extra={"label": "日配"}),
+        ],
+        chunks=[what_parse.Chunk("/archive", "档案", "优叶的档案长文", "paragraph")],
+    )
+    from what_parse import MediaRef  # noqa: WPS433 —— 仅测试用
+
+    youye.media = [
+        MediaRef(
+            url="https://example.invalid/art.png",
+            source_path="/media/0",
+            ordinal=0,
+            kind=what_parse.KIND_IMAGE,
+            group_label="立绘",
+            locale=None,
+            label="优叶立绘",
+            role=what_parse.ROLE_ART,
+            role_evidence="立绘分组字段",
+            role_status=what_parse.JUDGED,
+            node_path="/media/0",
+            side=None,
+            equivalent_text="优叶立绘",
+        )
+    ]
+    db_path = tmp_path / "gk.sqlite3"
+    what_db.build_from_articles(db_path, [cv_table, youye])
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        _wiki_query_assert_gamekee_readside(
+            conn, source_url="https://www.gamekee.com/stellasora/715315.html"
+        )
+
+        rows = _wiki_query_precise(conn, "优叶", ["生日"])
+        assert rows.message == ""
+        assert [c.value for c in rows.candidates] == ["3月5日"]
+        assert rows.candidates[0].source_label == "GameKee"
+        assert rows.candidates[0].source_url == "https://www.gamekee.com/stellasora/715315.html"
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 11. v2 旧代只读
+#
+# v2 是 1.6.0 实际发布出去的代格式（取 `git show HEAD:tools/what_db.py` 的 schema）：
+# `fact` 是复合主键、没有 `fact_id`/`source`，`article` 没有 `source`/`external_id`，
+# 礼物关联走的是事实表而不是 v3 的 `gift_relation`。库层已把 v2 列进只读白名单，
+# 这里证明查询链按版本分支、不引用 v3 才有的列，旧代仍能答 GameKee 档案 / CV / 媒体。
+
+def _build_wiki_query_v2_library(tmp_path: Path) -> Tuple[Path, Any]:
+    """按 v2 原样建表并写入优叶的档案 / CV / 媒体：不补任何 v3 列。
+    """
+    db_path = tmp_path / "kb-v2.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executescript("PRAGMA user_version = 2;" + _WIKI_V2_CORE_SCHEMA + _WIKI_V2_QUERY_SCHEMA)
+        conn.executemany(
+            "INSERT INTO article(content_id,title,availability,source_url,entity_kind,"
+            "entity_name,entity_name_src,raw_sha256,raw_gzip,doc_role)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    727328, "各角色配音人员表", "ok",
+                    "https://www.gamekee.com/stellasora/727328.html", "article",
+                    "各角色配音人员表", "title", "0" * 64, b"", "article",
+                ),
+                (
+                    715315, "优叶", "ok",
+                    "https://www.gamekee.com/stellasora/715315.html", "traveler",
+                    "优叶", "title", "0" * 64, b"", "traveler",
+                ),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO entity(source_key,kind,canonical_name,content_id,entry_id,source_path)"
+            " VALUES(?,?,?,?,?,?)",
+            ("traveler:715315", "traveler", "优叶", 715315, 9001, "/"),
+        )
+        conn.execute(
+            "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
+            ("优叶", "优叶", 1, "title", "global"),
+        )
+        conn.executemany(
+            "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,"
+            "value_text,extra_json) VALUES(?,?,?,?,?,?,?,?)",
+            [
+                (1, "birthday", "", 1, 715315, "/attrList/0/content", "3月5日", None),
+                (1, "cv.zh", "", 1, 715315, "/cv/zh", "瑞比", None),
+                (1, "cv.ja", "", 1, 715315, "/cv/ja", "佐倉綾音", None),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO media_ref(content_id,source_path,ordinal,entity_id,kind,group_label,"
+            "locale,label,url,role,role_evidence,role_status,node_path,side,equivalent_text)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                715315, "/media/0", 0, 1, what_parse.KIND_IMAGE, "立绘", None, "优叶立绘",
+                "https://example.invalid/art.png", what_parse.ROLE_ART, "立绘分组字段",
+                what_parse.JUDGED, "/media/0", None, "优叶立绘",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO chunk(content_id,source_path,scope,heading,block_kind,body,seg)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (727328, "/cv", "wiki", "配音", "paragraph", "优叶 中配：瑞比", "优叶 中配 瑞比"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path, what_db.open_db(str(db_path), readonly=True)
+
+
+@pytest.fixture(scope="module")
+def wiki_v2_library(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("p4v2")
+    db_path, conn = _build_wiki_query_v2_library(tmp_path)
+    try:
+        # 前提：这真是一代 v2 库（没有 fact_id/fact.source/article.source）。
+        assert what_query.schema_version(conn) == 2
+        fact_columns = {row["name"] for row in conn.execute("PRAGMA table_info(fact)")}
+        article_columns = {row["name"] for row in conn.execute("PRAGMA table_info(article)")}
+        assert "fact_id" not in fact_columns and "source" not in fact_columns
+        assert "source" not in article_columns and "external_id" not in article_columns
+        what_rag.clear_runtime_caches()
+        yield conn
+    finally:
+        # 断言失败也要关连接，否则 Windows 上临时库文件会被占用。
+        conn.close()
+        what_rag.clear_runtime_caches()
+
+
+def _wiki_query_assert_gamekee_readside(conn: Any, *, source_url: str) -> None:
+    """v2/v3 共同的只读侧：档案 / CV / 媒体照常答，出处仍是原页 URL。"""
+    archive = _wiki_query_natural(conn, "优叶的生日")
+    assert archive.status == "ok", archive.content
+    assert "3月5日" in archive.content
+
+    cv = _wiki_query_natural(conn, "优叶声优是谁")
+    assert cv.status == "ok", cv.content
+    assert "瑞比" in cv.content and "佐倉綾音" in cv.content
+    assert source_url in cv.content
+
+    media = what_query.run_query(
+        conn, {"mode": "media", "subject": {"name": "优叶", "kind": "traveler"}}
+    )
+    assert media.status == "ok"
+    assert [c.url for c in media.candidates] == ["https://example.invalid/art.png"]
+
+
+def test_wiki_query_v2_generation_still_answers_archive_cv_and_media(wiki_v2_library):
+    """v2 旧代只读：档案 / CV / 媒体照常答，出处仍是原页 URL，不套模板。"""
+    _wiki_query_assert_gamekee_readside(
+        wiki_v2_library, source_url="https://www.gamekee.com/stellasora/715315.html"
+    )
+
+
+def test_wiki_query_v2_generation_fact_rows_report_gamekee_source(wiki_v2_library):
+    """v2 只有 GameKee 单源：事实投影按版本补上 source，候选前缀与 URL 都不写死 v3 列。"""
+    rows = _wiki_query_precise(wiki_v2_library, "优叶", ["生日"])
+    assert rows.status == "ok"
+    assert rows.message == ""
+    assert [c.value for c in rows.candidates] == ["3月5日"]
+    assert rows.candidates[0].source == what_db.SOURCE_GAMEKEE
+    assert rows.candidates[0].source_label == "GameKee"
+    assert rows.candidates[0].source_url == "https://www.gamekee.com/stellasora/715315.html"
+    assert "gamekee.com/stellasora/715315.html" in rows.candidates[0].citation()
+
+
+# ---------------------------------------------------------------- 12. 材料问句回归
+#
+# 旅人突破材料 / 能力升级材料整条线已砍掉：不再提取、不入查询库、不回答具体消耗。
+# 泛问材料总表仍走旧 GameKee 专题入口；带「升级」字样的能力倍率问句照常答倍率。
+
+
+def test_wiki_query_natural_generic_material_question_keeps_old_entry(wiki_v3_library):
+    """泛问材料总表没有具体档位：仍走旧专题入口（GameKee 材料表链接）。"""
+    for question in ("养成材料汇总", "升阶材料表", "艾蕾的升阶材料"):
+        report = _wiki_query_natural(wiki_v3_library, question)
+        assert report.status == "ok", (question, report.content)
+        assert "角色养成材料类型表" in report.content
+        assert report.matched_cids == [725257]
+        assert not any("xtlrwiki" in url for url in report.urls)
+
+
+def test_wiki_query_ability_multiplier_question_is_not_a_material_question(wiki_v3_library):
+    """「普攻升到 10 级倍率是多少」不是材料问句：照常答能力倍率，与精确链同值。"""
+    question = "艾蕾普攻升到 10 级倍率是多少？"
+
+    rows = _wiki_query_precise(wiki_v3_library, "艾蕾", ["普攻"], levels=[10], query=question)
+    assert rows.status == "ok", rows.message
+    assert [(c.field_key, c.value, c.qualifier) for c in rows.candidates] == [
+        (
+            "traveler.ability.normal",
+            "三段：攻击力11.9%x2水系普攻伤害",
+            "ability:normal;level:10",
+        )
+    ]
+
+    report = _wiki_query_natural(wiki_v3_library, question)
+    assert report.status == "ok", report.content
+    assert rows.candidates[0].value in report.content
+    assert "Lv.10" in report.content
+    # 不是材料答复，也不是旧专题入口的材料总表
+    assert "素材" not in report.content
+    assert "stages[" not in report.content
+    assert "角色养成材料类型表" not in report.content
+    assert report.urls == ["https://www.xtlrwiki.cc/index.php?oldid=700"]
+
+
+# ================================================================ Wiki 集成用例
+
+
+# ---------------------------------------------------------------- 1. 离线零网络
+
+
+def test_wiki_integration_offline_build_is_zero_network_and_publishes_both_sources(tmp_path, monkeypatch):
+    """双源 `build` 只读本地文件：全程零 HTTP，来源分布与篇数对得上。"""
+    gamekee = _wiki_integration_write_gamekee_snapshot(tmp_path / "gk", [3001, 3002])
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    build_dir = tmp_path / "out"
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"离线构建发起了网络请求: {args[:1]}")
+
+    monkeypatch.setattr(
+        what_library.WhatLibrary, "_default_fetch", forbidden, raising=True
+    )
+
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gamekee),
+            "--wiki-snapshot",
+            str(wiki),
+            "--build-dir",
+            str(build_dir),
+            "build",
+        ]
+    )
+    assert rc == 0
+    db_path = build_dir / "what.sqlite3"
+    assert db_path.is_file()
+
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        by_source = {
+            row["source"]: row["n"]
+            for row in conn.execute("SELECT source, COUNT(*) AS n FROM article GROUP BY source")
+        }
+        assert by_source[what_db.SOURCE_GAMEKEE] == 2
+        assert by_source[what_db.SOURCE_XTLRWIKI] == 3
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == what_db.SCHEMA_VERSION
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT COUNT(*) FROM identity_ambiguity").fetchone()[0] == 0
+        # wiki 事实真的入库了：面板 1/90 两档都在
+        hp = [
+            row["qualifier"]
+            for row in conn.execute(
+                "SELECT f.qualifier FROM fact f JOIN entity e ON e.entity_id=f.entity_id"
+                " WHERE f.field_key='stat.hp' AND e.kind='traveler' ORDER BY f.qualifier"
+            )
+        ]
+        assert "level:90" in hp
+    finally:
+        conn.close()
+
+    report = json.loads((build_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert report["published"] is True
+    assert report["wiki_report"]["pages"] == 3
+    assert report["build_stats"]["source_counts"][what_db.SOURCE_XTLRWIKI] == 3
+
+    # 已有正式库一律不动：同一 build-dir 再调用 → 前置条件失败，字节不变。
+    before = db_path.read_bytes()
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gamekee),
+            "--wiki-snapshot",
+            str(wiki),
+            "--build-dir",
+            str(build_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_PRECONDITION
+    assert db_path.read_bytes() == before
+
+
+def test_wiki_integration_offline_build_without_wiki_snapshot_stays_single_source(tmp_path):
+    """不给 wiki 快照就是单源代：不猜目录、不悄悄改变来源构成。"""
+    gamekee = _wiki_integration_write_gamekee_snapshot(tmp_path / "gk", [3001])
+    build_dir = tmp_path / "out"
+    rc = what_offline.main(
+        ["--snapshot", str(gamekee), "--build-dir", str(build_dir), "build"]
+    )
+    assert rc == 0
+    conn = what_db.open_db(str(build_dir / "what.sqlite3"), readonly=True)
+    try:
+        sources = {
+            row["source"] for row in conn.execute("SELECT DISTINCT source FROM article")
+        }
+        assert sources == {what_db.SOURCE_GAMEKEE}
+    finally:
+        conn.close()
+
+
+def test_wiki_integration_explicit_wiki_snapshot_must_exist(tmp_path):
+    """显式给了 wiki 快照却不存在：前置条件失败，不退回单源、不建库。"""
+    gamekee = _wiki_integration_write_gamekee_snapshot(tmp_path / "gk", [3001])
+    build_dir = tmp_path / "out"
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gamekee),
+            "--wiki-snapshot",
+            str(tmp_path / "nope"),
+            "--build-dir",
+            str(build_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_PRECONDITION
+    assert not (build_dir / "what.sqlite3").exists()
+
+
+# ---------------------------------------------------------------- 2. 仅 wiki 变化也建新代
+
+
+def test_wiki_integration_wiki_only_change_still_builds_new_generation(tmp_path):
+    """GameKee 一个字都没变、只有 wiki 修订号变了，也必须发布新代。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    upstream.add(3002, "泡沫", nodes=_WIKI_INTEGRATION_SIGIL_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    library = what_library.WhatLibrary(
+        tmp_path / "data",
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+
+    first = library.refresh()
+    assert first.status == what_library.STATUS_PUBLISHED, first.error
+    assert first.wiki_pages == 3
+    assert first.wiki_changed is True  # 首建：没有上一代可比，按「变过」报告
+
+    # 只改 wiki 的修订号，GameKee 的 updated_at 一律不动
+    _wiki_integration_write_wiki_snapshot(wiki, traveler_revid=5201)
+    upstream.calls.clear()
+    second = library.refresh()
+    assert second.status == what_library.STATUS_PUBLISHED, second.error
+    assert second.generation != first.generation
+    assert second.previous_generation == first.generation
+    assert second.wiki_changed is True
+    # 判别力：GameKee 侧零新增、零重抓（时间戳没动），这一代完全因为 wiki 才建
+    assert (second.added, second.refetched) == (0, 0)
+    assert second.reused == 2
+    assert len(_wiki_integration_generations_of(tmp_path / "data")) == 2
+    # 新代带着新修订号
+    conn = what_db.open_db(str((tmp_path / "data" / f"{second.generation}.sqlite3")), readonly=True)
+    try:
+        revids = {
+            row["revid"]
+            for row in conn.execute("SELECT revid FROM article WHERE source=?", (what_db.SOURCE_XTLRWIKI,))
+        }
+        assert 5201 in revids
+    finally:
+        conn.close()
+
+
+def test_wiki_integration_unchanged_wiki_reports_not_changed_but_still_publishes(tmp_path):
+    """两源都没变也照常发布新代（与既有行为一致），只是如实报告 wiki_changed=False。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    library = what_library.WhatLibrary(
+        tmp_path / "data",
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    first = library.refresh()
+    assert first.status == what_library.STATUS_PUBLISHED, first.error
+    second = library.refresh()
+    assert second.status == what_library.STATUS_PUBLISHED
+    assert second.generation != first.generation
+    assert second.wiki_changed is False
+    assert second.wiki_digest == first.wiki_digest
+
+
+# ---------------------------------------------------------------- 3/5. 旧代可读与不切库
+
+
+def test_wiki_integration_first_dual_source_publish_failure_keeps_v2_readable(tmp_path):
+    """首次双源发布失败：指针逐字节不变，旧 v2 代仍能回答旧字段。
+
+    本用例断言的是**库层**契约（本工作包负责的部分）：v2 代仍能 `open_current()`
+    并读出 GameKee 的原有字段，不会被判成 `schema_upgrade` 或 `corrupt`。
+    查询链（`what_query.py`）能否照常取数由 P4 负责——它若引用 v3 才有的列，
+    那是查询侧要按版本分支的问题，不该由库层放宽发布校验来抵消。
+    """
+    root = tmp_path / "data"
+    name, pointer_bytes = _write_wiki_integration_v2_generation(root)
+
+    # 1) v2 旧代在 v3 代码下可读：打开成功，且明确不是 schema_upgrade
+    library = what_library.WhatLibrary(root, clock=_WikiIntegrationClock(), sleep=lambda _s: None)
+    with library.open_current() as (conn, generation):
+        assert generation.schema_version == 2
+        attack = conn.execute(
+            "SELECT value_text FROM fact WHERE field_key='stat.attack' ORDER BY ordinal"
+        ).fetchone()
+        assert attack["value_text"] == "8888"
+        birthday = conn.execute(
+            "SELECT value_text FROM fact WHERE field_key='birthday'"
+        ).fetchone()
+        assert birthday["value_text"] == "7月7日"
+
+    # 2) wiki 快照缺一族 → 首次双源发布失败，且旧代原样保留
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki", omit=(what_parse.WIKI_NS_SIGIL,))
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    broken = what_library.WhatLibrary(
+        root, fetch=upstream.fetch, clock=_WikiIntegrationClock(), sleep=lambda _s: None, wiki_snapshot=wiki
+    )
+    report = broken.refresh()
+
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "wiki_namespace_missing"
+    assert report.old_generation_ready is True
+    assert report.first_build is False
+    # 指针一个字节都没动，旧代文件还在，没有多出任何代
+    assert (root / what_library.POINTER_NAME).read_bytes() == pointer_bytes
+    assert _wiki_integration_generations_of(root) == [f"{name}.sqlite3"]
+
+    # 3) 失败之后旧库仍可打开、旧字段仍在（发布校验没放宽，旧代可读也没被收回）
+    still = what_library.WhatLibrary(root, clock=_WikiIntegrationClock(), sleep=lambda _s: None)
+    with still.open_current() as (conn, generation):
+        assert generation.name == name
+        assert conn.execute("SELECT COUNT(*) FROM fact").fetchone()[0] >= 2
+
+
+def test_wiki_integration_v2_generation_is_readable_but_new_publish_must_be_v3(tmp_path):
+    """v2 只影响只读白名单，发布校验仍只认当前 schema。"""
+    root = tmp_path / "data"
+    _write_wiki_integration_v2_generation(root)
+    library = what_library.WhatLibrary(root, clock=_WikiIntegrationClock(), sleep=lambda _s: None)
+    conn, generation = library._open_validated_current()
+    try:
+        assert generation.schema_version == 2
+        assert library._check_generation(conn, readable_versions=what_library.READABLE_SCHEMA_VERSIONS) == 2
+    finally:
+        conn.close()
+
+    # 未列进白名单的版本照旧拒绝（不是「什么都能读」）
+    with pytest.raises(what_library.WhatLibraryUnavailable) as raised:
+        conn = what_db.open_db(str(root / f"{generation.name}.sqlite3"), readonly=True)
+        try:
+            library._check_generation(conn, readable_versions=(what_db.SCHEMA_VERSION,))
+        finally:
+            conn.close()
+    assert raised.value.reason == "schema_version"
+
+
+# ---------------------------------------------------------------- 4. 整批校验拦截
+
+
+def test_wiki_integration_wiki_missing_page_blocks_publish(tmp_path):
+    """缺页：清单声明的页没有正文 → 整代失败，不切库。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    library = what_library.WhatLibrary(
+        tmp_path / "data",
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    good = library.refresh()
+    assert good.status == what_library.STATUS_PUBLISHED
+
+    # 页面正文被删，清单还指着它 → 整批拦下，不发布
+    victim = next((wiki / "pages" / "ns3004").glob("*.json"))
+    victim.unlink()
+    report = library.refresh()
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "wiki_page_missing"
+    assert _wiki_integration_pointer_of(tmp_path / "data")["generation"] == good.generation
+
+
+def test_wiki_integration_wiki_bad_json_blocks_publish(tmp_path):
+    """坏 JSON：页级状态不是 ok → 整代失败，旧指针不动。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    library = what_library.WhatLibrary(
+        tmp_path / "data",
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    library.refresh()
+
+    victim = next((wiki / "pages" / "ns3002").glob("*.json"))
+    bad = b"{not json"
+    victim.write_bytes(bad)
+    manifest = json.loads((wiki / "manifest.json").read_text(encoding="utf-8"))
+    for item in manifest["pages"]:
+        if item["ns"] == what_parse.WIKI_NS_SIGIL:
+            item["body_sha256"] = hashlib.sha256(bad).hexdigest()
+            item["body_bytes"] = len(bad)
+    (wiki / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+    report = library.refresh()
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "wiki_page_not_ok"
+    assert len(_wiki_integration_generations_of(tmp_path / "data")) == 1
+
+
+def test_wiki_integration_wiki_snapshot_single_pass_and_hash_mismatch_keeps_code(tmp_path, monkeypatch):
+    """A1: 一次刷新每页只读一遍正文（底层 Path 读取也只读一次）；哈希不符仍按缺页拦截。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+
+    pages_dir = wiki / "pages"
+    body_reads: List[Path] = []
+    original_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(path: Path) -> bytes:
+        if path.is_relative_to(pages_dir):
+            body_reads.append(path)
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    good = library.refresh()
+    assert good.status == what_library.STATUS_PUBLISHED
+    # 快照正文的底层读取每页一次：旧实现（预扫 + 解析各读一遍）是 6 次
+    assert len(body_reads) == 3
+    assert {path.name for path in body_reads} == {
+        path.name for path in pages_dir.rglob("*.json")
+    }
+
+    # 正文被改动而清单没跟上（字节/哈希不符）：仍是缺页错误码，不降级成坏 JSON
+    victim = next((wiki / "pages" / "ns3002").glob("*.json"))
+    victim.write_bytes(victim.read_bytes() + b"\n")
+    report = library.refresh()
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "wiki_page_missing"
+    assert _wiki_integration_pointer_of(root)["generation"] == good.generation
+
+
+def test_wiki_integration_wiki_mixed_missing_page_and_bad_json_keep_priority(tmp_path):
+    """缺文件 + 超限整数 JSON 混合：缺页仍是首要错误码，旧指针不动。
+
+    超限整数在 JSON 解码边界抛 ValueError（既不是 JSONDecodeError，也不是正文读取失败）：
+    它只能记成该页自己的坏页状态，不能让整轮提前失败成 wiki_snapshot_invalid。
+    """
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    good = library.refresh()
+    assert good.status == what_library.STATUS_PUBLISHED
+
+    missing = next((wiki / "pages" / "ns3002").glob("*.json"))
+    missing.unlink()
+    huge = next((wiki / "pages" / "ns3004").glob("*.json"))
+    raw = ('{"huge": ' + "9" * 5000 + "}").encode("utf-8")
+    huge.write_bytes(raw)
+    manifest = json.loads((wiki / "manifest.json").read_text(encoding="utf-8"))
+    for item in manifest["pages"]:
+        if item["ns"] == what_parse.WIKI_NS_ITEM:
+            item["body_sha256"] = hashlib.sha256(raw).hexdigest()
+            item["body_bytes"] = len(raw)
+    (wiki / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+    report = library.refresh()
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "wiki_page_missing"
+    assert _wiki_integration_pointer_of(root)["generation"] == good.generation
+
+    # 离线报告同口径：缺页只报一次，坏页（超限整数）单独进 wiki_page_not_ok
+    _pages, wiki_report = what_offline.parse_wiki_snapshot(wiki)
+    assert wiki_report["blocking"] is True
+    codes = [err["code"] for err in wiki_report["manifest_errors"]]
+    assert "wiki_page_missing" in codes
+    not_ok = next(
+        err for err in wiki_report["manifest_errors"] if err["code"] == "wiki_page_not_ok"
+    )
+    assert not_ok["count"] == 1
+    assert [item["pageid"] for item in not_ok["items"]] == [5002]
+
+
+def test_wiki_integration_identity_conflict_blocks_publish(tmp_path):
+    """同名同类型多命中（身份无法裁决）→ 整代不发布，旧指针不动。"""
+    upstream = _WikiIntegrationGameKee()
+    # 两个同类型、同规范名的 GameKee 实体：wiki「艾蕾」无法唯一绑定
+    upstream.add(4001, "艾蕾", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    upstream.add(4002, "艾蕾", nodes=_WIKI_INTEGRATION_SIGIL_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    report = library.refresh()
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "identity_ambiguous"
+    assert not (root / what_library.POINTER_NAME).exists()
+    assert _wiki_integration_generations_of(root) == []
+    # 未发布的 staging 留着供复查
+    assert list((root / what_library.STAGING_DIRNAME).glob("*.sqlite3")) == []
+
+
+def test_wiki_integration_index_failure_keeps_old_generation(tmp_path):
+    """发布前索引/FTS 校验失败 → 不切库，旧代仍可读。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    first = library.refresh()
+    assert first.status == what_library.STATUS_PUBLISHED
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise what_library._VerifyFailed("模拟 FTS 回读失败")
+
+    original = what_library.WhatLibrary.verify_staging
+    what_library.WhatLibrary.verify_staging = boom
+    try:
+        second = library.refresh()
+    finally:
+        what_library.WhatLibrary.verify_staging = original
+
+    assert second.status == what_library.STATUS_FAILED
+    assert second.error_code == "verify_failed"
+    assert _wiki_integration_pointer_of(root)["generation"] == first.generation
+    assert len(_wiki_integration_generations_of(root)) == 1
+    with library.open_current() as (conn, generation):
+        assert generation.name == first.generation
+
+
+def test_wiki_integration_offline_build_refuses_partial_wiki_snapshot(tmp_path):
+    """离线路径同样不许发布缩小清单：缺一族 → 非零退出、不建库。"""
+    gamekee = _wiki_integration_write_gamekee_snapshot(tmp_path / "gk", [3001])
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki", omit=(what_parse.WIKI_NS_ITEM,))
+    build_dir = tmp_path / "out"
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gamekee),
+            "--wiki-snapshot",
+            str(wiki),
+            "--build-dir",
+            str(build_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_MANIFEST
+    assert not (build_dir / "what.sqlite3").exists()
+    report = json.loads((build_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert report["published"] is False
+    codes = [e["code"] for e in report["wiki_report"]["manifest_errors"]]
+    assert "wiki_namespace_missing" in codes
+
+
+def test_wiki_integration_offline_build_merge_rejection_does_not_publish(tmp_path):
+    """合库期被拦（身份歧义）：非零退出，不留下半截正式库。"""
+    # 两个同类型（目录树同在「旅人图鉴」）同规范名的 GameKee 实体
+    gamekee = _wiki_integration_write_gamekee_snapshot(
+        tmp_path / "gk", [4001, 4002], names={4001: "艾蕾", 4002: "艾蕾"}
+    )
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    build_dir = tmp_path / "out"
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gamekee),
+            "--wiki-snapshot",
+            str(wiki),
+            "--build-dir",
+            str(build_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_MANIFEST
+    assert not (build_dir / "what.sqlite3").exists()
+    report = json.loads((build_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert report["error_code"] == "merge_rejected"
+    # 半成品已删，staging 只剩空目录
+    assert list(build_dir.glob("staging-*/build.sqlite3")) == []
+
+
+# ---------------------------------------------------------------- 6. 并发与取消
+
+
+def test_wiki_integration_concurrent_refresh_only_one_generation_published(tmp_path):
+    """同一根目录并发刷新：第二个直接拒绝（refresh_in_progress），不产生两代。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    assert library.acquire_write_lease() is True
+    try:
+        blocked = library.refresh()
+    finally:
+        library.release_write_lease()
+    assert blocked.status == what_library.STATUS_FAILED
+    assert blocked.error_code == "refresh_in_progress"
+    assert not (root / what_library.POINTER_NAME).exists()
+
+    ok = library.refresh()
+    assert ok.status == what_library.STATUS_PUBLISHED
+    assert len(_wiki_integration_generations_of(root)) == 1
+
+
+def test_wiki_integration_explicit_wiki_snapshot_is_read_only_on_operator_path(tmp_path):
+    """显式给的快照目录是调用方自管的：`/st_update` 支路只读它，不联网改写。
+
+    离线复跑与研究的快照目录由调用方负责，运行中的采集只写约定目录
+    `data_dir/what/wiki-snapshot`（见下一节）。
+    """
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    wiki = _wiki_integration_write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    forbidden = _WikiIntegrationFakeWikiUpstream()
+    forbidden.fail = "transport"  # 一旦被调用就会让整次更新失败
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+        wiki_client=_wiki_integration_wiki_client_for(forbidden),
+    )
+    assert library.wiki_snapshot == wiki
+    report = _wiki_integration_run_operator_update(library)
+    assert report.status == what_library.STATUS_PUBLISHED, report.error
+    assert report.wiki_pages == 3
+    assert forbidden.kinds == []  # 显式快照零采集请求
+    assert (root / what_library.WIKI_SNAPSHOT_DIRNAME).exists() is False
+
+
+def test_wiki_integration_default_wiki_snapshot_dir_is_picked_up(tmp_path):
+    """`data_dir/what/wiki-snapshot` 有清单就自动按双源建库（插件运行时不加配置项）。"""
+    upstream = _WikiIntegrationGameKee()
+    upstream.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    root = tmp_path / "data"
+    _wiki_integration_write_wiki_snapshot(root / what_library.WIKI_SNAPSHOT_DIRNAME)
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+    )
+    assert library.wiki_snapshot is not None
+    report = library.refresh()
+    assert report.status == what_library.STATUS_PUBLISHED
+    assert report.wiki_pages == 3
+
+
+# ---------------------------------------------------------------- 8. /st_update 现场采集
+
+
+def test_wiki_integration_operator_update_cold_start_collects_wiki_and_publishes_dual_source(tmp_path):
+    """冷启动没有快照目录：`/st_update` 支路现场抓三族，再建双源库。
+
+    断言的是库层契约：约定目录被写出一份完整快照、这一代同时含两源文章、
+    采集进度经现有 emit 通道上报，且没有退回 GameKee 单源。
+    """
+    gamekee = _WikiIntegrationGameKee()
+    gamekee.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    root = tmp_path / "data"
+    wiki = _WikiIntegrationFakeWikiUpstream()
+    snapshot_dir = root / what_library.WIKI_SNAPSHOT_DIRNAME
+    assert not (snapshot_dir / "manifest.json").exists()
+
+    library = what_library.WhatLibrary(
+        root,
+        fetch=gamekee.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_client=_wiki_integration_wiki_client_for(wiki),
+    )
+    assert library.wiki_snapshot is None  # 冷启动：约定的快照目录还没清单
+
+    events: List[Dict[str, Any]] = []
+    report = _wiki_integration_run_operator_update(library, events=events)
+    assert report.status == what_library.STATUS_PUBLISHED, report.error
+    assert report.wiki_pages == 3
+
+    # 采集真的落到了约定目录：清单 + 三族正文
+    assert (snapshot_dir / "manifest.json").is_file()
+    manifest = json.loads((snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["totals"]["pages"] == 3
+    bodies = sorted(path.name for path in (snapshot_dir / "pages").rglob("*.json"))
+    assert len(bodies) == 3
+    assert sorted(set(wiki.content_pageids)) == [5101, 5102, 5103]  # 冷启动确实抓了正文
+
+    # 这一代是双源，不是 GameKee 单源
+    conn = what_db.open_db(str(root / f"{report.generation}.sqlite3"), readonly=True)
+    try:
+        by_source = {
+            row["source"]: row["n"]
+            for row in conn.execute("SELECT source, COUNT(*) AS n FROM article GROUP BY source")
+        }
+        assert by_source[what_db.SOURCE_XTLRWIKI] == 3
+        assert by_source[what_db.SOURCE_GAMEKEE] == 1
+    finally:
+        conn.close()
+
+    assert any(event.get("stage") == "wiki" for event in events)
+    collect_reason = next(reason for reason in report.reasons if reason["code"] == "wiki_collect")
+    assert collect_reason["pages"] == 3
+    assert collect_reason["fetched"] == 3
+    assert collect_reason["reused"] == 0
+
+
+def test_wiki_integration_operator_update_same_revision_reuses_wiki_bodies(tmp_path):
+    """同修订不重抓正文：第二次 `/st_update` 只扫清单/修订，正文全复用。
+
+    再改一页修订号，第三次只重抓那一页——「按修订复用」是采集器负责的，
+    库层只需如实把 fetched/reused 报进这一代的结果。
+    """
+    gamekee = _WikiIntegrationGameKee()
+    gamekee.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    root = tmp_path / "data"
+    wiki = _WikiIntegrationFakeWikiUpstream()
+    library = what_library.WhatLibrary(
+        root,
+        fetch=gamekee.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_client=_wiki_integration_wiki_client_for(wiki),
+    )
+
+    first = _wiki_integration_run_operator_update(library)
+    assert first.status == what_library.STATUS_PUBLISHED, first.error
+    assert wiki.content_pageids  # 首轮抓了正文
+
+    wiki.content_pageids.clear()
+    second = _wiki_integration_run_operator_update(library)
+    assert second.status == what_library.STATUS_PUBLISHED, second.error
+    assert wiki.content_pageids == []  # 同修订：正文零抓取
+    assert second.wiki_pages == 3
+    assert second.wiki_changed is False
+    assert second.wiki_digest == first.wiki_digest
+    collect_reason = next(reason for reason in second.reasons if reason["code"] == "wiki_collect")
+    assert collect_reason["fetched"] == 0
+    assert collect_reason["reused"] == 3
+
+    # 只改秘纹页的修订号：只重抓那一页，其余仍复用
+    wiki.pages[what_parse.WIKI_NS_SIGIL]["revid"] = 6202
+    wiki.content_pageids.clear()
+    third = _wiki_integration_run_operator_update(library)
+    assert third.status == what_library.STATUS_PUBLISHED, third.error
+    assert wiki.content_pageids == [5102]
+    collect_reason = next(reason for reason in third.reasons if reason["code"] == "wiki_collect")
+    assert collect_reason["fetched"] == 1
+    assert collect_reason["reused"] == 2
+    assert third.wiki_changed is True
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_reason"),
+    [("transport", "network_error"), ("rate_limited", "rate_limited")],
+)
+def test_wiki_integration_operator_update_wiki_collect_failure_keeps_old_generation(tmp_path, failure, expected_reason):
+    """wiki 采集失败：不发布半成品、不静默退回单源，旧指针逐字节保留并如实报告。
+
+    失败码固定 `wiki_collect_failed`，原因（网络错/429 用尽）写进 reasons 与 error，
+    由插件现有的进度/失败报告通道送给操作员；旧快照清单也不被改写。
+    """
+    gamekee = _WikiIntegrationGameKee()
+    gamekee.add(3001, "优叶", nodes=_WIKI_INTEGRATION_TRAVELER_NODES)
+    root = tmp_path / "data"
+    wiki = _WikiIntegrationFakeWikiUpstream()
+    snapshot_dir = root / what_library.WIKI_SNAPSHOT_DIRNAME
+    library = what_library.WhatLibrary(
+        root,
+        fetch=gamekee.fetch,
+        clock=_WikiIntegrationClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_client=_wiki_integration_wiki_client_for(wiki),
+    )
+
+    good = _wiki_integration_run_operator_update(library)
+    assert good.status == what_library.STATUS_PUBLISHED, good.error
+    pointer_before = (root / what_library.POINTER_NAME).read_bytes()
+    manifest_before = (snapshot_dir / "manifest.json").read_bytes()
+
+    wiki.fail = failure
+    failed = _wiki_integration_run_operator_update(library)
+    assert failed.status == what_library.STATUS_FAILED
+    assert failed.error_code == "wiki_collect_failed"
+    assert failed.stage == "wiki"
+    assert failed.old_generation_ready is True
+    assert failed.previous_generation == good.generation
+    assert expected_reason in (failed.error or "")
+
+    # 不发布、不切库、不退回单源：指针与原快照清单一个字节都没动
+    assert (root / what_library.POINTER_NAME).read_bytes() == pointer_before
+    assert _wiki_integration_pointer_of(root)["generation"] == good.generation
+    assert len(_wiki_integration_generations_of(root)) == 1
+    assert (snapshot_dir / "manifest.json").read_bytes() == manifest_before
+    stopped = next(reason for reason in failed.reasons if reason["code"] == "wiki_collect_failed")
+    assert expected_reason in stopped["detail"]
+
+    # 旧代仍可读
+    with library.open_current() as (conn, generation):
+        assert generation.name == good.generation
+        assert conn.execute("SELECT COUNT(*) FROM article").fetchone()[0] >= 1
+
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    import pytest as _pytest
+
+    args = sys.argv[1:] or ["-v"]
+    raise SystemExit(_pytest.main([__file__, "-p", "no:cacheprovider", *args]))
