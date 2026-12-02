@@ -25,13 +25,34 @@ import re
 import sqlite3
 import unicodedata
 
-from what_db import fts_query
+from what_db import (
+    SOURCE_GAMEKEE,
+    SOURCE_LABEL,
+    citation_label,
+    fts_query,
+    primary_source_url,
+)
 import what_parse
 
 if TYPE_CHECKING:
     import what_rag
 
 SENDABLE_KINDS = what_parse.SENDABLE_KINDS
+
+
+# ---------------------------------------------------------------- schema 兼容
+#
+# v2 是 1.6.0 已经发布出去的代格式，库层把它列进只读白名单（`READABLE_SCHEMA_VERSIONS`），
+# 首次双源发布失败时旧代仍要能回答 GameKee 的档案、媒体、CV 与既有专题。v3 只新增表与
+# 列，查询侧碰到的差异是：`fact` 多了 `fact_id`、`source`，`article` 多了 `source`、
+# `external_id`，礼物关联多了 `gift_relation` 表。v2 由单源 GameKee 建库，这些列/表都
+# 不存在，按版本显式分支，不做列探测。
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    """本代 schema 版本；库层的只读白名单用的也是同一个信号 `PRAGMA user_version`。"""
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
 
 # 字段词表：planner 传入的字段名（含常见同义写法）→ 真实 field_key。
 # 面板指标落库时已规范成 `stat.attack` 这类英文键（原文标签存在 extra.label），
@@ -58,6 +79,28 @@ FIELD_SYNONYMS: Dict[str, str] = {
     "几岁": "age",
     "skill.talent": "skill.talent",
     "天赋": "skill.talent",
+    # 能力（普攻/主控技/援护技/绝招）：玩家说「技能」也指同一组，`traveler.ability`
+    # 是展开四槽的伪字段，真实 field_key 是 `traveler.ability.<slot>`。
+    "traveler.ability": "traveler.ability",
+    "能力": "traveler.ability",
+    "技能": "traveler.ability",
+    "普攻": "traveler.ability.normal",
+    "主控技": "traveler.ability.main",
+    "援护技": "traveler.ability.support",
+    "绝招": "traveler.ability.ultimate",
+    "旅人潜能": "traveler.potential",
+    "潜能": "traveler.potential",
+    "核心潜能": "traveler.potential",
+    "稀有潜能": "traveler.potential",
+    "普通潜能": "traveler.potential",
+    "sigil.secondary_effect": "sigil.secondary_effect",
+    "协奏": "sigil.secondary_effect",
+    "协奏效果": "sigil.secondary_effect",
+    "礼物": "gift.prefer",
+    "喜欢": "gift.prefer",
+    "喜好": "gift.prefer",
+    "讨厌": "gift.hate",
+    "不喜欢": "gift.hate",
     "sigil.main_effect": "sigil.main_effect",
     "主位": "sigil.main_effect",
     "主位效果": "sigil.main_effect",
@@ -133,14 +176,26 @@ class Candidate:
     side: Optional[str] = None
     equivalent_text: Optional[str] = None
     heading: str = ""
+    source: Optional[str] = None
+    source_label: Optional[str] = None
+    source_url: Optional[str] = None
+    level_note: str = ""
 
     def citation(self) -> str:
-        parts = [f"GameKee · {self.title}"]
+        """引用行：站点前缀与 URL 都按该候选的实际来源取，不写死 GameKee。
+
+        wiki 页的内部 ID 与 GameKee 整数不在一个编号空间，按 ID 套模板会拼出假链接；
+        `source_url` 由构造方从 `what_db.primary_source_url()` 取，这里只做兜底拼接。
+        """
+        label = self.source_label or SOURCE_LABEL.get(self.source or "", "") or "GameKee"
+        parts = [f"{label} · {self.title}"]
         if self.field_key:
             parts.append(self.field_key)
         if self.qualifier:
             parts.append(self.qualifier)
         parts.append(self.source_path)
+        if self.source_url:
+            parts.append(self.source_url)
         return " · ".join(p for p in parts if p)
 
 
@@ -189,6 +244,10 @@ class QueryResult:
                     "side": c.side,
                     "equivalent_text": c.equivalent_text,
                     "heading": c.heading,
+                    "source": c.source,
+                    "source_label": c.source_label,
+                    "source_url": c.source_url,
+                    "level_note": c.level_note,
                     "citation": c.citation(),
                 }
                 for c in self.candidates
@@ -231,6 +290,400 @@ def resolve_field(raw: str) -> Optional[str]:
         return None
     text = str(raw).strip()
     return FIELD_SYNONYMS.get(text) or FIELD_SYNONYMS.get(norm_key(text))
+
+
+# ---------------------------------------------------------------- 等级裁定（两条链共用）
+#
+# 先识别问的是哪个字段，再把等级挂到那个字段：整句最后一个数字从不套给所有问题。
+# 缺省档只按「字段所属等级轴」取，显式档位缺失一律不换邻档。
+
+AXIS_PANEL = "panel"
+AXIS_ABILITY = "ability"
+AXIS_POTENTIAL = "potential"
+AXIS_TALENT = "talent"
+AXIS_MAIN_EFFECT = "main_effect"
+AXIS_SECONDARY_EFFECT = "secondary_effect"
+AXIS_SUB_EFFECT = "sub_effect"
+AXIS_NONE = "none"
+
+# 各轴的缺省档（计划 §3）：面板 90、能力 10、主位效果 1、协奏 1、核心潜能 10、稀有/普通 6。
+DEFAULT_LEVELS: Dict[str, Optional[int]] = {
+    AXIS_PANEL: 90,
+    AXIS_ABILITY: 10,
+    AXIS_POTENTIAL: 10,          # 仅核心潜能；稀有/普通另有 6
+    AXIS_MAIN_EFFECT: 1,
+    AXIS_SECONDARY_EFFECT: 1,
+    AXIS_TALENT: None,           # 天赋无等级轴
+    AXIS_SUB_EFFECT: None,       # 辅位不选技能等级
+    AXIS_NONE: None,
+}
+# 只有潜能允许「未报等级时向下取最近已有档」；这三条明确不套用。
+_STRICT_DEFAULT_AXES = (AXIS_PANEL, AXIS_ABILITY, AXIS_MAIN_EFFECT, AXIS_SECONDARY_EFFECT)
+
+_POTENTIAL_CORE = "core"
+_POTENTIAL_RARE = "rare"
+_POTENTIAL_NORMAL = "normal"
+
+_ABILITY_SLOTS = ("normal", "main", "support", "ultimate")
+_ABILITY_SLOT_LABELS = {"normal": "普攻", "main": "主控技", "support": "援护技", "ultimate": "绝招"}
+
+
+def axis_for_field(field_key: str) -> str:
+    """字段 → 等级轴。梯度不属于同一轴的对象不会被错误地互相借档。"""
+    if field_key.startswith("stat."):
+        return AXIS_PANEL
+    if field_key.startswith("traveler.ability"):
+        return AXIS_ABILITY
+    if field_key == "traveler.potential":
+        return AXIS_POTENTIAL
+    if field_key == "skill.talent":
+        return AXIS_TALENT
+    if field_key == "sigil.main_effect":
+        return AXIS_MAIN_EFFECT
+    if field_key in ("sigil.secondary_effect", "sigil.secondary_condition"):
+        return AXIS_SECONDARY_EFFECT
+    if field_key == "sigil.sub_effect":
+        return AXIS_SUB_EFFECT
+    return AXIS_NONE
+
+
+@dataclass(slots=True)
+class LevelDecision:
+    """某组事实应取的档位。
+
+    `levels == (None,)` 表示这一轴不取等级（天赋/辅位/固定描述的核心潜能）；
+    `levels == ()` 表示显式档位缺失且不换邻档，本次不取任何档。
+    """
+
+    axis: str
+    levels: Tuple[Optional[int], ...]
+    explicit: bool
+    note: str = ""
+    missing: Tuple[int, ...] = ()
+
+
+def levels_text(levels: Sequence[int]) -> str:
+    return "、".join(f"Lv.{level}" for level in levels) if levels else "无"
+
+
+def decide_levels(
+    axis: str,
+    available: Sequence[int],
+    *,
+    explicit: Sequence[int] = (),
+    potential_kind: Optional[str] = None,
+    tier_count: Optional[int] = None,
+    want_max: bool = False,
+    note_levels: Optional[Dict[str, int]] = None,
+    gates: Optional[Dict[int, str]] = None,
+) -> LevelDecision:
+    """按字段等级轴裁定应取的档位。
+
+    - 显式档位缺失：不换邻档，返回可查档位；
+    - 未报等级：面板/能力/秘纹效果按固定缺省（严格，不降档）；
+      潜能才允许向下取最近已有档并注明「图鉴最高到 N」；
+    - 无分级核心潜能与辅位不标等级。
+    """
+    avail = sorted({int(level) for level in available if isinstance(level, int)})
+    if axis in (AXIS_NONE, AXIS_TALENT, AXIS_SUB_EFFECT):
+        return LevelDecision(axis, (None,), False, "")
+    if not avail:
+        # 该条来源本来就没有等级轴（旧代 GameKee 的秘纹效果、能力都是整条描述）：
+        # 按固定描述给值，不把「没有等级轴」报成「该档缺失」。
+        return LevelDecision(axis, (None,), bool(explicit), "该条来源没有等级轴，按固定描述给值")
+
+    if want_max:
+        return LevelDecision(axis, (avail[-1],), True, "")
+
+    if explicit:
+        missing = tuple(level for level in explicit if level not in avail)
+        kept = tuple(level for level in explicit if level in avail)
+        note = ""
+        if missing:
+            note = (
+                f"该等级不在本页等级表内：请求的 {levels_text(missing)} 没有该档，"
+                f"不换邻档；可查档位：{levels_text(avail)}"
+            )
+        return LevelDecision(axis, kept, True, note, missing)
+
+    if axis == AXIS_POTENTIAL and (potential_kind == _POTENTIAL_CORE and tier_count == 1):
+        return LevelDecision(axis, (None,), False, "该条核心潜能不分级，按固定描述给值")
+
+    if axis == AXIS_POTENTIAL:
+        default = 6 if potential_kind in (_POTENTIAL_RARE, _POTENTIAL_NORMAL) else 10
+        if default in avail:
+            return LevelDecision(axis, (default,), False, "")
+        if avail and avail[-1] < default:
+            top = avail[-1]
+            return LevelDecision(axis, (top,), False, f"图鉴最高到{top}")
+        return LevelDecision(
+            axis, (), False,
+            f"该条没有 Lv.{default} 档，也不向上借档；可查档位：{levels_text(avail)}",
+        )
+
+    default = DEFAULT_LEVELS[axis]
+    if axis == AXIS_SECONDARY_EFFECT and note_levels and gates:
+        # 音符等级报齐时，取满足全部门槛的最高档；都不满足答未激活（不推断实际激活）
+        satisfied = [
+            level
+            for level, gate in gates.items()
+            if level in avail and resonance_active(gate, note_levels) is True
+        ]
+        if satisfied:
+            return LevelDecision(axis, (max(satisfied),), False, "")
+        if all(resonance_active(gate, note_levels) is not None for gate in gates.values()):
+            return LevelDecision(axis, (), False, "所报音符等级不满足任何一档门槛，未激活")
+    if default in avail:
+        return LevelDecision(axis, (default,), False, "")
+    if axis in _STRICT_DEFAULT_AXES:
+        return LevelDecision(
+            axis, (), False,
+            f"该条没有 Lv.{default} 档，不套用潜能的降档规则；可查档位：{levels_text(avail)}",
+        )
+    return LevelDecision(axis, (), False, f"可查档位：{levels_text(avail)}")
+
+
+_NOTE_LEVEL_RE = re.compile(
+    r"(?P<name>[^\s≥>:：、,，;；]*之音)\s*(?:≥|>=|>)\s*(?:lv\.?\s*)?(?P<level>\d{1,3})", re.I
+)
+
+
+def parse_note_levels(query: str) -> Dict[str, int]:
+    """问句里给出的音符等级：`水之音30级` / `水之音≥Lv.30` → `{'水之音': 30}`。"""
+    out: Dict[str, int] = {}
+    text = (query or "").strip()
+    if not text:
+        return out
+    for match in _NOTE_LEVEL_RE.finditer(text):
+        name = match.group("name").strip()
+        if name:
+            out[name] = int(match.group("level"))
+    for match in re.finditer(r"(?P<name>[^\s、,，;；]*之音)\s*(?P<level>\d{1,3})\s*级", text):
+        name = match.group("name").strip()
+        if name and name not in out:
+            out[name] = int(match.group("level"))
+    return out
+
+
+def strip_note_levels(query: str) -> str:
+    """去掉「水之音30级」这类**音符**等级，只留效果档位。
+
+    音符等级是协奏激活条件，不是协奏效果档；不剥掉会被当成效果 Lv.30 去查，
+    从而把「报齐音符取最高档」误读成「请求不存在的档位」。
+    """
+    text = str(query or "")
+    text = re.sub(
+        r"[^\s、,，;；]*之音\s*(?:(?:≥|>=|>)\s*)?(?:lv\.?\s*)?\d{1,3}\s*级?", " ", text, flags=re.I
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _gate_requirements(gate: str) -> List[Tuple[str, int]]:
+    """`技巧之音≥Lv.10、地之音≥Lv.10` → `[('技巧之音', 10), ('地之音', 10)]`。"""
+    return [
+        (match.group("name").strip(), int(match.group("level")))
+        for match in _NOTE_LEVEL_RE.finditer(gate or "")
+        if match.group("name").strip()
+    ]
+
+
+def resonance_active(gate: str, note_levels: Dict[str, int]) -> Optional[bool]:
+    """协奏是否激活：门槛全部报齐才判，缺任一音符等级返回 None（不推断实际激活）。"""
+    required = _gate_requirements(gate)
+    if not required:
+        return None
+    if any(name not in note_levels for name, _ in required):
+        return None
+    return all(note_levels[name] >= level for name, level in required)
+
+
+def highest_active_secondary(
+    rows: Sequence[sqlite3.Row], note_levels: Dict[str, int]
+) -> Optional[int]:
+    """给出全部相关音符等级时，取满足全部门槛的最高档；都不满足返回 None（未激活）。"""
+    satisfied: List[int] = []
+    for row in rows:
+        gate = gate_text(_row_extra(row))
+        if not gate:
+            continue
+        active = resonance_active(gate, note_levels)
+        level = qualifier_level(row["qualifier"])
+        if active and level is not None:
+            satisfied.append(level)
+    return max(satisfied) if satisfied else None
+
+
+def parse_qualifier(qualifier: str) -> Dict[str, str]:
+    """`potential:主控/流派/名;level:10` → `{'potential': ..., 'level': '10'}`。"""
+    parts: Dict[str, str] = {}
+    for chunk in (qualifier or "").split(";"):
+        key, _, value = chunk.partition(":")
+        if key:
+            parts[key.strip()] = value.strip()
+    return parts
+
+
+def qualifier_level(qualifier: str) -> Optional[int]:
+    raw = parse_qualifier(qualifier).get("level")
+    if raw is None or not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def qualifier_group(qualifier: str) -> str:
+    """去掉 level 轴后的子项标识：同一子项的档位集合才是可裁定范围。"""
+    parts = parse_qualifier(qualifier)
+    parts.pop("level", None)
+    return ";".join(f"{key}:{value}" for key, value in parts.items())
+
+
+def potential_kind_of(extra: Dict[str, Any]) -> Optional[str]:
+    """潜能类别：核心 / 稀有（`高稀有度潜能` 归稀有）/ 普通；保留原始标签。"""
+    kind = str(extra.get("tag_kind") or "").strip()
+    if kind in (_POTENTIAL_CORE, _POTENTIAL_RARE, _POTENTIAL_NORMAL):
+        return kind
+    tag = str(extra.get("tag") or "").strip()
+    if tag == "核心潜能":
+        return _POTENTIAL_CORE
+    if tag in ("高稀有度潜能", "稀有潜能"):
+        return _POTENTIAL_RARE
+    if tag == "普通潜能":
+        return _POTENTIAL_NORMAL
+    return None
+
+
+# ---- 问句 → 字段/等级挂载（自然语言链与精确链共用同一解析）
+
+_LEVEL_TOKEN_RE = re.compile(r"(?:lv\.?|level)?\s*(\d{1,3})\s*(?:级|lv\b|档)", re.I)
+_RANGE_CONNECTOR_RE = re.compile(r"^(?:到|至|-|~|～|—|－|至满)$")
+
+_AXIS_HINT_TABLE: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    ("普攻", AXIS_ABILITY),
+    ("主控技", AXIS_ABILITY),
+    ("援护技", AXIS_ABILITY),
+    ("绝招", AXIS_ABILITY),
+    ("能力", AXIS_ABILITY),
+    ("技能", AXIS_ABILITY),
+    ("协奏", AXIS_SECONDARY_EFFECT),
+    ("主位效果", AXIS_MAIN_EFFECT),
+    ("主位", AXIS_MAIN_EFFECT),
+    ("辅位", AXIS_SUB_EFFECT),
+    ("潜能", AXIS_POTENTIAL),
+    ("天赋", AXIS_TALENT),
+    ("面板", AXIS_PANEL),
+    ("属性", AXIS_PANEL),
+    ("攻击", AXIS_PANEL),
+    ("生命", AXIS_PANEL),
+    ("防御", AXIS_PANEL),
+    ("暴击", AXIS_PANEL),
+    ("韧性", AXIS_PANEL),
+)
+
+
+@dataclass(slots=True)
+class LevelPlan:
+    """一条问句的等级挂载结果：每个字段各自的显式档位（未涉及则为空）。"""
+
+    by_field: Dict[str, List[int]] = field(default_factory=dict)
+    by_axis: Dict[str, List[int]] = field(default_factory=dict)
+    compare: bool = False
+
+    def levels_for(self, field_key: str) -> List[int]:
+        if field_key in self.by_field:
+            return list(self.by_field[field_key])
+        return list(self.by_axis.get(axis_for_field(field_key), []))
+
+    def axis_levels(self, axis: str) -> List[int]:
+        return list(self.by_axis.get(axis, []))
+
+
+def _axis_at(query: str, start: int, end: int) -> Optional[str]:
+    """数字附近最近的等级轴词；窗口外不猜。"""
+    window = query[max(0, start - 14): min(len(query), end + 14)]
+    best: Optional[Tuple[int, str]] = None
+    for word, axis in _AXIS_HINT_TABLE:
+        pos = window.find(word)
+        while pos >= 0:
+            distance = abs(pos - (start - max(0, start - 14)))
+            if best is None or distance < best[0]:
+                best = (distance, axis)
+            pos = window.find(word, pos + 1)
+    return best[1] if best else None
+
+
+def plan_levels(
+    fields: Sequence[str],
+    raw_levels: Sequence[int] = (),
+    query: str = "",
+) -> LevelPlan:
+    """把问句里的等级挂到具体字段上。
+
+    - 先按「数字附近出现的轴词」分派；同一问句混问不同等级轴时各挂各的；
+    - `从 X 到 Y`/`X–Y`/`X级升到Y级` 视为同一轴上的两端比较；
+    - 整句只剩一个轴（或请求字段只落在一个轴）时才把剩余数字挂到那个轴，
+      否则**不把数字套给不相关的字段**。
+    """
+    plan = LevelPlan()
+    text = (query or "").strip()
+    explicit_levels = [int(level) for level in raw_levels]
+
+    if text:
+        matches = list(_LEVEL_TOKEN_RE.finditer(text))
+        assigned: List[Tuple[int, str]] = []
+        for match in matches:
+            level = int(match.group(1))
+            axis = _axis_at(text, match.start(), match.end())
+            if axis is None:
+                continue
+            assigned.append((level, axis))
+        for level, axis in assigned:
+            plan.by_axis.setdefault(axis, [])
+            if level not in plan.by_axis[axis]:
+                plan.by_axis[axis].append(level)
+        if len(assigned) >= 2:
+            for index in range(len(matches) - 1):
+                left = text[matches[index].end(): matches[index + 1].start()].strip()
+                if _RANGE_CONNECTOR_RE.match(left):
+                    plan.compare = True
+                    break
+        # 数字都没挂上轴：只有请求字段同属一个轴时才挂（避免整句末位数字通吃）
+        if not plan.by_axis and explicit_levels:
+            axes = {axis_for_field(field) for field in fields} - {AXIS_NONE, AXIS_TALENT}
+            if len(axes) == 1:
+                plan.by_axis[axes.pop()] = list(explicit_levels)
+        elif not plan.by_axis and matches:
+            axes = {axis_for_field(field) for field in fields} - {AXIS_NONE, AXIS_TALENT}
+            if len(axes) == 1:
+                axis = axes.pop()
+                plan.by_axis[axis] = [int(m.group(1)) for m in matches]
+                plan.compare = plan.compare or len(matches) >= 2
+
+    if explicit_levels and not plan.by_axis:
+        axes = {axis_for_field(field) for field in fields} - {AXIS_NONE, AXIS_TALENT}
+        if len(axes) == 1:
+            plan.by_axis[axes.pop()] = list(explicit_levels)
+        elif AXIS_PANEL in axes:
+            # 精确链的 intent.levels 历史上始终指面板档位：多轴混问时只挂面板
+            plan.by_axis[AXIS_PANEL] = list(explicit_levels)
+    plan.compare = plan.compare or any(len(levels) >= 2 for levels in plan.by_axis.values())
+    return plan
+
+
+def expand_fields(fields: Sequence[str]) -> List[str]:
+    """`traveler.ability` 这类伞名展开成真实 field_key；其余原样。"""
+    out: List[str] = []
+    for raw in fields:
+        key = resolve_field(raw) or raw
+        if key == "traveler.ability":
+            expanded = [f"traveler.ability.{slot}" for slot in _ABILITY_SLOTS]
+        elif key == "traveler.potential":
+            expanded = ["traveler.potential"]
+        else:
+            expanded = [key]
+        for item in expanded:
+            if item not in out:
+                out.append(item)
+    return out
 
 
 # ---------------------------------------------------------------- 实体识别
@@ -473,12 +926,12 @@ def _query_field(
     fields: List[str] = []
     unknown: List[str] = []
     for raw in raw_fields:
-        key = resolve_field(raw)
-        if key:
+        for key in expand_fields([raw]):
+            if resolve_field(raw) is None:
+                unknown.append(str(raw))
+                break
             if key not in fields:
                 fields.append(key)
-        else:
-            unknown.append(str(raw))
     if not fields:
         return QueryResult(
             "field",
@@ -492,6 +945,22 @@ def _query_field(
     if level_error:
         return QueryResult("field", "invalid_intent", level_error, subject_name=name)
 
+    # 礼物问题走正向/反向礼物查询：只答具体道具名，不答类别
+    if any(field_key in GIFT_FIELDS for field_key in fields):
+        return _query_gift(conn, intent, hits, name, fields, wanted_levels)
+
+    plan = plan_levels(
+        fields,
+        wanted_levels,
+        strip_note_levels(
+            str(intent.get("query") or intent.get("query_text") or intent.get("text") or "")
+        ),
+    )
+    want_max = bool(intent.get("max")) or _asks_max_tier(intent)
+    note_levels = parse_note_levels(
+        str(intent.get("query") or intent.get("query_text") or intent.get("text") or "")
+    )
+
     result = QueryResult("field", "ok", "", subject_name=name)
     result.also_named = _multi_entity_note(hits, conn) if len(hits) > 1 else []
 
@@ -503,43 +972,30 @@ def _query_field(
         else:
             actionable.append(f)
 
-    needs_level = any(f.startswith("stat.") for f in actionable)
-    if needs_level and not wanted_levels:
-        available: List[int] = []
-        for hit in hits:
-            for level in _page_levels(conn, hit["entity_id"]):
-                if level not in available:
-                    available.append(level)
-        available.sort()
-        result.available_levels = available
-        if actionable == [f for f in actionable if f.startswith("stat.")]:
-            result.status = "clarify"
-            result.message = (
-                "面板字段必须绑定实际存在的等级；"
-                + (f"可用等级：{available}" if available else "该页没有等级面板数据")
-            )
-            return result
-        result.field_notes.append(
-            {
-                "field_key": ",".join(f for f in actionable if f.startswith("stat.")),
-                "status": "clarify",
-                "note": f"面板字段缺 levels，已跳过；可用等级：{available}",
-            }
-        )
-        actionable = [f for f in actionable if not f.startswith("stat.")]
-
     for hit in hits:
         for field_key in actionable:
-            if field_key.startswith("stat."):
-                _collect_stat_facts(conn, result, hit, field_key, wanted_levels)
-            else:
-                _collect_plain_facts(conn, result, hit, field_key)
+            _collect_facts(
+                conn,
+                result,
+                hit,
+                field_key,
+                plan.levels_for(field_key),
+                want_max=want_max,
+                note_levels=note_levels,
+            )
 
     if not result.candidates:
         absent = [n["note"] for n in result.field_notes if n["status"] == "field_absent_at_level"]
-        invalid_levels = [
-            r["level"] for r in result.rejected if r.get("reason") == "level_not_in_page"
-        ]
+        level_notes = [n["note"] for n in result.field_notes if n["status"] == "level_note"]
+        invalid_levels: List[int] = []
+        for rejected in result.rejected:
+            if rejected.get("reason") != "level_not_in_page":
+                continue
+            raw = rejected.get("level")
+            if isinstance(raw, (list, tuple)):
+                invalid_levels.extend(int(x) for x in raw)
+            elif raw is not None:
+                invalid_levels.append(int(raw))
         if result.field_notes and all(n["status"] == "no_source" for n in result.field_notes):
             result.status = "no_source"
             result.message = "；".join(n["note"] for n in result.field_notes)
@@ -552,18 +1008,23 @@ def _query_field(
                         f"；另有等级 {sorted(set(invalid_levels))} 不在本页等级表内"
                         f"（可用 {result.available_levels}）"
                     )
-            elif any(f.startswith("stat.") for f in actionable) and result.available_levels:
-                result.message = f"该等级不在本页等级表内；可用等级：{result.available_levels}"
+            elif level_notes:
+                result.message = "；".join(level_notes)
+            elif invalid_levels:
+                result.message = (
+                    f"该等级不在本页等级表内；可用等级：{result.available_levels}（不换邻档）"
+                )
             else:
                 result.message = f"「{name}」在库中没有这些字段的已核实值：{actionable}"
     else:
         notes = [
             n["note"]
             for n in result.field_notes
-            if n["status"] in ("no_source", "field_absent_at_level")
+            if n["status"] in ("no_source", "field_absent_at_level", "level_note")
         ]
         if notes:
             result.message = "；".join(notes) + "（其余字段已给出）"
+
     # 无论查到没查到，都把「这页有哪些结构块、各自指针」带上：缺字段时这是
     # 「原页有什么/没有什么」的证据，而不是一句「没有」。
     _attach_block_evidence(conn, result, hits)
@@ -597,114 +1058,288 @@ def _attach_block_evidence(
         result.block_evidence.append({"content_id": row["content_id"], "blocks": blocks})
 
 
-def _collect_plain_facts(
-    conn: sqlite3.Connection,
-    result: QueryResult,
-    hit: Dict[str, Any],
-    field_key: str,
-) -> None:
-    rows = conn.execute(
-        "SELECT fact.field_key,fact.qualifier,fact.ordinal,fact.value_text,fact.source_path,"
-        "fact.extra_json,article.title,article.title_alt,article.content_id"
-        " FROM fact JOIN article ON article.content_id=fact.content_id"
-        " WHERE fact.entity_id=? AND fact.field_key=? ORDER BY fact.ordinal",
-        (hit["entity_id"], field_key),
+_FACT_COLUMNS = (
+    "fact.field_key,fact.qualifier,fact.ordinal,fact.value_text,"
+    "fact.source_path,fact.extra_json,fact.content_id,"
+    "article.title,article.title_alt,article.source_url"
+)
+_FACT_JOIN = " FROM fact JOIN article ON article.content_id=fact.content_id"
+
+
+def _fact_select(conn: sqlite3.Connection) -> str:
+    """事实行投影：v3 起事实自带 `source`；v2 旧代是 GameKee 单源，没有这一列。"""
+    if schema_version(conn) >= 3:
+        return "SELECT fact.source," + _FACT_COLUMNS + _FACT_JOIN
+    return f"SELECT '{SOURCE_GAMEKEE}' AS source," + _FACT_COLUMNS + _FACT_JOIN
+
+
+def _fact_rows(
+    conn: sqlite3.Connection, entity_id: int, field_key: str
+) -> List[sqlite3.Row]:
+    return conn.execute(
+        _fact_select(conn) + " WHERE fact.entity_id=? AND fact.field_key=? ORDER BY fact.ordinal",
+        (entity_id, field_key),
     ).fetchall()
+
+
+def _citation_label(
+    conn: sqlite3.Connection, content_id: int, source: str
+) -> Optional[str]:
+    """引用行首的站点名：v3 按事实所在文章来源取；v2 旧代只有 GameKee 单源。"""
+    if schema_version(conn) >= 3:
+        return citation_label(conn, content_id)
+    return SOURCE_LABEL.get(source)
+
+
+def _fact_candidate(
+    conn: sqlite3.Connection,
+    hit: Dict[str, Any],
+    row: sqlite3.Row,
+    *,
+    level_note: str = "",
+) -> Candidate:
+    """事实候选：站点前缀与 URL 都按这条事实的实际来源取。"""
+    content_id = int(row["content_id"])
+    source = row["source"]
+    gate = _condition_gate(_row_extra(row))
+    return Candidate(
+        kind="fact",
+        content_id=content_id,
+        title=row["title"] or row["title_alt"] or "",
+        entity_id=hit["entity_id"],
+        entity_name=hit["canonical_name"],
+        entity_kind=hit["kind"],
+        field_key=row["field_key"],
+        qualifier=row["qualifier"],
+        ordinal=row["ordinal"],
+        value=row["value_text"],
+        source_path=row["source_path"],
+        source=source,
+        source_label=_citation_label(conn, content_id, source),
+        source_url=row["source_url"] or primary_source_url(conn, content_id),
+        level_note=level_note,
+        heading=gate,
+    )
+
+
+def _condition_gate(extra: Dict[str, Any]) -> str:
+    """协奏档位的完整音符门槛：`技巧之音≥Lv.10、地之音≥Lv.10`。"""
+    conditions = extra.get("conditions")
+    if not isinstance(conditions, list):
+        return ""
+    parts = []
+    for condition in conditions:
+        if not isinstance(condition, dict):
+            continue
+        name = str(condition.get("name") or "").strip()
+        limit = str(condition.get("limit") or "").strip()
+        text = f"{name}{limit}"
+        if text:
+            parts.append(text)
+    return "、".join(parts)
+
+
+# 展示层用的同一份门槛文本（自然语言链复用，不另写一份拼法）
+gate_text = _condition_gate
+
+
+def _group_levels(rows: Sequence[sqlite3.Row]) -> Dict[str, List[int]]:
+    """同一子项（去掉 level 轴后的限定符）→ 该子项真实拥有的档位集合。"""
+    groups: Dict[str, List[int]] = {}
     for row in rows:
-        result.candidates.append(
-            Candidate(
-                kind="fact",
-                content_id=row["content_id"],
-                title=row["title"] or row["title_alt"] or "",
-                entity_id=hit["entity_id"],
-                entity_name=hit["canonical_name"],
-                entity_kind=hit["kind"],
-                field_key=row["field_key"],
-                qualifier=row["qualifier"],
-                ordinal=row["ordinal"],
-                value=row["value_text"],
-                source_path=row["source_path"],
-            )
-        )
+        level = qualifier_level(row["qualifier"])
+        if level is None:
+            groups.setdefault(qualifier_group(row["qualifier"]), [])
+            continue
+        bucket = groups.setdefault(qualifier_group(row["qualifier"]), [])
+        if level not in bucket:
+            bucket.append(level)
+    for bucket in groups.values():
+        bucket.sort()
+    return groups
 
 
-def _collect_stat_facts(
+def _row_extra(row: sqlite3.Row) -> Dict[str, Any]:
+    raw = row["extra_json"]
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _axis_available_levels(
+    conn: sqlite3.Connection, entity_id: int, axis: str
+) -> List[int]:
+    """该实体在该等级轴上真实存在的档位（用于「这一档没有这项指标」的判据）。"""
+    out: List[int] = []
+    for row in conn.execute(
+        "SELECT DISTINCT field_key, qualifier FROM fact"
+        " WHERE entity_id=? AND qualifier LIKE '%level:%'",
+        (entity_id,),
+    ):
+        if axis_for_field(row["field_key"]) != axis:
+            continue
+        level = qualifier_level(row["qualifier"])
+        if level is not None and level not in out:
+            out.append(level)
+    return sorted(out)
+
+
+def _collect_facts(
     conn: sqlite3.Connection,
     result: QueryResult,
     hit: Dict[str, Any],
     field_key: str,
     wanted_levels: Sequence[int],
+    *,
+    want_max: bool = False,
+    note_levels: Optional[Dict[str, int]] = None,
 ) -> None:
-    """等级面板：先查该页真实等级集合，非法等级列出可用值，不杜撰、不改查别的指标。"""
-    page_levels = _page_levels(conn, hit["entity_id"])
-    if not page_levels:
+    """按字段等级轴取事实：先认字段，再挂等级；缺档不换邻档、不静默降档。"""
+    rows = _fact_rows(conn, hit["entity_id"], field_key)
+    axis = axis_for_field(field_key)
+    if not rows:
+        # 该字段在这条实体上一条都没有：等级轴上别的档位仍要如实列出可查范围，
+        # 但绝不改查相邻字段来「凑」一个值。
+        if axis in (AXIS_NONE, AXIS_TALENT, AXIS_SUB_EFFECT):
+            return
+        axis_levels = _axis_available_levels(conn, hit["entity_id"], axis)
+        if not axis_levels:
+            return
+        for level in axis_levels:
+            if level not in result.available_levels:
+                result.available_levels.append(level)
+        result.available_levels.sort()
+        decision = decide_levels(
+            axis, axis_levels, explicit=wanted_levels, want_max=want_max and not wanted_levels
+        )
+        _record_decision(result, field_key, hit["entity_id"], axis_levels, decision)
+        for level in decision.levels:
+            if level is not None:
+                _record_field_absent(result, field_key, hit["entity_id"], axis_levels, level)
         return
-    for level in page_levels:
-        if level not in result.available_levels:
-            result.available_levels.append(level)
+
+    groups = _group_levels(rows)
+    for bucket in groups.values():
+        for level in bucket:
+            if level not in result.available_levels:
+                result.available_levels.append(level)
     result.available_levels.sort()
 
-    targets = list(wanted_levels) or [page_levels[-1]]
-    for level in targets:
-        if level not in page_levels:
-            result.rejected.append(
-                {
-                    "reason": "level_not_in_page",
-                    "level": level,
-                    "available_levels": page_levels,
-                    "entity_id": hit["entity_id"],
-                }
-            )
-            continue
-        found = 0
-        for row in conn.execute(
-            "SELECT fact.field_key,fact.qualifier,fact.ordinal,fact.value_text,fact.source_path,"
-            "article.title,article.title_alt,article.content_id"
-            " FROM fact JOIN article ON article.content_id=fact.content_id"
-            " WHERE fact.entity_id=? AND fact.field_key=? AND fact.qualifier=?"
-            " ORDER BY fact.ordinal",
-            (hit["entity_id"], field_key, f"level:{level}"),
-        ):
-            found += 1
-            result.candidates.append(
-                Candidate(
-                    kind="fact",
-                    content_id=row["content_id"],
-                    title=row["title"] or row["title_alt"] or "",
-                    entity_id=hit["entity_id"],
-                    entity_name=hit["canonical_name"],
-                    entity_kind=hit["kind"],
-                    field_key=row["field_key"],
-                    qualifier=row["qualifier"],
-                    ordinal=row["ordinal"],
-                    value=row["value_text"],
-                    source_path=row["source_path"],
-                )
-            )
-        if found:
-            continue
-        # 等级真实存在，只是**这一等级没有这项指标**：和「等级不在表内」分开记，
-        # 否则会把有效等级说成无效（708439 level=1 只有攻击/生命，没有水系伤害）。
-        note = (
-            f"等级 {level} 在等级表中有效，但该等级没有 {field_key} 这一项数据"
-            "（不是等级无效）"
+    if axis in (AXIS_NONE, AXIS_TALENT, AXIS_SUB_EFFECT):
+        for row in rows:
+            result.candidates.append(_fact_candidate(conn, hit, row))
+        return
+
+    for group, bucket in groups.items():
+        representative = next(
+            (row for row in rows if qualifier_group(row["qualifier"]) == group), None
         )
-        result.rejected.append(
+        extra = _row_extra(representative) if representative is not None else {}
+        tier_count = extra.get("tier_count")
+        gates = {
+            level: gate_text(_row_extra(row))
+            for row in rows
+            if qualifier_group(row["qualifier"]) == group
+            for level in (qualifier_level(row["qualifier"]),)
+            if level is not None
+        }
+        decision = decide_levels(
+            axis,
+            bucket,
+            explicit=wanted_levels,
+            potential_kind=potential_kind_of(extra),
+            tier_count=int(tier_count) if isinstance(tier_count, int) else None,
+            want_max=want_max and not wanted_levels,
+            note_levels=note_levels,
+            gates=gates,
+        )
+        _record_decision(result, field_key, hit["entity_id"], bucket, decision)
+        if decision.levels == (None,):
+            # 不取等级的固定事实（无分级核心潜能等）：同子项只给一条固定描述
+            picked = [row for row in rows if qualifier_group(row["qualifier"]) == group]
+            if axis == AXIS_POTENTIAL:
+                picked = picked[:1]
+            for row in picked:
+                result.candidates.append(_fact_candidate(conn, hit, row))
+            continue
+        for level in decision.levels:
+            if level is None:
+                continue
+            matched = [
+                row
+                for row in rows
+                if qualifier_group(row["qualifier"]) == group
+                and qualifier_level(row["qualifier"]) == level
+            ]
+            if not matched:
+                _record_field_absent(result, field_key, hit["entity_id"], bucket, level)
+                continue
+            for row in matched:
+                result.candidates.append(
+                    _fact_candidate(conn, hit, row, level_note=decision.note)
+                )
+
+
+def _record_decision(
+    result: QueryResult,
+    field_key: str,
+    entity_id: int,
+    available: Sequence[int],
+    decision: LevelDecision,
+) -> None:
+    """把裁定结果写进证据：缺档说明与「不换邻档」理由都要可追溯。"""
+    if decision.note:
+        result.field_notes.append(
             {
-                "reason": "field_absent_at_level",
                 "field_key": field_key,
-                "level": level,
-                "entity_id": hit["entity_id"],
-                "available_levels": page_levels,
+                "status": "level_note",
+                "note": f"{field_key}：{decision.note}",
             }
         )
-        if not any(
-            n["status"] == "field_absent_at_level" and n.get("field_key") == field_key
-            for n in result.field_notes
-        ):
-            result.field_notes.append(
-                {"field_key": field_key, "status": "field_absent_at_level", "note": note}
-            )
+    if decision.missing:
+        result.rejected.append(
+            {
+                "reason": "level_not_in_page",
+                "field_key": field_key,
+                "level": list(decision.missing),
+                "available_levels": list(available),
+                "entity_id": entity_id,
+            }
+        )
+
+
+def _record_field_absent(
+    result: QueryResult,
+    field_key: str,
+    entity_id: int,
+    available: Sequence[int],
+    level: int,
+) -> None:
+    """等级有效但该档没有这项指标：与「等级不在表内」分开记，不把有效等级说成无效。"""
+    note = (
+        f"等级 {level} 在等级表中有效，但该等级没有 {field_key} 这一项数据"
+        "（不是等级无效）"
+    )
+    result.rejected.append(
+        {
+            "reason": "field_absent_at_level",
+            "field_key": field_key,
+            "level": level,
+            "entity_id": entity_id,
+            "available_levels": list(available),
+        }
+    )
+    if not any(
+        n["status"] == "field_absent_at_level" and n.get("field_key") == field_key
+        for n in result.field_notes
+    ):
+        result.field_notes.append(
+            {"field_key": field_key, "status": "field_absent_at_level", "note": note}
+        )
 
 
 # ---------------------------------------------------------------- mode=article
@@ -761,6 +1396,282 @@ def _query_term(conn: sqlite3.Connection, name: str) -> QueryResult:
     return result
 
 
+# ---------------------------------------------------------------- 礼物（只答具体道具）
+
+# 礼物只这两类事实；类别名只进 internal_note，玩家可见文本里从不出现。
+GIFT_FIELDS = ("gift.prefer", "gift.hate")
+_GIFT_POLARITY_LABEL = {"prefer": "喜欢", "hate": "不喜欢"}
+# 道具说明里的赠礼点数（原文实见「提升旅人2000点默契」），不另算偏好系数。
+_BOND_POINTS_RE = re.compile(r"提升旅人\s*(\d+)\s*点默契")
+
+
+def _asks_max_tier(intent: Dict[str, Any]) -> bool:
+    text = str(intent.get("query") or intent.get("query_text") or intent.get("text") or "")
+    return any(word in text for word in ("满叠", "满级", "最高档", "最高级", "顶档"))
+
+
+def bond_points_of(conn: sqlite3.Connection, item_content_id: int) -> Optional[int]:
+    """道具说明写明的默契点数；说明里没写就返回 None（不另算系数）。"""
+    row = conn.execute(
+        "SELECT extra_json FROM fact WHERE content_id=? AND field_key='item.desc'",
+        (int(item_content_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    raw = row["extra_json"]
+    if raw:
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            data = {}
+        if isinstance(data, dict) and isinstance(data.get("bond_points"), int):
+            return int(data["bond_points"])
+    desc_row = conn.execute(
+        "SELECT value_text FROM fact WHERE content_id=? AND field_key='item.desc'",
+        (int(item_content_id),),
+    ).fetchone()
+    if desc_row is None:
+        return None
+    match = _BOND_POINTS_RE.search(desc_row["value_text"])
+    return int(match.group(1)) if match else None
+
+
+def _join_items(items: Sequence[str], *, use_and: bool) -> str:
+    """道具名串接。
+
+    验收样例（计划 §4）对「喜欢」句用顿号通列，对「不喜欢」和按道具反查句在末项前
+    用「和」；答复逐字对齐该样例，因此两种串接都保留，由调用方按问法选择。
+    """
+    names = [str(item) for item in items if str(item)]
+    if not names:
+        return ""
+    if use_and and len(names) >= 2:
+        return "、".join(names[:-1]) + "和" + names[-1]
+    return "、".join(names)
+
+
+@dataclass(slots=True)
+class GiftAnswer:
+    """礼物问答的统一结果：答复句 + 结构化候选 + 出处。编年由两条链共用。"""
+
+    status: str
+    text: str
+    kind: str                                   # list_prefer / list_hate / reverse / yes_no / bond
+    travel: str = ""
+    polarity: str = ""
+    item: str = ""
+    items: List[str] = field(default_factory=list)
+    points: Optional[int] = None
+    candidates: List[Candidate] = field(default_factory=list)
+    source_urls: List[str] = field(default_factory=list)
+
+
+def _gift_field_candidates(
+    conn: sqlite3.Connection,
+    *,
+    entity_id: int,
+    field_key: str,
+) -> List[Candidate]:
+    rows = conn.execute(
+        _fact_select(conn) + " WHERE fact.entity_id=? AND fact.field_key=? ORDER BY fact.ordinal",
+        (entity_id, field_key),
+    ).fetchall()
+    hit = {"entity_id": entity_id, "canonical_name": "", "kind": "traveler"}
+    return [_fact_candidate(conn, hit, row) for row in rows]
+
+
+def _item_display_name(
+    conn: sqlite3.Connection, item_cid: int, item_hit: Dict[str, Any]
+) -> str:
+    """道具的正式名：优先实体规范名（去掉了「道具详情:」这类页面前缀）。"""
+    name = str(item_hit.get("canonical_name") or "").strip()
+    if name:
+        return name
+    row = conn.execute("SELECT title FROM article WHERE content_id=?", (int(item_cid),)).fetchone()
+    return str(row["title"]) if row else ""
+
+
+def _traveler_gift_candidates(conn: sqlite3.Connection, item_cid: int, polarity: str) -> List[Candidate]:
+    """按道具和喜恶反查，引用记录关系的旅人详情，不引用只描述道具的页面。"""
+    if schema_version(conn) < 3:
+        return []
+    rows = conn.execute(
+        "SELECT fact.source,e.entity_id,e.canonical_name," + _FACT_COLUMNS + _FACT_JOIN
+        + " JOIN gift_relation gr ON fact.content_id=gr.traveler_cid"
+        "     AND fact.qualifier='item:' || gr.item_id"
+        " JOIN entity e ON e.entity_id=fact.entity_id"
+        " WHERE gr.item_cid=? AND gr.polarity=? AND gr.status='linked' AND fact.field_key=?"
+        " ORDER BY fact.rowid",
+        (int(item_cid), polarity, f"gift.{polarity}"),
+    ).fetchall()
+    return [
+        _fact_candidate(conn, {"entity_id": row["entity_id"], "canonical_name": row["canonical_name"], "kind": "traveler"}, row)
+        for row in rows
+    ]
+
+
+def _resolve_item_in_query(
+    conn: sqlite3.Connection, query: str, alias_index: Optional[Dict[str, List[Dict[str, Any]]]] = None
+) -> Optional[Dict[str, Any]]:
+    """问句里点名的道具（道具页正式名或别名都算）；没点名返回 None。"""
+    if not query:
+        return None
+    index = alias_index if alias_index is not None else load_alias_index(conn)
+    hits = find_entities(index, query, kind="item")
+    return hits[0] if hits else None
+
+
+def answer_gift_question(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    subject: str = "",
+    item: str = "",
+    polarity: str = "",
+) -> Optional[GiftAnswer]:
+    """礼物问答（两条链共用）。
+
+    只答具体道具名：类别名只在 internal_note，玩家可见文本里永不出现；有明确数量时
+    直接报数，不追加数据缺口说明；缺项不等于不能赠送或讨厌。
+    """
+    text = (query or "").strip()
+    low = str(subject or "") + text
+    # 否定词先判：「不喜欢」不能被「喜欢」吃掉
+    if not polarity:
+        if any(word in text for word in ("不喜欢", "讨厌", "厌恶", "不想要", "反感")):
+            polarity = "hate"
+        elif any(word in text for word in ("喜欢", "喜好", "想要", "爱用", "偏好", "适合送", "送给谁", "爱吃")):
+            polarity = "prefer"
+    if polarity not in ("prefer", "hate"):
+        polarity = "prefer"
+
+    index = load_alias_index(conn)
+    item_hit = None
+    if item:
+        item_hits = find_entities(index, item, kind="item")
+        item_hit = item_hits[0] if item_hits else None
+    if item_hit is None:
+        item_hit = _resolve_item_in_query(conn, text, index)
+    traveler_hit = None
+    if subject:
+        traveler_hits = find_entities(index, subject, kind="traveler")
+        traveler_hit = traveler_hits[0] if traveler_hits else None
+    if traveler_hit is None:
+        traveler_hits = find_entities(index, text, kind="traveler")
+        traveler_hit = traveler_hits[0] if traveler_hits else None
+
+    asks_bond = any(word in text for word in ("默契", "多少点", "加多少"))
+    asks_who = any(word in text for word in ("谁", "适合送", "送谁", "谁喜欢", "谁能送"))
+
+    # 1) 旅人 + 道具 + 默契点数：照道具说明报数
+    if traveler_hit is not None and item_hit is not None and asks_bond:
+        points = bond_points_of(conn, int(item_hit["content_id"]))
+        if points is None:
+            return None
+        item_name = _item_display_name(conn, int(item_hit["content_id"]), item_hit)
+        return GiftAnswer(
+            status="ok",
+            text=f"{item_name}能增加 {points} 点默契。",
+            kind="bond",
+            travel=item_hit.get("canonical_name") or "",
+            polarity=polarity,
+            item=item_name,
+            points=points,
+            source_urls=[primary_source_url(conn, int(item_hit["content_id"])) or ""],
+        )
+
+    # 2) 旅人 + 道具：喜欢 / 不喜欢
+    if traveler_hit is not None and item_hit is not None:
+        qualifier = f"item:{_item_game_id(conn, int(item_hit['content_id']))}"
+        row = conn.execute(
+            _fact_select(conn) + " WHERE fact.entity_id=? AND fact.qualifier=?"
+            " AND fact.field_key IN ('gift.prefer','gift.hate') ORDER BY fact.field_key=? DESC LIMIT 1",
+            (int(traveler_hit["entity_id"]), qualifier, f"gift.{polarity}"),
+        ).fetchone()
+        item_name = _item_display_name(conn, int(item_hit["content_id"]), item_hit)
+        candidate = _fact_candidate(conn, traveler_hit, row) if row is not None else None
+        actual = candidate.field_key.split(".", 1)[1] if candidate else ""
+        return GiftAnswer(
+            status="ok" if candidate else "not_found",
+            text=f"{_GIFT_POLARITY_LABEL[actual]}。" if candidate else "未标注。",
+            kind="yes_no",
+            travel=traveler_hit["canonical_name"],
+            polarity=actual,
+            item=item_name,
+            items=[item_name] if candidate else [],
+            candidates=[candidate] if candidate else [],
+            source_urls=[candidate.source_url] if candidate and candidate.source_url else [],
+        )
+
+    # 3) 只有道具：按道具反查旅人（不需要反向事实）
+    if item_hit is not None:
+        candidates = _traveler_gift_candidates(conn, int(item_hit["content_id"]), polarity)
+        names = list(dict.fromkeys(c.entity_name for c in candidates if c.entity_name))
+        item_name = _item_display_name(conn, int(item_hit["content_id"]), item_hit)
+        if names:
+            return GiftAnswer(
+                status="ok",
+                text=f"{_join_items(names, use_and=True)}都{_GIFT_POLARITY_LABEL[polarity]}{item_name}。",
+                kind="reverse",
+                polarity=polarity,
+                item=item_name,
+                items=names,
+                candidates=candidates,
+                source_urls=list(dict.fromkeys(c.source_url for c in candidates if c.source_url)),
+            )
+        if asks_who:
+            return None
+
+    # 4) 只有旅人：列出该旅人喜欢 / 不喜欢的全部具体道具
+    if traveler_hit is not None and not asks_who:
+        field_key = f"gift.{polarity}"
+        candidates = _gift_field_candidates(
+            conn, entity_id=int(traveler_hit["entity_id"]), field_key=field_key
+        )
+        names = [candidate.value for candidate in candidates]
+        if names:
+            return GiftAnswer(
+                status="ok",
+                text=(
+                    f"{traveler_hit['canonical_name']}{_GIFT_POLARITY_LABEL[polarity]}"
+                    f"{_join_items(names, use_and=polarity != 'prefer')}。"
+                ),
+                kind="list_hate" if polarity == "hate" else "list_prefer",
+                travel=traveler_hit["canonical_name"],
+                polarity=polarity,
+                items=names,
+                candidates=candidates,
+                source_urls=list(dict.fromkeys(c.source_url for c in candidates if c.source_url)),
+            )
+    return None
+
+
+def _item_game_id(conn: sqlite3.Connection, content_id: int) -> str:
+    """道具页 → 来源里的道具 ID（礼物限定符 `item:<ID>` 用的是这个值）。
+
+    这个 ID 由 P3 在建库时从礼物关系带进 `extra.item_id`，因此优先读事实自身的
+    `extra`，不按内容 ID 反推。v2 旧代没有道具层，也没有 `article.external_id` 列。
+    """
+    row = conn.execute(
+        "SELECT extra_json FROM fact WHERE content_id=? AND field_key LIKE 'item.%' LIMIT 1",
+        (int(content_id),),
+    ).fetchone()
+    raw = row["extra_json"] if row else None
+    if raw:
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            data = {}
+        if isinstance(data, dict) and data.get("item_id"):
+            return str(data["item_id"])
+    if schema_version(conn) < 3:
+        return ""
+    ar = conn.execute("SELECT external_id FROM article WHERE content_id=?", (int(content_id),)).fetchone()
+    return str(ar["external_id"]) if ar and ar["external_id"] else ""
+
+
+# 槽位是**结构维度**（走 field_key），不是效果正文里的字；当成字去匹配必然全不中。
+_SLOT_KEYS = {"slot", "position", "栏位", "槽位", "位"}
 _SLOT_FIELDS = {
     "主位": "sigil.main_effect",
     "主位效果": "sigil.main_effect",
@@ -769,8 +1680,6 @@ _SLOT_FIELDS = {
     "辅位效果": "sigil.sub_effect",
     "辅": "sigil.sub_effect",
 }
-# 槽位是**结构维度**（走 field_key），不是效果正文里的字；当成字去匹配必然全不中。
-_SLOT_KEYS = {"slot", "position", "栏位", "槽位", "位"}
 
 
 def _split_slot_condition(
@@ -794,6 +1703,49 @@ def _split_slot_condition(
     if fields and mapped not in fields:
         return textual, mapped, f"槽位「{slot_value}」对应 {mapped}，但请求的字段是 {fields}"
     return textual, mapped, None
+
+
+def _query_gift(
+    conn: sqlite3.Connection,
+    intent: Dict[str, Any],
+    hits: Sequence[Dict[str, Any]],
+    name: str,
+    fields: Sequence[str],
+    wanted_levels: Sequence[int],
+) -> QueryResult:
+    """精确链的礼物问句：与自然语言链共用 `answer_gift_question` 的裁定与串接。"""
+    text = str(intent.get("query") or intent.get("query_text") or intent.get("text") or "")
+    polarity = "prefer"
+    if "gift.hate" in fields:
+        polarity = "hate"
+    if "gift.prefer" in fields and "gift.hate" not in fields:
+        polarity = "prefer"
+    somebody = hits[0] if hits else None
+    subject = str(somebody["canonical_name"]) if somebody else name
+    answer = answer_gift_question(
+        conn,
+        text,
+        subject=subject,
+        item=str(intent.get("item") or ""),
+        polarity=polarity,
+    )
+    if answer is None:
+        return QueryResult(
+            "field",
+            "not_found",
+            f"「{subject}」的礼物喜好没有可答的具体道具",
+            subject_name=name,
+        )
+    result = QueryResult("field", answer.status, answer.text, subject_name=name)
+    result.candidates.extend(answer.candidates)
+    result.stats = {
+        "gift_kind": answer.kind,
+        "gift_items": list(answer.items),
+        "gift_points": answer.points,
+        "gift_source_urls": [url for url in answer.source_urls if url],
+        "levels": list(wanted_levels),
+    }
+    return result
 
 
 def _query_field_by_conditions(

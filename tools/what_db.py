@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""stellasora_what 离线资料库：SQLite v2 + FTS5 + 知识卡片投影与隔离 jieba 索引。
+"""stellasora_what 离线资料库：SQLite v3 + FTS5 + 知识卡片投影与隔离 jieba 索引。
 
 约束：
 1. **双写检索保持对称**：`chunk_fts` 仍使用 `seg()` 对称逐字索引（兼容既有结构检索与
@@ -7,12 +7,18 @@
 2. **备库单写**：`PRAGMA journal_mode=DELETE`，避开 SQLite 3.50.4 的 WAL-reset 缺陷；
    始终建在新 staging 文件，严禁就地 ALTER 已发布旧代。
 3. **展示与复核从原文取**：`rag_chunk.body` / `chunk.body` 仅作原文展示，不从 `seg` 逆变换。
+4. **三层分离**：查询数据（fact/chunk/media_ref）、来源证据（source_evidence）、内部诊断
+   （source_conflict/internal_note/gift_relation）各自独立成表；诊断层不进 FTS、不进召回。
+5. **两源同库**：GameKee 与 xtlrwiki 共用 `article`/`entity`/`fact`，靠
+   `article(source, source_ns, source_key)` 区分稳定源身份；xtlrwiki 的内部文章 ID 取保留
+   区间，绝不与 GameKee 整数 content_id 混用。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import hashlib
 import json
 import re
 import sqlite3
@@ -21,7 +27,7 @@ import unicodedata
 import what_cards
 
 if TYPE_CHECKING:
-    from what_parse import ParsedArticle
+    from what_parse import ParsedArticle, ParsedWikiPage
 
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 SEP = "\u0001"
@@ -44,16 +50,40 @@ def fts_query(text: str) -> str:
     return " AND ".join(parts)
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+# 两个来源的稳定身份。GameKee 内部文章 ID 就是它的整数 content_id；xtlrwiki 的 pageid
+# 与它不是一个编号空间（实测 pageid 只有四位数），所以 wiki 页面拿保留区间的内部 ID，
+# 绝不与 GameKee 的整数混用。
+SOURCE_GAMEKEE = "gamekee"
+SOURCE_XTLRWIKI = "xtlrwiki"
+SOURCES = (SOURCE_GAMEKEE, SOURCE_XTLRWIKI)
+
+# 内部文章 ID 分配：`9_<ns>*SPAN + pageid`，与 GameKee 现网 ID（六位整数）不可能撞号。
+# 区间容量按 MediaWiki 实际 pageid 量级留足（现网三族 pageid 仍是四位数）。
+WIKI_CONTENT_ID_BASE = 9_000_000_000
+WIKI_CONTENT_ID_NS_SPAN = 10_000_000
+
+# 跨源同口径相悖时的唯一对外值来源（计划 §6）。数值越大优先级越高。
+SOURCE_PRIORITY = {SOURCE_GAMEKEE: 1, SOURCE_XTLRWIKI: 2}
+
+# wiki 页面地址（`source_url` 由页面修订号拼出来，不套 GameKee 模板）
+WIKI_INDEX_URL = "https://www.xtlrwiki.cc/index.php"
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = DELETE;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 CREATE TABLE article(
   content_id       INTEGER PRIMARY KEY,
+  source           TEXT NOT NULL DEFAULT 'gamekee',
+  source_ns        TEXT NOT NULL DEFAULT '',
+  source_key       TEXT NOT NULL DEFAULT '',
+  external_id      TEXT NOT NULL DEFAULT '',
+  revid            INTEGER,
+  rev_timestamp    TEXT,
   title            TEXT NOT NULL,
   title_alt        TEXT,
   title_alt_source TEXT,
@@ -75,6 +105,7 @@ CREATE TABLE article(
   stat_labels_json TEXT,
   notes_json       TEXT,
   blocks_json      TEXT,
+  archive_sha256   TEXT NOT NULL DEFAULT '',
   raw_sha256       TEXT NOT NULL,
   raw_gzip         BLOB,
   doc_role         TEXT NOT NULL DEFAULT 'article',
@@ -85,6 +116,11 @@ CREATE TABLE article(
 CREATE INDEX article_status ON article(availability);
 CREATE INDEX article_category ON article(category);
 CREATE INDEX article_doc_role ON article(doc_role);
+CREATE INDEX article_source ON article(source, source_ns);
+-- 只对声明了稳定源身份的行走唯一约束：旧式直接 INSERT（不带 source_key）不算身份，
+-- 也不该因此撞号。写入路径一律填 source_key，所以发布库里的身份仍然唯一。
+CREATE UNIQUE INDEX article_source_identity ON article(source, source_key)
+  WHERE source_key != '';
 
 CREATE TABLE entry(
   entry_id          INTEGER PRIMARY KEY,
@@ -123,18 +159,101 @@ CREATE TABLE alias(
 );
 CREATE INDEX alias_lookup ON alias(alias_norm);
 
+-- 身份歧义：同名不同实体（或同一实体被多来源指向不同主体）时登记，建库侧据 non-empty 拦发布。
+CREATE TABLE identity_ambiguity(
+  ambiguity_id  INTEGER PRIMARY KEY,
+  kind          TEXT NOT NULL,
+  alias_norm    TEXT NOT NULL,
+  entity_ids    TEXT NOT NULL,
+  detail        TEXT NOT NULL,
+  blocking      INTEGER NOT NULL DEFAULT 1,
+  created_at    TEXT
+);
+CREATE INDEX identity_ambiguity_alias ON identity_ambiguity(alias_norm);
+
 CREATE TABLE fact(
+  fact_id     INTEGER PRIMARY KEY,
   entity_id   INTEGER NOT NULL REFERENCES entity(entity_id),
   field_key   TEXT NOT NULL,
   qualifier   TEXT NOT NULL DEFAULT '',
   ordinal     INTEGER NOT NULL,
   content_id  INTEGER NOT NULL REFERENCES article(content_id),
+  source      TEXT NOT NULL DEFAULT 'gamekee',
   source_path TEXT NOT NULL,
   value_text  TEXT NOT NULL,
-  extra_json  TEXT,
-  PRIMARY KEY(entity_id, field_key, qualifier, ordinal)
+  extra_json  TEXT
 );
+-- 事实去重键是「规范实体、字段、等级轴/档位、稳定子项」，ordinal 只作展示投影，
+-- 因此同一条事实的多个出处落在同一行并由 source_evidence 记录。
 CREATE INDEX fact_lookup ON fact(entity_id, field_key, qualifier);
+CREATE UNIQUE INDEX fact_dedupe ON fact(entity_id, field_key, qualifier, ordinal);
+
+-- 来源证据：一条事实可有多处出处（同值双出处），查询侧据 source 取实际 source_url。
+CREATE TABLE source_evidence(
+  evidence_id INTEGER PRIMARY KEY,
+  fact_id     INTEGER NOT NULL REFERENCES fact(fact_id),
+  source      TEXT NOT NULL,
+  content_id  INTEGER NOT NULL REFERENCES article(content_id),
+  source_path TEXT NOT NULL,
+  ordinal     INTEGER NOT NULL DEFAULT 0,
+  is_primary  INTEGER NOT NULL DEFAULT 0,
+  revid       INTEGER,
+  revoked     INTEGER NOT NULL DEFAULT 0,
+  note        TEXT
+);
+CREATE INDEX source_evidence_fact ON source_evidence(fact_id, is_primary);
+CREATE INDEX source_evidence_cid ON source_evidence(content_id);
+
+-- 跨源冲突：xtlrwiki 覆盖 GameKee 时，GameKee 原文/出处/原因只留诊断，不进普通召回。
+CREATE TABLE source_conflict(
+  conflict_id       INTEGER PRIMARY KEY,
+  fact_id           INTEGER REFERENCES fact(fact_id),
+  entity_id         INTEGER REFERENCES entity(entity_id),
+  field_key         TEXT NOT NULL,
+  qualifier         TEXT NOT NULL DEFAULT '',
+  winner_source     TEXT NOT NULL,
+  winner_content_id INTEGER NOT NULL,
+  loser_source      TEXT NOT NULL,
+  loser_content_id  INTEGER,
+  loser_source_path TEXT NOT NULL DEFAULT '',
+  loser_value_text  TEXT NOT NULL,
+  loser_extra_json  TEXT,
+  reason            TEXT NOT NULL,
+  created_at        TEXT
+);
+CREATE INDEX source_conflict_field ON source_conflict(entity_id, field_key, qualifier);
+
+-- 内部诊断：礼物类别、稀有度、图标这类不进玩家可见结果的元数据都放这里。
+CREATE TABLE internal_note(
+  note_id    INTEGER PRIMARY KEY,
+  subject    TEXT NOT NULL,
+  code       TEXT NOT NULL,
+  ref_source TEXT NOT NULL DEFAULT '',
+  ref_key    TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL,
+  content_id INTEGER,
+  source_path TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX internal_note_subject ON internal_note(subject, code);
+
+-- 礼物：类别名不是道具名，按道具 ID 关联到正式名称后才产出 gift.prefer/gift.hate。
+CREATE TABLE gift_relation(
+  relation_id   INTEGER PRIMARY KEY,
+  traveler_cid  INTEGER NOT NULL REFERENCES article(content_id),
+  traveler_id   TEXT NOT NULL,
+  item_id       TEXT NOT NULL,
+  item_cid      INTEGER REFERENCES article(content_id),
+  item_name     TEXT NOT NULL DEFAULT '',
+  polarity      TEXT NOT NULL,
+  category_name TEXT NOT NULL DEFAULT '',
+  rarity        INTEGER,
+  icon          TEXT,
+  source_path   TEXT NOT NULL,
+  status        TEXT NOT NULL,
+  reject_reason TEXT
+);
+CREATE INDEX gift_relation_item ON gift_relation(item_id, polarity);
+CREATE INDEX gift_relation_traveler ON gift_relation(traveler_cid, polarity);
 
 CREATE TABLE media_ref(
   content_id    INTEGER NOT NULL REFERENCES article(content_id),
@@ -171,6 +290,7 @@ CREATE TABLE term(
 CREATE TABLE chunk(
   chunk_id   INTEGER PRIMARY KEY,
   content_id INTEGER NOT NULL REFERENCES article(content_id),
+  source     TEXT NOT NULL DEFAULT 'gamekee',
   source_path TEXT NOT NULL,
   scope      TEXT NOT NULL,
   heading    TEXT NOT NULL,
@@ -179,6 +299,7 @@ CREATE TABLE chunk(
   seg        TEXT NOT NULL
 );
 CREATE INDEX chunk_scope ON chunk(scope, content_id);
+CREATE INDEX chunk_source ON chunk(source, content_id);
 
 CREATE VIRTUAL TABLE chunk_fts USING fts5(
   seg,
@@ -284,6 +405,7 @@ CREATE TABLE rag_doc(
   aliases_text TEXT NOT NULL DEFAULT '',
   tree_path    TEXT NOT NULL DEFAULT '',
   summary      TEXT NOT NULL DEFAULT '',
+  source       TEXT NOT NULL DEFAULT 'gamekee',
   source_url   TEXT NOT NULL,
   visibility   TEXT NOT NULL DEFAULT 'active'
 );
@@ -294,6 +416,7 @@ CREATE TABLE rag_chunk(
   chunk_id          INTEGER PRIMARY KEY,
   doc_id            INTEGER NOT NULL REFERENCES rag_doc(doc_id),
   content_id        INTEGER,
+  source            TEXT NOT NULL DEFAULT 'gamekee',
   source_paths_json TEXT NOT NULL,
   heading_path      TEXT NOT NULL DEFAULT '',
   body              TEXT NOT NULL,
@@ -303,6 +426,8 @@ CREATE TABLE rag_chunk(
 );
 CREATE INDEX rag_chunk_doc ON rag_chunk(doc_id);
 CREATE INDEX rag_chunk_hash ON rag_chunk(chunk_hash);
+-- 去重：同一段净化正文在两个来源（心钥文本 ↔ 道具风味文本）只保留一条通用召回卡。
+CREATE INDEX rag_chunk_hash_source ON rag_chunk(chunk_hash, source);
 
 CREATE VIRTUAL TABLE rag_fts USING fts5(
   chunk_id UNINDEXED,
@@ -335,6 +460,13 @@ class BuildStats:
     collections: int = 0
     rag_docs: int = 0
     rag_chunks: int = 0
+    # 两源合库：来源分布、同值双出处、跨源覆盖、礼物关联与身份歧义
+    source_counts: Dict[str, int] = None
+    dual_evidence_facts: int = 0
+    cross_source_conflicts: int = 0
+    gift_relations: int = 0
+    gift_facts: int = 0
+    identity_ambiguities: int = 0
     status_counts: Dict[str, int] = None
     schema_counts: Dict[str, int] = None
     media_kind_counts: Dict[str, int] = None
@@ -360,6 +492,12 @@ class BuildStats:
             "collections": self.collections,
             "rag_docs": self.rag_docs,
             "rag_chunks": self.rag_chunks,
+            "source_counts": self.source_counts or {},
+            "dual_evidence_facts": self.dual_evidence_facts,
+            "cross_source_conflicts": self.cross_source_conflicts,
+            "gift_relations": self.gift_relations,
+            "gift_facts": self.gift_facts,
+            "identity_ambiguities": self.identity_ambiguities,
             "status_counts": self.status_counts or {},
             "schema_counts": self.schema_counts or {},
             "media_kind_counts": self.media_kind_counts or {},
@@ -368,8 +506,139 @@ class BuildStats:
         }
 
 
+class IdentityAmbiguityError(Exception):
+    """未决主体映射：同名不同类或一名多主体。建库侧直接拦，不发布部分数据。"""
+
+    def __init__(self, ambiguities: Sequence[Dict[str, Any]]) -> None:
+        self.ambiguities = list(ambiguities)
+        detail = "；".join(
+            f"{a['kind']}:{a['alias_norm']}→{a['entity_ids']}" for a in self.ambiguities[:5]
+        )
+        super().__init__(f"未决主体映射 {len(self.ambiguities)} 条，拒绝建库：{detail}")
+
+
+class GiftLinkError(Exception):
+    """礼物 ID 未能唯一关联到道具页。按计划 §4 拦在建库侧，不进玩家答复。"""
+
+    def __init__(self, unresolved: Sequence[Dict[str, Any]]) -> None:
+        self.unresolved = list(unresolved)
+        detail = "，".join(f"{u['item_id']}（{u['status']}）" for u in self.unresolved[:8])
+        super().__init__(f"礼物关联失败 {len(self.unresolved)} 条，拒绝建库：{detail}")
+
+
 def _alias_norm(text: str) -> str:
+    """匹配键归一：NFKC（全角括号/全角字母数字折半角）+ 去空白 + 大小写折叠。
+
+    `尘沙（源初）` 与 `尘沙(源初)` 归一后相同；`尘沙` 归一后仍是 `尘沙`，两者始终不同名。
+    """
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or ""))).casefold()
+
+
+def normalize_match_key(text: str) -> str:
+    """对外暴露的匹配键（测试与查询侧共用同一套归一）。"""
+    return _alias_norm(text)
+
+
+# ---------------------------------------------------------------- 稳定源身份
+
+
+def wiki_content_id(namespace: int, pageid: int) -> int:
+    """xtlrwiki 页面的内部文章 ID。
+
+    取保留区间 `WIKI_CONTENT_ID_BASE + ns*SPAN + pageid`：GameKee 现网 ID 是六位整数，
+    两者不可能撞号；pageid 与 GameKee content_id 即便数值相同也不会串页。
+    """
+    if int(pageid) <= 0 or int(pageid) >= WIKI_CONTENT_ID_NS_SPAN:
+        raise ValueError(f"pageid 超出内部 ID 区间容量: {pageid}")
+    if int(namespace) < 0:
+        raise ValueError(f"命名空间非法: {namespace}")
+    return WIKI_CONTENT_ID_BASE + int(namespace) * WIKI_CONTENT_ID_NS_SPAN + int(pageid)
+
+
+def split_wiki_content_id(content_id: int) -> Optional[Tuple[int, int]]:
+    """内部 ID → `(namespace, pageid)`；不是 wiki 区间就返回 None。"""
+    value = int(content_id)
+    if value < WIKI_CONTENT_ID_BASE:
+        return None
+    rest = value - WIKI_CONTENT_ID_BASE
+    namespace, pageid = divmod(rest, WIKI_CONTENT_ID_NS_SPAN)
+    return namespace, pageid
+
+
+def is_wiki_content_id(content_id: int) -> bool:
+    return split_wiki_content_id(content_id) is not None
+
+
+def _wiki_page_links(connections: Dict[str, Any]) -> Dict[Tuple[str, str], List[int]]:
+    """连接配置里经人工核验的「wiki 页面 → GameKee content_id」锚定。
+
+    形状：`"wiki_entity_links": [{"kind": "traveler", "wiki": "3000:1276",
+    "gamekee_content_ids": [716432], "note": "…"}]`。键是 `ns:pageid`，值按
+    `kind` 分开——同名不同类永远不会因为一条锚定而串味。
+
+    配置里没有的页面仍走「同类型 + 完整规范名唯一命中」的自动绑定；两者都失败才
+    自建 wiki 实体（计划 §6：新来源可单独入库，名字碰撞不自动绑定）。
+    """
+    out: Dict[Tuple[str, str], List[int]] = {}
+    for item in connections.get("wiki_entity_links") or []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip()
+        wiki = str(item.get("wiki") or "").strip()
+        ids = [int(x) for x in (item.get("gamekee_content_ids") or []) if str(x).isdigit()]
+        if not kind or not wiki or not ids:
+            continue
+        out[(kind, wiki)] = ids
+    return out
+
+
+def _wiki_source_url(page: "ParsedWikiPage") -> str:
+    """wiki 页的实际来源 URL：有修订号就用 oldid 版本页，没有就用页面地址。"""
+    if page.revid is not None:
+        return f"{WIKI_INDEX_URL}?oldid={int(page.revid)}"
+    return f"{WIKI_INDEX_URL}?curid={int(page.pageid)}"
+
+
+def fact_provenance(conn: sqlite3.Connection, fact_id: int) -> List[Dict[str, Any]]:
+    """一条事实的全部出处（含被覆盖的那条），每条带实际 source_url。
+
+    查询侧拼引用时用这里的 `source_url`，**不要**按内容 ID 套 GameKee 模板：
+    wiki 页的内部 ID 与 GameKee 整数不在一个编号空间。
+    """
+    rows = conn.execute(
+        """
+        SELECT se.source, se.content_id, se.source_path, se.is_primary, se.revoked,
+               se.revid, a.source_url, a.title
+        FROM source_evidence se
+        JOIN article a ON a.content_id = se.content_id
+        WHERE se.fact_id=?
+        ORDER BY se.is_primary DESC, se.evidence_id
+        """,
+        (int(fact_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def primary_source_url(conn: sqlite3.Connection, content_id: int) -> Optional[str]:
+    """按事实投影来源取实际 URL。wiki 内部 ID 永远返回 wiki 链接，不套 GameKee 模板。"""
+    row = conn.execute(
+        "SELECT source_url FROM article WHERE content_id=?", (int(content_id),)
+    ).fetchone()
+    return row["source_url"] if row else None
+
+
+# 站点显示名：引用行首用它，不用「GameKee」写死。
+SOURCE_LABEL = {SOURCE_GAMEKEE: "GameKee", SOURCE_XTLRWIKI: "xtlrwiki"}
+
+
+def citation_label(conn: sqlite3.Connection, content_id: int) -> Optional[str]:
+    """引用的站点前缀（如 `xtlrwiki`）。查询侧拼 citation 时用它代替写死的 GameKee。"""
+    row = conn.execute(
+        "SELECT source, source_url FROM article WHERE content_id=?", (int(content_id),)
+    ).fetchone()
+    if row is None:
+        return None
+    return SOURCE_LABEL.get(row["source"], row["source"])
 
 
 def open_db(path: str, *, readonly: bool = False) -> sqlite3.Connection:
@@ -433,6 +702,270 @@ def _classify_doc_role(
     return "article"
 
 
+# ---------------------------------------------------------------- 事实写入（三层分离）
+
+
+@dataclass(slots=True, frozen=True)
+class _FactKey:
+    entity_id: int
+    field_key: str
+    qualifier: str
+    ordinal: int
+
+
+class FactWriter:
+    """事实去重 + 来源证据 + 跨源冲突的唯一写入口。
+
+    规则（计划 §6）：
+    - 去重键是「规范实体、字段、等级轴/档位、稳定子项」，`ordinal` 只作落库投影；
+    - 同值多出处 → 一条事实挂多条 `source_evidence`，投影来源取优先级最高的那个；
+    - 同口径相悖 → **只有 xtlrwiki 的值进 `fact`**；GameKee 的原文、出处与原因写进
+      `source_conflict`，被覆盖的出处标 `revoked=1`，不进普通召回。
+    """
+
+    def __init__(self, conn: sqlite3.Connection, stats: BuildStats) -> None:
+        self.conn = conn
+        self.stats = stats
+        self._cache: Dict[_FactKey, Dict[str, Any]] = {}
+
+    def add(
+        self,
+        *,
+        entity_id: int,
+        field_key: str,
+        qualifier: str,
+        ordinal: int,
+        content_id: int,
+        source: str,
+        source_path: str,
+        value_text: str,
+        extra: Optional[Dict[str, Any]] = None,
+        revid: Optional[int] = None,
+    ) -> None:
+        key = _FactKey(int(entity_id), field_key, qualifier, int(ordinal))
+        existing = self._cache.get(key)
+        if existing is None:
+            existing = self._lookup(key)
+            if existing is not None:
+                self._cache[key] = existing
+
+        if existing is None:
+            cur = self.conn.execute(
+                "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source,"
+                "source_path,value_text,extra_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    key.entity_id,
+                    field_key,
+                    qualifier,
+                    key.ordinal,
+                    int(content_id),
+                    source,
+                    source_path,
+                    value_text,
+                    json.dumps(extra, ensure_ascii=False) if extra else None,
+                ),
+            )
+            fact_id = int(cur.lastrowid)
+            self._add_evidence(fact_id, source, content_id, source_path, is_primary=1, revid=revid)
+            self._cache[key] = {
+                "fact_id": fact_id,
+                "value_text": value_text,
+                "source": source,
+                "content_id": int(content_id),
+                "source_path": source_path,
+                "extra_json": json.dumps(extra, ensure_ascii=False) if extra else None,
+            }
+            self.stats.facts += 1
+            return
+
+        if existing["value_text"] == value_text:
+            # 同值：一条事实挂双出处，投影来源按优先级取（wiki 高于 GameKee）
+            self._add_evidence(
+                existing["fact_id"], source, content_id, source_path, is_primary=0, revid=revid
+            )
+            self.stats.dual_evidence_facts += 1
+            if SOURCE_PRIORITY.get(source, 0) > SOURCE_PRIORITY.get(existing["source"], 0):
+                self.conn.execute(
+                    "UPDATE fact SET content_id=?, source=?, source_path=?, extra_json=?"
+                    " WHERE fact_id=?",
+                    (
+                        int(content_id),
+                        source,
+                        source_path,
+                        json.dumps(extra, ensure_ascii=False) if extra else existing["extra_json"],
+                        existing["fact_id"],
+                    ),
+                )
+                self.conn.execute(
+                    "UPDATE source_evidence SET is_primary=0 WHERE fact_id=?",
+                    (existing["fact_id"],),
+                )
+                self.conn.execute(
+                    "UPDATE source_evidence SET is_primary=1 WHERE fact_id=?"
+                    " AND source=? AND content_id=? AND source_path=?",
+                    (existing["fact_id"], source, int(content_id), source_path),
+                )
+                existing.update(
+                    {
+                        "source": source,
+                        "content_id": int(content_id),
+                        "source_path": source_path,
+                        "extra_json": json.dumps(extra, ensure_ascii=False) if extra else existing["extra_json"],
+                    }
+                )
+            return
+
+        # 同口径相悖
+        incoming_rank = SOURCE_PRIORITY.get(source, 0)
+        existing_rank = SOURCE_PRIORITY.get(existing["source"], 0)
+        if incoming_rank > existing_rank:
+            winner, loser = (source, content_id, value_text, extra), (
+                existing["source"],
+                existing["content_id"],
+                existing["value_text"],
+                existing["extra_json"],
+            )
+        else:
+            winner, loser = (
+                existing["source"],
+                existing["content_id"],
+                existing["value_text"],
+                None,
+            ), (source, content_id, value_text, extra)
+        self._record_conflict(
+            fact_id=existing["fact_id"],
+            entity_id=entity_id,
+            field_key=field_key,
+            qualifier=qualifier,
+            winner=winner,
+            loser=loser,
+            loser_path=source_path if incoming_rank > existing_rank else existing["source_path"],
+        )
+        if incoming_rank > existing_rank:
+            self.conn.execute(
+                "UPDATE fact SET content_id=?, source=?, source_path=?, value_text=?, extra_json=?"
+                " WHERE fact_id=?",
+                (
+                    int(content_id),
+                    source,
+                    source_path,
+                    value_text,
+                    json.dumps(extra, ensure_ascii=False) if extra else None,
+                    existing["fact_id"],
+                ),
+            )
+            self.conn.execute(
+                "UPDATE source_evidence SET is_primary=0, revoked=1 WHERE fact_id=?",
+                (existing["fact_id"],),
+            )
+            self._add_evidence(
+                existing["fact_id"], source, content_id, source_path, is_primary=1, revid=revid
+            )
+            existing.update(
+                {
+                    "value_text": value_text,
+                    "source": source,
+                    "content_id": int(content_id),
+                    "source_path": source_path,
+                    "extra_json": json.dumps(extra, ensure_ascii=False) if extra else None,
+                }
+            )
+        else:
+            # 低优先级来源的相悖值只留证据与诊断，不进普通召回
+            self._add_evidence(
+                existing["fact_id"], source, content_id, source_path, is_primary=0,
+                revid=revid, revoked=1, note="conflict_loser",
+            )
+        self.stats.cross_source_conflicts += 1
+
+    def _lookup(self, key: _FactKey) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute(
+            "SELECT fact_id,value_text,source,content_id,source_path,extra_json FROM fact"
+            " WHERE entity_id=? AND field_key=? AND qualifier=? AND ordinal=?",
+            (key.entity_id, key.field_key, key.qualifier, key.ordinal),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def _add_evidence(
+        self,
+        fact_id: int,
+        source: str,
+        content_id: int,
+        source_path: str,
+        *,
+        is_primary: int,
+        revid: Optional[int] = None,
+        revoked: int = 0,
+        note: Optional[str] = None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO source_evidence(fact_id,source,content_id,source_path,"
+            "ordinal,is_primary,revid,revoked,note) VALUES(?,?,?,?,?,?,?,?,?)",
+            (fact_id, source, int(content_id), source_path, 0, is_primary, revid, revoked, note),
+        )
+
+    def _record_conflict(
+        self,
+        *,
+        fact_id: int,
+        entity_id: int,
+        field_key: str,
+        qualifier: str,
+        winner: Tuple[str, int, str, Any],
+        loser: Tuple[str, int, str, Any],
+        loser_path: str,
+    ) -> None:
+        loser_extra = loser[3]
+        self.conn.execute(
+            "INSERT INTO source_conflict(fact_id,entity_id,field_key,qualifier,winner_source,"
+            "winner_content_id,loser_source,loser_content_id,loser_source_path,loser_value_text,"
+            "loser_extra_json,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                fact_id,
+                entity_id,
+                field_key,
+                qualifier,
+                winner[0],
+                int(winner[1]),
+                loser[0],
+                int(loser[1]),
+                loser_path,
+                loser[2],
+                loser_extra
+                if isinstance(loser_extra, str)
+                else (json.dumps(loser_extra, ensure_ascii=False) if loser_extra else None),
+                "同口径相悖：按计划 §6 以 xtlrwiki 为唯一对外值，GameKee 原文留诊断",
+            ),
+        )
+
+
+def add_internal_note(
+    conn: sqlite3.Connection,
+    *,
+    subject: str,
+    code: str,
+    detail: Dict[str, Any],
+    ref_source: str = "",
+    ref_key: str = "",
+    content_id: Optional[int] = None,
+    source_path: str = "",
+) -> None:
+    """内部诊断记录：礼物类别/稀有度/图标这类不进玩家可见结果的元数据。"""
+    conn.execute(
+        "INSERT INTO internal_note(subject,code,ref_source,ref_key,detail_json,content_id,source_path)"
+        " VALUES(?,?,?,?,?,?,?)",
+        (
+            subject,
+            code,
+            ref_source,
+            ref_key,
+            json.dumps(detail, ensure_ascii=False),
+            content_id,
+            source_path,
+        ),
+    )
+
+
 def insert_articles(
     conn: sqlite3.Connection,
     articles: Sequence["ParsedArticle"],
@@ -444,13 +977,20 @@ def insert_articles(
     trad_notice_cids: Optional[Iterable[int]] = None,
     connections: Optional[Dict[str, Any]] = None,
     last_checked_at: Optional[str] = None,
+    wiki_pages: Optional[Sequence["ParsedWikiPage"]] = None,
 ) -> BuildStats:
-    """把 `ParsedArticle` 序列及辅助源写入 v2 资料库，并生成高信噪比知识卡。"""
+    """把 GameKee `ParsedArticle` 与 xtlrwiki `ParsedWikiPage` 写进同一个查询库。
+
+    GameKee 路径保持原行为（含合并页、CV/卡池投影、目录合集）；wiki 页面走
+    `_ingest_wiki_pages`，两者共用 `FactWriter` 做「规范实体 + 字段 + 档位」去重、
+    双出处与跨源覆盖。礼物关联与身份歧义在正式写入前先裁决，失败即抛异常，不落半份数据。
+    """
     conn_cfg = connections if connections is not None else what_cards.load_connections()
     trad_cids_set: Set[int] = {int(x) for x in (trad_notice_cids or ())}
     disc_map: Dict[int, str] = {int(k): str(v) for k, v in (discovery_sources or {}).items()}
 
     stats = BuildStats(
+        source_counts={},
         status_counts={},
         schema_counts={},
         media_kind_counts={},
@@ -459,6 +999,10 @@ def insert_articles(
     )
     seen_levels: Set[int] = set()
     indexed_cids: Set[int] = {int(a.content_id) for a in articles}
+    wiki_seq = list(wiki_pages or ())
+    for page in wiki_seq:
+        indexed_cids.add(wiki_content_id(page.namespace, page.pageid))
+    facts = FactWriter(conn, stats)
 
     # 1. 写入目录树 entry（支持旧 5 元组与新字典）
     normalized_entries: List[Tuple[Any, ...]] = []
@@ -550,15 +1094,22 @@ def insert_articles(
         conn.execute(
             """
             INSERT INTO article(
-              content_id,title,title_alt,title_alt_source,summary,list_entry_id,type,
+              content_id,source,source_ns,source_key,external_id,revid,rev_timestamp,
+              title,title_alt,title_alt_source,summary,list_entry_id,type,
               category,tree_path,list_updated_at,detail_updated_at,word_count,image_num,
               availability,schema,source_url,entity_kind,entity_name,entity_name_src,
-              stat_labels_json,notes_json,blocks_json,raw_sha256,raw_gzip,
+              stat_labels_json,notes_json,blocks_json,archive_sha256,raw_sha256,raw_gzip,
               doc_role,discovery_source,last_checked_at,server_id
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 cid,
+                SOURCE_GAMEKEE,
+                "",
+                str(cid),
+                str(cid),
+                None,
+                None,
                 art.title,
                 art.title_alt,
                 art.title_alt_source,
@@ -595,6 +1146,7 @@ def insert_articles(
                     ensure_ascii=False,
                 ),
                 art.raw_sha256,
+                art.raw_sha256,
                 art.raw_gzip,
                 doc_role,
                 disc_map.get(cid, "manifest"),
@@ -602,6 +1154,7 @@ def insert_articles(
                 "133" if cid in trad_cids_set else None,
             ),
         )
+        stats.source_counts[SOURCE_GAMEKEE] = stats.source_counts.get(SOURCE_GAMEKEE, 0) + 1
 
         # 实体解析：合并页直接归到规范主体实体（如 724786 → 728992 尘沙(源初)）
         canon_cid = merge_to_canonical.get(cid, cid)
@@ -639,66 +1192,17 @@ def insert_articles(
 
         # 事实写入与实体合并去重：规范实体 ID + field_key + qualifier + ordinal
         for fact in art.facts:
-            existing_fact = conn.execute(
-                "SELECT content_id, value_text, extra_json FROM fact "
-                "WHERE entity_id=? AND field_key=? AND qualifier=? AND ordinal=?",
-                (entity_id, fact.field_key, fact.qualifier, fact.ordinal),
-            ).fetchone()
-            if existing_fact is not None:
-                if existing_fact["value_text"] == fact.value_text:
-                    # 相同值只追加备用出处，不产生重复条
-                    try:
-                        ex = json.loads(existing_fact["extra_json"]) if existing_fact["extra_json"] else {}
-                    except (json.JSONDecodeError, TypeError):
-                        ex = {}
-                    alts = ex.get("alt_sources") or []
-                    alts.append({"content_id": cid, "source_path": fact.source_path})
-                    ex["alt_sources"] = alts
-                    conn.execute(
-                        "UPDATE fact SET extra_json=? WHERE entity_id=? AND field_key=? AND qualifier=? AND ordinal=?",
-                        (json.dumps(ex, ensure_ascii=False), entity_id, fact.field_key, fact.qualifier, fact.ordinal),
-                    )
-                    continue
-                # 若同实体不同来源冲突，显式写冲突项而不是悄悄覆盖
-                extra_conflict = dict(fact.extra or {})
-                extra_conflict["conflict_with_cid"] = existing_fact["content_id"]
-                max_ord = conn.execute(
-                    "SELECT MAX(ordinal) FROM fact WHERE entity_id=? AND field_key=? AND qualifier=?",
-                    (entity_id, fact.field_key, fact.qualifier),
-                ).fetchone()[0]
-                next_ord = int(max_ord or fact.ordinal) + 1
-                conn.execute(
-                    "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,value_text,extra_json) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    (
-                        entity_id,
-                        fact.field_key,
-                        fact.qualifier,
-                        next_ord,
-                        cid,
-                        fact.source_path,
-                        fact.value_text,
-                        json.dumps(extra_conflict, ensure_ascii=False),
-                    ),
-                )
-                stats.facts += 1
-                continue
-
-            conn.execute(
-                "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,"
-                "content_id,source_path,value_text,extra_json) VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    entity_id,
-                    fact.field_key,
-                    fact.qualifier,
-                    fact.ordinal,
-                    cid,
-                    fact.source_path,
-                    fact.value_text,
-                    json.dumps(fact.extra, ensure_ascii=False) if fact.extra else None,
-                ),
+            facts.add(
+                entity_id=entity_id,
+                field_key=fact.field_key,
+                qualifier=fact.qualifier,
+                ordinal=fact.ordinal,
+                content_id=cid,
+                source=SOURCE_GAMEKEE,
+                source_path=fact.source_path,
+                value_text=fact.value_text,
+                extra=fact.extra,
             )
-            stats.facts += 1
 
         for media in art.media:
             conn.execute(
@@ -768,10 +1272,11 @@ def insert_articles(
         scope = _scope_for_category(art.category)
         for chunk in art.chunks:
             conn.execute(
-                "INSERT INTO chunk(content_id,source_path,scope,heading,block_kind,body,seg)"
-                " VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO chunk(content_id,source,source_path,scope,heading,block_kind,body,seg)"
+                " VALUES(?,?,?,?,?,?,?,?)",
                 (
                     cid,
+                    SOURCE_GAMEKEE,
                     chunk.source_path,
                     scope,
                     chunk.heading,
@@ -792,7 +1297,11 @@ def insert_articles(
             for cv in art.cv_rows:
                 cv_records.append((cid, cv))
 
-    # 3. 写入默认角色别名规则（例如魔王/魔王酱 → 715262，男魔王/魔王君 → 715266）
+    # 3. xtlrwiki 三族：先按完整道具页建索引，礼物关联与身份裁决通过后才继续
+    if wiki_seq:
+        _ingest_wiki_pages(conn, wiki_seq, facts=facts, stats=stats, connections=conn_cfg)
+
+    # 4. 写入默认角色别名规则（例如魔王/魔王酱 → 715262，男魔王/魔王君 → 715266）
     # 连接配置用单值 `scope` 表达默认角色归属（兼容旧 `scopes` 列表并去重），
     # 不再为同一 alias 写 4 条只有 scope 不同的重复行。
     for role_cfg in (conn_cfg.get("default_role_targets") or {}).values():
@@ -916,6 +1425,554 @@ def insert_articles(
     return stats
 
 
+# ---------------------------------------------------------------- xtlrwiki 三族入同一库
+
+
+# 跨源实体候选：wiki 实体按「实体类型 + 完整规范名」匹配 GameKee 同类型实体。类型必参与，
+# 同名不自动合并；命中恰一个才绑定，命中多个登记身份歧义。
+_WIKI_ENTITY_KIND = {"traveler": "traveler", "sigil": "sigil", "item": "item"}
+
+# wiki 页面文档角色：道具页单独一类，避免与 GameKee 的 article 混。
+_WIKI_DOC_ROLE = {"traveler": "traveler", "sigil": "sigil", "item": "item"}
+
+# 礼物 fact 只产这两类；类别名只进 internal_note。
+_GIFT_FACT_FIELD = {"prefer": "gift.prefer", "hate": "gift.hate"}
+
+
+def _wiki_entity_source_key(kind: str, content_id: int) -> str:
+    return f"{kind}:wiki:{content_id}"
+
+
+def _lookup_entity_id(conn: sqlite3.Connection, source_key: str) -> Optional[int]:
+    row = conn.execute("SELECT entity_id FROM entity WHERE source_key=?", (source_key,)).fetchone()
+    return int(row["entity_id"]) if row else None
+
+
+def _wiki_partners(
+    conn: sqlite3.Connection,
+    kind: str,
+    name: str,
+    *,
+    own_cid: int,
+    anchored: Optional[Sequence[int]] = None,
+) -> List[int]:
+    """同一实体类型下与该 wiki 页对应的 GameKee 实体。
+
+    有经核验的锚定就只认锚定（哪怕名字归一后对不上，例如「薇洛(盛夏)」↔「薇洛」）；
+    没有锚定才按完整规范名（NFKC + 去空白 + 折叠）在**同类型**里找。
+    """
+    if anchored:
+        placeholders = ",".join("?" for _ in anchored)
+        return [
+            int(r["entity_id"])
+            for r in conn.execute(
+                f"SELECT entity_id FROM entity WHERE content_id IN ({placeholders})"
+                " AND content_id != ? ORDER BY entity_id",
+                (*[int(x) for x in anchored], own_cid),
+            )
+        ]
+    if not name:
+        return []
+    want = _alias_norm(name)
+    out: List[int] = []
+    for row in conn.execute(
+        "SELECT entity_id, canonical_name, content_id FROM entity WHERE kind=? ORDER BY entity_id",
+        (kind,),
+    ):
+        if row["content_id"] is not None and int(row["content_id"]) == own_cid:
+            continue
+        if _alias_norm(row["canonical_name"]) == want:
+            out.append(int(row["entity_id"]))
+    return out
+
+
+def build_wiki_item_index(pages: Sequence["ParsedWikiPage"]) -> Dict[str, List["ParsedWikiPage"]]:
+    """道具 ID → 道具页。同一个 ID 命中多页本身就是必须拦下的歧义。"""
+    index: Dict[str, List["ParsedWikiPage"]] = {}
+    for page in pages:
+        if page.kind != "item" or not page.game_id:
+            continue
+        index.setdefault(page.game_id, []).append(page)
+    return index
+
+
+def resolve_gift_relations(
+    pages: Sequence["ParsedWikiPage"],
+    *,
+    item_index: Dict[str, List["ParsedWikiPage"]],
+) -> List[Dict[str, Any]]:
+    """把每个 `GiftRelation` 解析成「旅人喜欢/不喜欢某具体道具」。
+
+    返回解析结果列表；每条形如
+    `{traveler_pageid, traveler_cid, item_id, item_cid, item_name, polarity,
+    category_name, rarity, icon, source_path, status, reject_reason}`，
+    `status` 只有 `linked` 表示可以产出 gift fact。
+
+    按计划 §4：类别名不是道具名，只在 internal_note；正式名称从道具页取。
+    """
+    out: List[Dict[str, Any]] = []
+    for page in pages:
+        if page.kind != "traveler":
+            continue
+        traveler_cid = wiki_content_id(page.namespace, page.pageid)
+        for relation in page.gifts:
+            candidates = item_index.get(relation.item_id) or []
+            row: Dict[str, Any] = {
+                "traveler_pageid": page.pageid,
+                "traveler_cid": traveler_cid,
+                "traveler_id": relation.traveler_id,
+                "item_id": relation.item_id,
+                "item_cid": None,
+                "item_name": "",
+                "polarity": relation.polarity,
+                "category_name": relation.category_name,
+                "rarity": relation.rarity,
+                "icon": relation.icon,
+                "source_path": relation.source_path,
+                "status": "linked",
+                "reject_reason": None,
+            }
+            if not candidates:
+                row["status"] = "item_missing"
+                row["reject_reason"] = "道具详情页里没有该 ID"
+            elif len(candidates) > 1:
+                row["status"] = "item_ambiguous"
+                row["reject_reason"] = f"该 ID 命中 {len(candidates)} 个道具页"
+            else:
+                item_page = candidates[0]
+                item_name = item_page.name.strip()
+                if not item_name:
+                    row["status"] = "item_unnamed"
+                    row["reject_reason"] = "道具页没有正式名称"
+                else:
+                    row["item_cid"] = wiki_content_id(item_page.namespace, item_page.pageid)
+                    row["item_name"] = item_name
+            out.append(row)
+    return out
+
+
+def gift_fact_entries(relations: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把已关联的礼物关系转成 gift fact 输入；未关联的在调用前就被拦下。"""
+    entries: List[Dict[str, Any]] = []
+    for row in relations:
+        if row["status"] != "linked":
+            continue
+        field_key = _GIFT_FACT_FIELD.get(row["polarity"])
+        if field_key is None:
+            continue
+        entries.append(
+            {
+                "traveler_cid": int(row["traveler_cid"]),
+                "field_key": field_key,
+                "qualifier": f"item:{row['item_id']}",
+                "value_text": row["item_name"],
+                "source_path": row["source_path"],
+                "extra": {
+                    "item_id": row["item_id"],
+                    "item_content_id": row["item_cid"],
+                    "polarity": row["polarity"],
+                },
+            }
+        )
+    return entries
+
+
+def _ingest_wiki_pages(
+    conn: sqlite3.Connection,
+    pages: Sequence["ParsedWikiPage"],
+    *,
+    facts: FactWriter,
+    stats: BuildStats,
+    connections: Optional[Dict[str, Any]] = None,
+) -> None:
+    """三族 wiki 页面入查询库：稳定身份 → 实体 → 事实 → 礼物 → 块与文本。
+
+    礼物关联或身份歧义不通过就抛异常，调用方因此不会提交半份数据。
+    """
+    wiki_links = _wiki_page_links(connections or {})
+    item_index = build_wiki_item_index(pages)
+    gift_rows = resolve_gift_relations(pages, item_index=item_index)
+    unresolved = [r for r in gift_rows if r["status"] != "linked"]
+    if unresolved:
+        raise GiftLinkError(unresolved)
+    stats.gift_relations = len(gift_rows)
+
+    gift_by_traveler_cid: Dict[int, List[Dict[str, Any]]] = {}
+    for entry in gift_fact_entries(gift_rows):
+        gift_by_traveler_cid.setdefault(int(entry["traveler_cid"]), []).append(entry)
+
+    entity_by_cid: Dict[int, int] = {}
+    ambiguities: List[Dict[str, Any]] = []
+
+    for page in pages:
+        cid = wiki_content_id(page.namespace, page.pageid)
+        kind = page.kind or "wiki"
+        canonical = page.name or page.title or f"{page.namespace}:{page.pageid}"
+        doc_role = _WIKI_DOC_ROLE.get(kind, "wiki_page")
+        conn.execute(
+            """
+            INSERT INTO article(
+              content_id,source,source_ns,source_key,external_id,revid,rev_timestamp,
+              title,title_alt,title_alt_source,summary,list_entry_id,type,
+              category,tree_path,list_updated_at,detail_updated_at,word_count,image_num,
+              availability,schema,source_url,entity_kind,entity_name,entity_name_src,
+              stat_labels_json,notes_json,blocks_json,archive_sha256,raw_sha256,raw_gzip,
+              doc_role,discovery_source,last_checked_at,server_id
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                cid,
+                SOURCE_XTLRWIKI,
+                str(page.namespace),
+                f"{page.namespace}:{page.pageid}",
+                page.game_id,
+                page.revid,
+                page.rev_timestamp,
+                page.title or canonical,
+                page.title or None,
+                "page_title",
+                _wiki_summary(page),
+                None,
+                None,
+                None,
+                f"/xtlrwiki/{kind}",
+                None,
+                None,
+                None,
+                None,
+                page.status,
+                page.schema,
+                page.source_url or _wiki_source_url(page),
+                kind,
+                canonical,
+                "wiki_page",
+                json.dumps(sorted({f.extra.get("label") for f in page.facts if f.extra.get("label")}), ensure_ascii=False),
+                # 发布库不夹带 dating 原文：raw_json 只留哈希，正文永不写进库。
+                json.dumps(
+                    [{"code": n.code, "path": n.source_path, "detail": n.detail} for n in page.notes],
+                    ensure_ascii=False,
+                ),
+                json.dumps([], ensure_ascii=False),
+                _wiki_archive_sha256(page),
+                page.raw_sha256,
+                None,
+                doc_role,
+                "xtlrwiki",
+                None,
+                None,
+            ),
+        )
+        stats.articles += 1
+        stats.status_counts[page.status] = stats.status_counts.get(page.status, 0) + 1
+        if page.schema:
+            stats.schema_counts[page.schema] = stats.schema_counts.get(page.schema, 0) + 1
+        stats.source_counts[SOURCE_XTLRWIKI] = stats.source_counts.get(SOURCE_XTLRWIKI, 0) + 1
+
+        # 实体：先看经核验的锚定，再按同类型同规范名唯一命中绑定；都不行才自建。
+        partners = _wiki_partners(
+            conn,
+            kind,
+            canonical,
+            own_cid=cid,
+            anchored=wiki_links.get((kind, f"{page.namespace}:{page.pageid}")),
+        )
+        if len(partners) == 1:
+            entity_id = partners[0]
+        elif len(partners) > 1:
+            ambiguities.append(
+                {
+                    "kind": kind,
+                    "alias_norm": _alias_norm(canonical),
+                    "entity_ids": sorted(partners),
+                    "detail": f"xtlrwiki {kind}「{canonical}」在 GameKee 同类型下命中 {len(partners)} 个实体",
+                }
+            )
+            entity_id = _ensure_wiki_entity(conn, kind, canonical, cid, stats)
+        else:
+            entity_id = _ensure_wiki_entity(conn, kind, canonical, cid, stats)
+        entity_by_cid[cid] = entity_id
+
+        for name, origin, scope in (
+            (canonical, "wiki_canonical", "global"),
+            (page.title, "wiki_title", "global"),
+        ):
+            norm = _alias_norm(name)
+            if not norm:
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
+                (norm, name, entity_id, origin, scope),
+            )
+            stats.aliases += cur.rowcount or 0
+
+        for fact in page.facts:
+            facts.add(
+                entity_id=entity_id,
+                field_key=fact.field_key,
+                qualifier=fact.qualifier,
+                ordinal=fact.ordinal,
+                content_id=cid,
+                source=SOURCE_XTLRWIKI,
+                source_path=fact.source_path,
+                value_text=fact.value_text,
+                extra=fact.extra,
+                revid=page.revid,
+            )
+
+        for entry in gift_by_traveler_cid.get(cid, []):
+            facts.add(
+                entity_id=entity_id,
+                field_key=entry["field_key"],
+                qualifier=entry["qualifier"],
+                ordinal=1,
+                content_id=cid,
+                source=SOURCE_XTLRWIKI,
+                source_path=entry["source_path"],
+                value_text=entry["value_text"],
+                extra=entry["extra"],
+                revid=page.revid,
+            )
+            stats.gift_facts += 1
+
+        for relation in gift_rows:
+            if int(relation["traveler_cid"]) != cid:
+                continue
+            conn.execute(
+                "INSERT INTO gift_relation(traveler_cid,traveler_id,item_id,item_cid,item_name,"
+                "polarity,category_name,rarity,icon,source_path,status,reject_reason)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    cid,
+                    relation["traveler_id"],
+                    relation["item_id"],
+                    relation["item_cid"],
+                    relation["item_name"],
+                    relation["polarity"],
+                    relation["category_name"],
+                    relation["rarity"],
+                    relation["icon"],
+                    relation["source_path"],
+                    relation["status"],
+                    None,
+                ),
+            )
+            add_internal_note(
+                conn,
+                subject="gift",
+                code="gift_category",
+                ref_source=SOURCE_XTLRWIKI,
+                ref_key=relation["item_id"],
+                detail={
+                    "category_name": relation["category_name"],
+                    "polarity": relation["polarity"],
+                    "rarity": relation["rarity"],
+                    "icon": relation["icon"],
+                },
+                content_id=cid,
+                source_path=relation["source_path"],
+            )
+
+        for media in page.media:
+            conn.execute(
+                "INSERT OR REPLACE INTO media_ref(content_id,source_path,ordinal,entity_id,"
+                "kind,group_label,locale,label,url,role,role_evidence,role_status,node_path,"
+                "side,equivalent_text)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    cid,
+                    media.source_path,
+                    media.ordinal,
+                    entity_id,
+                    media.kind,
+                    media.group_label,
+                    media.locale,
+                    media.label,
+                    media.url,
+                    media.role,
+                    media.role_evidence,
+                    media.role_status,
+                    media.node_path,
+                    media.side,
+                    media.equivalent_text,
+                ),
+            )
+            stats.media += 1
+            stats.media_kind_counts[media.kind] = stats.media_kind_counts.get(media.kind, 0) + 1
+            stats.media_role_counts[media.role] = stats.media_role_counts.get(media.role, 0) + 1
+
+        for term in page.terms:
+            conn.execute(
+                "INSERT OR REPLACE INTO term(lookup_norm,lang,display_term,meaning_text,"
+                "translation_text,content_id,source_path) VALUES(?,?,?,?,?,?,?)",
+                (
+                    _alias_norm(term.lookup_text),
+                    term.lang,
+                    term.display_term,
+                    term.meaning_text,
+                    term.translation_text,
+                    cid,
+                    term.source_path,
+                ),
+            )
+            stats.terms += 1
+
+        for chunk in page.chunks:
+            conn.execute(
+                "INSERT INTO chunk(content_id,source,source_path,scope,heading,block_kind,body,seg)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    cid,
+                    SOURCE_XTLRWIKI,
+                    chunk.source_path,
+                    "wiki",
+                    chunk.heading,
+                    chunk.block_kind,
+                    chunk.body,
+                    seg(chunk.body),
+                ),
+            )
+            stats.chunks += 1
+
+        for level in page.levels:
+            stats.levels_seen = sorted(set(stats.levels_seen or []) | {level})
+
+    if ambiguities:
+        for item in ambiguities:
+            conn.execute(
+                "INSERT INTO identity_ambiguity(kind,alias_norm,entity_ids,detail,blocking,created_at)"
+                " VALUES(?,?,?,?,1,NULL)",
+                (item["kind"], item["alias_norm"], json.dumps(item["entity_ids"]), item["detail"]),
+            )
+        stats.identity_ambiguities = len(ambiguities)
+        raise IdentityAmbiguityError(ambiguities)
+
+
+def load_wiki_pages_from_snapshot(root: Any) -> List["ParsedWikiPage"]:
+    """从 P1 快照目录读出三族页面并解析（离线，零网络）。
+
+    给 `what_offline.py` / `what_library.py` 的一行接线入口：拿到 `wiki_pages` 后直接
+    传给 `build_from_articles`。解析状态（`ok` / `partial_parse` / `bad_json` …）原样
+    写进 `article.availability`，调用方据 `stats.status_counts` 决定是否发布。
+
+    逐页读正文而不走 `verify=True` 的全量校验：哈希与长度仍按清单核对，但**坏 JSON
+    记成该页自己的 `bad_json` 状态**而不是让整轮建库失败（计划 §7 阶段 1 的纪律）。
+    """
+    from pathlib import Path as _Path
+
+    import what_wiki_collect
+    import what_parse
+
+    snapshot_root = _Path(root)
+    snapshot = what_wiki_collect.load_snapshot(snapshot_root, verify=False)
+    pages: List["ParsedWikiPage"] = []
+    for record in snapshot.pages:
+        data = snapshot.read_bytes(record)
+        if len(data) != record.body_bytes or hashlib.sha256(data).hexdigest() != record.body_sha256:
+            # 清单与正文对不上是阻断项，但保留在页级状态里，交给调用方裁决
+            page = what_parse.ParsedWikiPage(
+                namespace=record.ns,
+                pageid=record.pageid,
+                title=record.title,
+                game_id="",
+                name="",
+                kind="",
+                schema="",
+                status=what_parse.STATUS_BAD_JSON,
+                source_url="",
+                raw_sha256=record.body_sha256,
+                raw_json="",
+                revid=record.revid,
+                rev_timestamp=record.rev_timestamp,
+            )
+            page.notes.append(
+                what_parse.Note("bad_json", "", f"快照正文与清单不符: {record.body_path}")
+            )
+            pages.append(page)
+            continue
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            page = what_parse.ParsedWikiPage(
+                namespace=record.ns,
+                pageid=record.pageid,
+                title=record.title,
+                game_id="",
+                name="",
+                kind="",
+                schema="",
+                status=what_parse.STATUS_BAD_JSON,
+                source_url="",
+                raw_sha256=record.body_sha256,
+                raw_json="",
+                revid=record.revid,
+                rev_timestamp=record.rev_timestamp,
+            )
+            page.notes.append(
+                what_parse.Note("bad_json", "", f"{type(exc).__name__}: {record.body_path}")
+            )
+            pages.append(page)
+            continue
+        pages.append(
+            what_parse.parse_wiki_page(
+                doc,
+                namespace=record.ns,
+                pageid=record.pageid,
+                title=record.title,
+                revid=record.revid,
+                rev_timestamp=record.rev_timestamp,
+                raw_json=data.decode("utf-8"),
+            )
+        )
+    return pages
+
+
+def _ensure_wiki_entity(
+    conn: sqlite3.Connection,
+    kind: str,
+    canonical_name: str,
+    content_id: int,
+    stats: BuildStats,
+) -> int:
+    """wiki 自建实体（新来源也可单独入库，但不与 GameKee 同名实体自动绑定）。"""
+    source_key = _wiki_entity_source_key(kind, content_id)
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO entity(source_key,kind,canonical_name,content_id,entry_id,source_path)"
+        " VALUES(?,?,?,?,?,?)",
+        (source_key, kind, canonical_name, content_id, None, "/"),
+    )
+    if cur.rowcount:
+        stats.entities += 1
+        return int(cur.lastrowid)
+    found = _lookup_entity_id(conn, source_key)
+    if found is None:
+        raise IdentityAmbiguityError(
+            [
+                {
+                    "kind": kind,
+                    "alias_norm": _alias_norm(canonical_name),
+                    "entity_ids": [],
+                    "detail": f"实体写入后不可读：{source_key}",
+                }
+            ]
+        )
+    return found
+
+
+def _wiki_summary(page: "ParsedWikiPage") -> str:
+    """摘要只取该页前若干条可展示事实的文本，不拼接内部类别/诊断字段。"""
+    parts: List[str] = []
+    for fact in page.facts[:3]:
+        value = (fact.value_text or "").strip()
+        if value:
+            parts.append(value[:60])
+    return "；".join(parts)
+
+
+def _wiki_archive_sha256(page: "ParsedWikiPage") -> str:
+    """归档原文哈希：与净化正文哈希不是同一个东西（计划 §5 的发布纪律）。"""
+    return hashlib.sha256(page.raw_json.encode("utf-8")).hexdigest() if page.raw_json else ""
+
+
 def _resolve_entity_for_table_name(
     conn: sqlite3.Connection,
     name: str,
@@ -961,24 +2018,30 @@ def _project_cv_records(
             if not val:
                 continue
             existing = conn.execute(
-                "SELECT 1 FROM fact WHERE entity_id=? AND field_key=? AND qualifier='' AND ordinal=1",
+                "SELECT fact_id FROM fact WHERE entity_id=? AND field_key=? AND qualifier='' AND ordinal=1",
                 (eid, fkey),
             ).fetchone()
             if existing is not None:
                 continue
-            conn.execute(
-                "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,value_text,extra_json)"
-                " VALUES(?,?,?,?,?,?,?,?)",
+            cur = conn.execute(
+                "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source,source_path,"
+                "value_text,extra_json) VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     eid,
                     fkey,
                     "",
                     1,
                     source_cid,
+                    SOURCE_GAMEKEE,
                     cv.source_path,
                     val,
                     json.dumps({"role_name": cv.role_name, "source_table": source_cid}, ensure_ascii=False),
                 ),
+            )
+            conn.execute(
+                "INSERT INTO source_evidence(fact_id,source,content_id,source_path,ordinal,"
+                "is_primary,revid,revoked,note) VALUES(?,?,?,?,?,?,?,?,?)",
+                (int(cur.lastrowid), SOURCE_GAMEKEE, source_cid, cv.source_path, 0, 1, None, 0, None),
             )
             inserted += 1
     return inserted
@@ -1100,8 +2163,14 @@ def build_from_articles(
     trad_notice_cids: Optional[Iterable[int]] = None,
     connections: Optional[Dict[str, Any]] = None,
     last_checked_at: Optional[str] = None,
+    wiki_pages: Optional[Sequence["ParsedWikiPage"]] = None,
 ) -> BuildStats:
-    """建库到 `path`（必须是新文件）：目标已存在就报错，**任何情况下都不删既有的库**。"""
+    """建库到 `path`（必须是新文件）：目标已存在就报错，**任何情况下都不删既有的库**。
+
+    `wiki_pages` 传入 xtlrwiki 三族解析结果时启用两源合库；不传就只有 GameKee。
+    身份歧义（`IdentityAmbiguityError`）与礼物关联失败（`GiftLinkError`）会让整个
+    建库失败并删除本次半成品，绝不留下部分数据。
+    """
     from pathlib import Path as _Path
 
     target = _Path(path)
@@ -1124,6 +2193,7 @@ def build_from_articles(
                 trad_notice_cids=trad_notice_cids,
                 connections=connections,
                 last_checked_at=last_checked_at,
+                wiki_pages=wiki_pages,
             )
             write_meta(conn, meta or {})
         conn.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('optimize')")
@@ -1165,6 +2235,19 @@ def db_summary(conn: sqlite3.Connection) -> Dict[str, Any]:
         "art_catalogs": scalar("SELECT COUNT(*) FROM art_catalog"),
         "rag_docs": scalar("SELECT COUNT(*) FROM rag_doc"),
         "rag_chunks": scalar("SELECT COUNT(*) FROM rag_chunk"),
+        "source_evidence": scalar("SELECT COUNT(*) FROM source_evidence"),
+        "source_conflicts": scalar("SELECT COUNT(*) FROM source_conflict"),
+        "internal_notes": scalar("SELECT COUNT(*) FROM internal_note"),
+        "gift_relations": scalar("SELECT COUNT(*) FROM gift_relation"),
+        "identity_ambiguities": scalar("SELECT COUNT(*) FROM identity_ambiguity"),
+        "by_source": {
+            row["source"]: row["n"]
+            for row in conn.execute("SELECT source, COUNT(*) AS n FROM article GROUP BY source")
+        },
+        "facts_by_source": {
+            row["source"]: row["n"]
+            for row in conn.execute("SELECT source, COUNT(*) AS n FROM fact GROUP BY source")
+        },
         "by_status": {
             row["availability"]: row["n"]
             for row in conn.execute(

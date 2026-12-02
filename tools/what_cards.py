@@ -76,8 +76,24 @@ def clear_connections_cache() -> None:
         _CONNECTIONS_CACHE.clear()
 
 
-def chunk_hash_of(embed_text: str) -> str:
-    return hashlib.sha256(embed_text.encode("utf-8")).hexdigest()
+def chunk_hash_of(embed_text: str, *, source: str = "gamekee") -> str:
+    """召回块身份哈希。
+
+    `source` 参与哈希是为了让「同一段正文在两个来源各出现一次」不互相顶掉：
+    心钥合集与道具风味文本重合时，两条候选块的 `embed_text` 完全相同，只有来源不同，
+    发布侧按它的值只保留一条通用召回卡（见 `_dedupe_by_hash_source`）。
+    """
+    return hashlib.sha256(f"{source}\x00{embed_text}".encode("utf-8")).hexdigest()
+
+
+def body_hash_of(body: str) -> str:
+    """正文（不含标题与来源）哈希：跨源同文的判据，与展示用的 embed_text 无关。"""
+    return hashlib.sha256(_norm_body_for_dedupe(body).encode("utf-8")).hexdigest()
+
+
+def _norm_body_for_dedupe(body: str) -> str:
+    """去重前的正文归一：NFKC + 折叠空白 + 去首尾。换行与全半角差异不算不同文本。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(body or "")))
 
 
 # ---------------------------------------------------------------- 隔离 jieba 分词
@@ -272,9 +288,16 @@ def project_rag_documents(
     connections: Dict[str, Any],
     tokenizer: Any,
 ) -> Tuple[int, int]:
-    """从已写入的 SQLite 结构表生成 `rag_doc`、`rag_chunk` 与 `rag_fts`。返回 `(docs, chunks)`。"""
+    """从已写入的 SQLite 结构表生成 `rag_doc`、`rag_chunk` 与 `rag_fts`。返回 `(docs, chunks)`。
+
+    数值题走 `fact`，这里只做文本定位：块按有意义的单位聚合，绝不把每个等级单独做成向量。
+    跨源同文（心钥文本 ↔ 道具风味文本）只保留一条**通用**召回卡，但两个入口的实体/文档
+    都保留，因此「按旅人查」与「按道具查」仍各自可用。
+    """
     docs_count = 0
     chunks_count = 0
+    # body_hash → 已写入的 (doc_kind, chunk_id)：用于跨源同文只召回一次
+    body_owner: Dict[str, Tuple[str, int]] = {}
 
     def insert_doc(
         *,
@@ -289,6 +312,8 @@ def project_rag_documents(
         entity_id: Optional[int] = None,
         content_id: Optional[int] = None,
         entry_id: Optional[int] = None,
+        source: str = "gamekee",
+        dedupe_scope: str = "general",
     ) -> None:
         nonlocal docs_count, chunks_count
         if not chunks:
@@ -298,8 +323,8 @@ def project_rag_documents(
             """
             INSERT INTO rag_doc(
               doc_key,doc_kind,entity_id,content_id,entry_id,
-              title,aliases_text,tree_path,summary,source_url,visibility
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+              title,aliases_text,tree_path,summary,source,source_url,visibility
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 doc_key,
@@ -311,6 +336,7 @@ def project_rag_documents(
                 aliases_text,
                 tree_path,
                 summary,
+                source,
                 source_url,
                 "active",
             ),
@@ -325,17 +351,25 @@ def project_rag_documents(
 
         for heading_path, body, paths_json in chunks:
             embed_text = _build_embed_text(title, heading_path, body)
-            chash = chunk_hash_of(embed_text)
+            chash = chunk_hash_of(embed_text, source=source)
+            # 同一段正文只留一份召回卡（心钥文本 ↔ 道具风味文本重合时按此裁决）：
+            # 先投影的池占据所有权，后到的池遇到同一段正文就跳过该块。
+            # 心钥池由查询侧 `allow_heart_key` 单独开闸，只服务「按旅人查心钥」入口；
+            # 它不登记所有权，因此不会反过来把通用池里的道具条目挤掉。
+            body_hash = body_hash_of(body)
+            if body_hash in body_owner:
+                continue
             seg_toks = tokenize_for_fts(tokenizer, f"{heading_path} {body}")
             ccur = conn.execute(
                 """
                 INSERT INTO rag_chunk(
-                  doc_id,content_id,source_paths_json,heading_path,body,seg_tokens,chunk_hash,embed_text
-                ) VALUES(?,?,?,?,?,?,?,?)
+                  doc_id,content_id,source,source_paths_json,heading_path,body,seg_tokens,chunk_hash,embed_text
+                ) VALUES(?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     doc_id,
                     content_id,
+                    source,
                     paths_json,
                     heading_path,
                     body,
@@ -345,6 +379,8 @@ def project_rag_documents(
                 ),
             )
             cid_row = ccur.lastrowid
+            if dedupe_scope == "general":
+                body_owner[body_hash] = (doc_kind, int(cid_row))
             conn.execute(
                 """
                 INSERT INTO rag_fts(chunk_id,title_seg,aliases_seg,tree_seg,summary_seg,body_seg)
@@ -738,7 +774,13 @@ def project_rag_documents(
             chunks=[("外部参考入口", body, json.dumps(["/"], ensure_ascii=False))],
         )
 
-    # 6. 清洗并合并一般文章 / 攻略 / 怪物 / 视频 / 公告正文块（排除水贴、繁中公告、短存根、设计稿碎屑、心钥隔离保持独立字段标记）
+    # 6. xtlrwiki 三族卡：按有意义单位聚合（能力/潜能/天赋/秘纹效果/道具），
+    #    绝不把每个等级单独做成一个召回块；数值题由查询侧读 fact，这里只帮助定位文本。
+    #    先于 GameKee 的通用文章循环执行：两者正文重合时（道具风味文本 ↔ 心钥文本），
+    #    由道具条目占用通用召回位，GameKee 侧只保留它独有的内容。
+    _project_wiki_cards(conn, connections, tokenizer, text_source="xtlrwiki", insert_doc=insert_doc)
+
+    # 7. 清洗并合并一般文章 / 攻略 / 怪物 / 视频 / 公告正文块（排除水贴、繁中公告、短存根、设计稿碎屑、心钥隔离保持独立字段标记）
     special_pages = connections.get("special_pages") or {}
     newbie_cid = int(special_pages.get("newbie_guide_cid") or 705622)
     emoji_cid = int(special_pages.get("emoji_collection_cid") or 719780)
@@ -747,10 +789,11 @@ def project_rag_documents(
     for art_row in conn.execute(
         """
         SELECT a.content_id, a.title, a.title_alt, a.category, a.tree_path, a.source_url,
-               a.entity_kind, a.entity_name, a.doc_role, e.entity_id
+               a.entity_kind, a.entity_name, a.doc_role, a.source, e.entity_id
         FROM article a
         LEFT JOIN entity e ON e.content_id = a.content_id
         WHERE a.doc_role NOT IN ('community_post', 'notice_trad', 'stub_note', 'design_art')
+          AND a.source = 'gamekee'
         ORDER BY a.content_id
         """
     ):
@@ -773,6 +816,10 @@ def project_rag_documents(
                 summary="各已实装角色心钥文本整理（仅查询心钥时使用）",
                 source_url=art_row["source_url"],
                 chunks=merged,
+                # 心钥池由查询侧单独开闸，只服务「按旅人查心钥」这个入口；
+                # 与道具风味文本重合的段落已在通用池里由道具条目占用一份，
+                # 这里不再登记通用所有权，避免把通用召回挤成心钥副本。
+                dedupe_scope="heart_key",
             )
             continue
 
@@ -842,4 +889,103 @@ def project_rag_documents(
             chunks=merged,
         )
 
+    # 7. xtlrwiki 三族卡已在第 6 步投影完毕（先占通用召回位，避免与心钥文本重复）。
+
     return docs_count, chunks_count
+
+
+# 单条聚合块的目标长度：超过就按该单元自己的分块折行，而不是拼进相邻单元。
+_WIKI_GROUP_MAX = 900
+
+
+def _project_wiki_cards(
+    conn: sqlite3.Connection,
+    connections: Dict[str, Any],
+    tokenizer: Any,
+    *,
+    text_source: str,
+    insert_doc: Any,
+) -> None:
+    """把 xtlrwiki 三族的块聚合成卡片文档。
+
+    `block_kind` 已由解析侧按能力/潜能/天赋/秘纹三种效果/道具分开，这里只按
+    （文档，标题）分组，同组的多档描述合成一个块——降等级噪声，不丢原文。
+    """
+    rows = conn.execute(
+        """
+        SELECT a.content_id, a.title, a.entity_kind, a.entity_name, a.tree_path,
+               a.source_url, e.entity_id, e.kind AS ent_kind, e.canonical_name
+        FROM article a
+        LEFT JOIN entity e ON e.content_id = a.content_id
+        WHERE a.source = ? AND a.doc_role IN ('traveler', 'sigil', 'item')
+        ORDER BY a.content_id
+        """,
+        (text_source,),
+    ).fetchall()
+    for art_row in rows:
+        cid = int(art_row["content_id"])
+        eid = int(art_row["entity_id"]) if art_row["entity_id"] is not None else None
+        chunks = conn.execute(
+            "SELECT source_path, heading, block_kind, body FROM chunk"
+            " WHERE content_id=? AND source=? ORDER BY chunk_id",
+            (cid, text_source),
+        ).fetchall()
+        if not chunks:
+            continue
+        grouped = _group_wiki_chunks(chunks)
+        if not grouped:
+            continue
+        name = art_row["canonical_name"] or art_row["entity_name"] or art_row["title"]
+        ent_aliases = [
+            r["alias_raw"] or r["alias_norm"]
+            for r in conn.execute(
+                "SELECT alias_raw, alias_norm FROM alias WHERE entity_id=?", (eid,)
+            )
+        ] if eid is not None else []
+        ent_kind = art_row["ent_kind"] or art_row["entity_kind"] or "wiki"
+        insert_doc(
+            doc_key=f"wiki:{ent_kind}:{cid}",
+            doc_kind=f"wiki_{ent_kind}_card",
+            entity_id=eid,
+            content_id=cid,
+            title=name,
+            aliases_list=ent_aliases,
+            tree_path=art_row["tree_path"] or "",
+            summary=f"{name}（xtlrwiki {ent_kind} 详情）",
+            source_url=art_row["source_url"],
+            chunks=grouped,
+            source=text_source,
+        )
+
+
+def _group_wiki_chunks(
+    rows: Sequence[sqlite3.Row],
+) -> List[Tuple[str, str, str]]:
+    """按（标题）把同一单元的逐档描述聚合成一个块，超长再折。"""
+    units: List[Tuple[str, List[str], List[str]]] = []
+    for row in rows:
+        heading = (row["heading"] or "").strip()
+        body = (row["body"] or "").strip()
+        if not body:
+            continue
+        if units and units[-1][0] == heading:
+            units[-1][1].append(body)
+            units[-1][2].append(row["source_path"])
+        else:
+            units.append((heading, [body], [row["source_path"]]))
+
+    out: List[Tuple[str, str, str]] = []
+    for heading, parts, paths in units:
+        lines: List[str] = []
+        cur_paths: List[str] = []
+        size = 0
+        for part, path in zip(parts, paths):
+            if lines and size + len(part) > _WIKI_GROUP_MAX:
+                out.append((heading, "\n".join(lines), json.dumps(cur_paths, ensure_ascii=False)))
+                lines, cur_paths, size = [], [], 0
+            lines.append(part)
+            cur_paths.append(path)
+            size += len(part) + 1
+        if lines:
+            out.append((heading, "\n".join(lines), json.dumps(cur_paths, ensure_ascii=False)))
+    return out

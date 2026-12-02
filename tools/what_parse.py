@@ -26,7 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from html.parser import HTMLParser
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, urlsplit
 import hashlib
 import json
@@ -2285,3 +2285,1434 @@ def _walk_and_collect_paths(doc: Any) -> Iterable[str]:
                 yield from rec(value, _ptr(path, index))
 
     return rec(doc, "")
+
+
+# ---------------------------------------------------------------- xtlrwiki 三族适配器
+#
+# 三族详情页的修订正文是纯 JSON（MediaWiki 报告的内容模型仍是 wikitext，取数口径是
+# 修订正文而不是页面渲染）。它们与 GameKee 分支共用 `Fact` / `Chunk` / `Term` /
+# `MediaRef`，但身份来自「命名空间 + pageid + revid」，不套用 GameKee 的整数
+# content_id 和 URL 模板；解析不联网、不读 SQLite。
+#
+# 解析纪律（对齐计划 §3、§4、§6 与 P0 实测）：
+#
+# - 面板 90 是可查上限：旅人原始 `levelMap` 有 1..91 键且 90 与 91 逐值相等（42/42），
+#   页面滑条止于 90，因此 91 只随原文留档，不生成事实；秘纹 `levelMap` 实测就是 1..90。
+# - 礼物只产出待关联记录（道具 ID + 喜恶 + 类别 + 来源路径）。类别不是道具名，正式
+#   道具名要跨页关联，由 P3 完成，所以这里不生成 `gift.*` 事实。
+# - `dating` 不产出任何事实、文本块或词条，只留一条「已按计划排除」的结构观察。
+# - 倍率双存：`value_text` 只清色标，数字与分段一个字不改；可确认的片段（属性、单位、
+#   基数、次数、分段）进 `extra`，多个值**不合成为一个总值**。语义（伤害/概率/增益/
+#   时长/层数）不猜；只有原文写出「持续 N 秒」「可叠加 N 层」这类明确单位时，才另记
+#   一条标量，且不与百分比混为同一种倍率。
+
+WIKI_BASE_URL = "https://www.xtlrwiki.cc/index.php"
+
+WIKI_NS_TRAVELER = 3000
+WIKI_NS_SIGIL = 3002
+WIKI_NS_ITEM = 3004
+
+WIKI_KIND_TRAVELER = "traveler"
+WIKI_KIND_SIGIL = "sigil"
+WIKI_KIND_ITEM = "item"
+
+SCHEMA_WIKI_TRAVELER = "xtlrwiki.traveler"
+SCHEMA_WIKI_SIGIL = "xtlrwiki.sigil"
+SCHEMA_WIKI_ITEM = "xtlrwiki.item"
+
+# 命名空间不在三族范围内；撤页/无修订与坏 JSON 各自独立状态，都不当成功解析
+STATUS_UNKNOWN_NAMESPACE = "unknown_namespace"
+STATUS_MISSING_REVISION = "missing_revision"
+
+_WIKI_KIND_BY_NS = {
+    WIKI_NS_TRAVELER: WIKI_KIND_TRAVELER,
+    WIKI_NS_SIGIL: WIKI_KIND_SIGIL,
+    WIKI_NS_ITEM: WIKI_KIND_ITEM,
+}
+
+_SCHEMA_BY_KIND = {
+    WIKI_KIND_TRAVELER: SCHEMA_WIKI_TRAVELER,
+    WIKI_KIND_SIGIL: SCHEMA_WIKI_SIGIL,
+    WIKI_KIND_ITEM: SCHEMA_WIKI_ITEM,
+}
+
+# 三族必见字段：缺项记 note，不静默当空值；一个都不在才算未知 schema
+_WIKI_REQUIRED_KEYS = {
+    WIKI_KIND_TRAVELER: (
+        "levelMap", "abilities", "potentials", "talents", "gifts", "archive",
+    ),
+    WIKI_KIND_SIGIL: ("levelMap", "mainEffects", "subEffects", "secondaryEffects"),
+    WIKI_KIND_ITEM: ("name", "desc", "icon", "rarity", "literary"),
+}
+
+# 面板等级上限：页面滑条止于 90
+PANEL_MAX_LEVEL = 90
+
+# 旅人 levelMap 的英文键 → 规范字段（信用 GameKee 同一套 `stat.*` 才能跨源对齐）
+_TRAVELER_PANEL_STAT = {
+    "Hp": ("stat.hp", "生命"),
+    "Atk": ("stat.attack", "攻击"),
+    "Def": ("stat.defense", "防御"),
+    "CritRate": ("stat.crit_rate", "暴击率"),
+    "CritPower": ("stat.crit_dmg", "暴击伤害"),
+}
+_TRAVELER_PANEL_ORDER = ("Hp", "Atk", "Def", "CritRate", "CritPower")
+
+# 能力槽：原文只有「普/主/援/绝」，对外语义在 slot_label 里给中文全称
+_ABILITY_SLOTS = {
+    "普": ("normal", "普攻"),
+    "主": ("main", "主控技"),
+    "援": ("support", "援护技"),
+    "绝": ("ultimate", "绝招"),
+}
+
+# 潜能标签：高稀有度潜能归为稀有，但保留原始标签文本
+_POTENTIAL_TAG_KIND = {
+    "核心潜能": "core",
+    "高稀有度潜能": "rare",
+    "普通潜能": "normal",
+}
+
+# 旅人 archive 子项 → 字段键。生日/所属/武器/地址/经验/薪资/技能 沿用 GameKee 同名键，
+# 这样两源同口径时能合并成一条事实；`所属` 是势力，不能和 `faction`（势力列表）混。
+_ARCHIVE_FIELDS = {
+    "name": "profile.name",
+    "skill": "profile.skill_note",
+    "reason": "profile.reason",
+    "salary": "salary",
+    "weapon": "weapon",
+    "address": "address",
+    "birthday": "birthday",
+    "experience": "experience",
+    "affiliation": "affiliation",
+}
+
+# 道具稀有度（计划 §2 本批映射）：不按数值大小猜颜色，也不从图标倒推 ID
+_ITEM_RARITY_LABEL = {1: "彩", 2: "金", 3: "蓝", 4: "绿", 5: "灰"}
+
+# 会让 pending 状态转成 partial 的 note：结构缺项或缺关键值，不是「未收录」
+_WIKI_HARD_NOTES = (
+    "missing_key",
+    "bad_effect_shape",
+    "bad_level_value",
+    "unknown_panel_key",
+    "unknown_ability_slot",
+    "levels_not_contiguous",
+    "unknown_schema",
+)
+
+
+@dataclass(slots=True)
+class RatioToken:
+    """描述文本里一个可确认的百分比片段（倍率双存用）。
+
+    `count` 只在原文自带 `xN` / `×N` / `*N` 时才有值。**不做乘法**：`6.8%x2` 记成
+    6.8% 每次、2 次，不记成 13.6%；更不会把不同片段相加成「总倍率」。
+    """
+
+    index: int
+    raw: str
+    value_text: str
+    value: float
+    unit: str
+    count: Optional[int]
+    attribute: Optional[str]
+    attribute_status: str
+    segment: Optional[str]
+    start: int
+    end: int
+    after: str = ""
+
+    def as_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "index": self.index,
+            "raw": self.raw,
+            "value": self.value_text,
+            "unit": self.unit,
+            "attribute": self.attribute,
+            "attribute_status": self.attribute_status,
+            "position": {"start": self.start, "end": self.end},
+        }
+        if self.count is not None:
+            out["count"] = self.count
+            out["per"] = "each"
+        if self.segment:
+            out["segment"] = self.segment
+        if self.after:
+            # 紧跟其后的原文片段：门槛（「低于50%时」）、概率（「30%概率」）这类差异
+            # 只能从这里看出来，所以照录，不替它归类
+            out["after"] = self.after
+        return out
+
+
+@dataclass(slots=True)
+class ScalarToken:
+    """带明确单位的数值（秒 / 层），与百分比分开存，避免混成同一种倍率。"""
+
+    index: int
+    raw: str
+    value_text: str
+    value: float
+    unit: str
+    kind: str
+    start: int
+    end: int
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "index": self.index,
+            "raw": self.raw,
+            "value": self.value_text,
+            "unit": self.unit,
+            "kind": self.kind,
+            "position": {"start": self.start, "end": self.end},
+        }
+
+
+@dataclass(slots=True)
+class GiftRelation:
+    """礼物**待关联**记录：类别名不是道具名，正式名要跨页按道具 ID 关联。"""
+
+    traveler_id: str
+    item_id: str
+    polarity: str
+    category_name: str
+    source_path: str
+    rarity: Optional[int] = None
+    icon: Optional[str] = None
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "traveler_id": self.traveler_id,
+            "item_id": self.item_id,
+            "polarity": self.polarity,
+            "category_name": self.category_name,
+            "rarity": self.rarity,
+            "icon": self.icon,
+            "source_path": self.source_path,
+        }
+
+
+@dataclass(slots=True)
+class ParsedWikiPage:
+    """一篇 xtlrwiki 详情修订的解析结果（与 `ParsedArticle` 平行，字段不共用）。"""
+
+    namespace: int
+    pageid: int
+    title: str
+    game_id: str
+    name: str
+    kind: str
+    schema: str
+    status: str
+    source_url: str
+    raw_sha256: str
+    raw_json: str
+    revid: Optional[int] = None
+    rev_timestamp: Optional[str] = None
+    levels: List[int] = field(default_factory=list)
+    facts: List[Fact] = field(default_factory=list)
+    chunks: List[Chunk] = field(default_factory=list)
+    terms: List[Term] = field(default_factory=list)
+    media: List[MediaRef] = field(default_factory=list)
+    gifts: List[GiftRelation] = field(default_factory=list)
+    notes: List[Note] = field(default_factory=list)
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.title
+
+
+# ---------------------------------------------------------------- 倍率片段抽取
+
+_COLOR_TAG_RE = re.compile(r"<color(?:=[^>]*)?>|</color>", re.I)
+_RATIO_RE = re.compile(r"(?P<num>\d+(?:\.\d+)?)\s*[%％]\s*(?:[xX×*]\s*(?P<count>\d+))?")
+_SEGMENT_RE = re.compile(r"第?[一二三四五六七八九十]段")
+_SENTENCE_BREAKS = "。；;！!？?"
+
+# 属性词表：只用于**判定紧邻的前缀是不是属性名**，不用于猜语义
+_RATIO_ATTR_LEXICON = (
+    "攻击力", "攻击", "生命值", "生命", "防御力", "防御", "暴击伤害", "暴击率", "暴击",
+    "韧性", "治疗量", "护盾值", "护盾", "充能效率", "速度",
+    "水系伤害", "火系伤害", "地系伤害", "风系伤害", "光系伤害", "暗系伤害",
+    "技能伤害", "普攻伤害", "绝招伤害", "造成伤害", "受到伤害", "伤害",
+) + tuple(
+    # 元素 + 伤害类型的复合写法（原文实见「受到风系技能伤害提升」）：单独写「技能伤害」
+    # 会把元素归属丢掉，所以复合形式必须先在词表里出现，长匹配才有东西可比。
+    f"{elem}系{kind}伤害"
+    for elem in ("水", "火", "地", "风", "光", "暗")
+    for kind in ("普攻", "技能", "绝招")
+)
+_BRIDGE_FILLER_RE = re.compile(r"(?:提升|增加|提高|降低|减少|额外|使得|使|为|至|了|的|：|:|\s)+")
+_CHAIN_SEPARATORS = ("、", "，", ",", " ")
+
+_SCALAR_RULES = (
+    (re.compile(r"持续\s*(?P<num>\d+(?:\.\d+)?)\s*秒"), "duration", "秒"),
+    (re.compile(r"可?叠加\s*(?P<num>\d+)\s*层"), "stack_limit", "层"),
+)
+
+
+def _detag(text: str) -> Tuple[str, List[int]]:
+    """去掉 `<color>` 色标，并保留「净化串下标 → 原串下标」映射。
+
+    映射是必需的：`extra` 里的位置要指回**原文**，而清色标只影响展示。
+    """
+    plain: List[str] = []
+    index: List[int] = []
+    pos = 0
+    for match in _COLOR_TAG_RE.finditer(text):
+        while pos < match.start():
+            plain.append(text[pos])
+            index.append(pos)
+            pos += 1
+        pos = match.end()
+    while pos < len(text):
+        plain.append(text[pos])
+        index.append(pos)
+        pos += 1
+    return "".join(plain), index
+
+
+def _clean_color(text: str) -> str:
+    """展示用文本：只清色标，数字与分段原样保留。"""
+    return _COLOR_TAG_RE.sub("", text)
+
+
+def _attribute_before(plain: str, start: int, window: int = 16) -> Tuple[Optional[str], str]:
+    """判定紧邻的百分比片段属于哪个属性。
+
+    只在「属性名与数值之间只隔着 提升/至/：这类连接词」时才认；中间夹着别的数字、
+    百分号或别的成分就返回 `ambiguous` —— 宁可只留原文，也不给一个像样的伪归属。
+    """
+    prefix = plain[max(0, start - window):start]
+    cut = max((prefix.rfind(ch) for ch in _SENTENCE_BREAKS), default=-1)
+    if cut >= 0:
+        prefix = prefix[cut + 1:]
+    cut = max(prefix.rfind("%"), prefix.rfind("％"))
+    if cut >= 0:
+        prefix = prefix[cut + 1:]
+    best: Optional[Tuple[int, int, str]] = None
+    for attr in _RATIO_ATTR_LEXICON:
+        idx = prefix.rfind(attr)
+        if idx < 0:
+            continue
+        # 只用「属性名 + 连接词」贴着数值的那一段：`提升`/`至`/`：` 之外的内容说明
+        # 中间还夹着别的成分，此时不认这个属性。紧贴（无连接词）是最强的证据。
+        bridge = prefix[idx + len(attr):]
+        if bridge.strip() and not _BRIDGE_FILLER_RE.fullmatch(bridge):
+            continue
+        cand = (len(attr), idx, attr)
+        # 重叠词优先取更长、更具体的那个：`水系技能伤害` 不能被降级成 `技能伤害`，
+        # 否则元素归属就丢了——这正是跨元素混淆的来源。
+        if best is None or cand[:2] > best[:2]:
+            best = cand
+    if best is None:
+        return None, "absent"
+    return best[2], "confident"
+
+
+def _segment_before(plain: str, start: int) -> Optional[str]:
+    """取同一分句里最近的「X段」标记，用于保留分段（不重排、不合并）。"""
+    prefix = plain[max(0, start - 40):start]
+    cut = max((prefix.rfind(ch) for ch in _SENTENCE_BREAKS), default=-1)
+    if cut >= 0:
+        prefix = prefix[cut + 1:]
+    last: Optional[re.Match[str]] = None
+    for match in _SEGMENT_RE.finditer(prefix):
+        last = match
+    return last.group(0) if last else None
+
+
+def _after_snippet(plain: str, end: int, window: int = 12) -> str:
+    """取片段之后的一小段原文，供区分门槛/概率/时长这类修饰；只照录，不归类。"""
+    tail = plain[end:end + window]
+    cut = max((tail.find(ch) for ch in _SENTENCE_BREAKS), default=-1)
+    if cut >= 0:
+        tail = tail[:cut]
+    return tail.strip()
+
+
+def extract_ratio_tokens(text: str) -> List[RatioToken]:
+    """抽取可确认的百分比片段；`count` 来自原文 `xN`，绝不合成总值。"""
+    if not isinstance(text, str) or not text:
+        return []
+    plain, index_map = _detag(text)
+    if not index_map:
+        return []
+    tokens: List[RatioToken] = []
+    prev_attr: Optional[str] = None
+    prev_plain_end = 0
+    for match in _RATIO_RE.finditer(plain):
+        start, end = match.span()
+        attribute, status = _attribute_before(plain, start)
+        if attribute is None:
+            # 并列写法 `攻击力17.1%、19%`：后一个值沿用同一分句里前一个属性的归属，
+            # 仅当两者之间只隔分隔符时才继承；这是「同一短语的并列值」，不是跨句套用。
+            tail = plain[prev_plain_end:start]
+            if prev_attr and tail and all(ch in _CHAIN_SEPARATORS for ch in tail):
+                attribute, status = prev_attr, "inherited"
+        if attribute is not None:
+            prev_attr = attribute
+        prev_plain_end = end
+        orig_start = index_map[start]
+        orig_end = index_map[end - 1] + 1
+        count_raw = match.group("count")
+        tokens.append(
+            RatioToken(
+                index=len(tokens),
+                raw=text[orig_start:orig_end],
+                value_text=match.group("num"),
+                value=float(match.group("num")),
+                unit="%",
+                count=int(count_raw) if count_raw else None,
+                attribute=attribute,
+                attribute_status=status,
+                segment=_segment_before(plain, start),
+                start=orig_start,
+                end=orig_end,
+                after=_after_snippet(plain, end),
+            )
+        )
+    return tokens
+
+
+def extract_scalar_tokens(text: str) -> List[ScalarToken]:
+    """抽取带明确单位的数值（持续时间 / 堆叠上限），不与百分比混为一类。"""
+    if not isinstance(text, str) or not text:
+        return []
+    plain, index_map = _detag(text)
+    if not index_map:
+        return []
+    tokens: List[ScalarToken] = []
+    for pattern, kind, unit in _SCALAR_RULES:
+        for match in pattern.finditer(plain):
+            start, end = match.span()
+            tokens.append(
+                ScalarToken(
+                    index=0,
+                    raw=text[index_map[start]:index_map[end - 1] + 1],
+                    value_text=match.group("num"),
+                    value=float(match.group("num")),
+                    unit=unit,
+                    kind=kind,
+                    start=index_map[start],
+                    end=index_map[end - 1] + 1,
+                )
+            )
+    tokens.sort(key=lambda t: t.start)
+    for i, token in enumerate(tokens):
+        token.index = i
+    return tokens
+
+
+def numeric_profile(text: str) -> Dict[str, Any]:
+    """描述文本的可确认数值片段；空则返回空 dict（不给空壳键）。"""
+    out: Dict[str, Any] = {}
+    ratios = extract_ratio_tokens(text)
+    scalars = extract_scalar_tokens(text)
+    if ratios:
+        out["ratios"] = [t.as_dict() for t in ratios]
+    if scalars:
+        out["scalars"] = [t.as_dict() for t in scalars]
+    return out
+
+
+# ---------------------------------------------------------------- 解析上下文
+
+
+def _int_token(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _level_sort_key(raw: Any) -> Tuple[int, Any]:
+    level = _int_token(raw)
+    return (0, level) if level is not None else (1, str(raw))
+
+
+def _wiki_source_url(pageid: int, revid: Optional[int]) -> str:
+    if revid is not None:
+        return f"{WIKI_BASE_URL}?oldid={revid}"
+    return f"{WIKI_BASE_URL}?curid={pageid}"
+
+
+class _WikiCtx:
+    """一次 xtlrwiki 解析的累积状态（事实序号、去重集合、note 记录）。"""
+
+    def __init__(self, page: ParsedWikiPage) -> None:
+        self.page = page
+        self.fact_seq: Dict[Tuple[str, str], int] = {}
+        self.used_ordinals: Dict[Tuple[str, str], Set[int]] = {}
+
+    def note(self, code: str, path: str, detail: str) -> None:
+        self.page.notes.append(Note(code, path, detail))
+
+    def add_fact(
+        self,
+        field_key: str,
+        value_text: str,
+        path: str,
+        *,
+        qualifier: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+        ordinal_override: Optional[int] = None,
+    ) -> None:
+        value_text = value_text.strip()
+        if not value_text:
+            return
+        key = (field_key, qualifier)
+        used = self.used_ordinals.setdefault(key, set())
+        if ordinal_override is not None and ordinal_override > 0 and ordinal_override not in used:
+            ordinal = ordinal_override
+            self.fact_seq[key] = max(self.fact_seq.get(key, 0), ordinal)
+        else:
+            seq = self.fact_seq.get(key, 0) + 1
+            while seq in used:
+                seq += 1
+            self.fact_seq[key] = seq
+            ordinal = seq
+        used.add(ordinal)
+        self.page.facts.append(
+            Fact(
+                field_key=field_key,
+                qualifier=qualifier,
+                ordinal=ordinal,
+                source_path=path,
+                value_text=value_text,
+                extra=extra or {},
+            )
+        )
+
+    def add_chunk(self, path: str, heading: str, body: str, block_kind: str) -> None:
+        body = body.strip()
+        if not body:
+            return
+        self.page.chunks.append(Chunk(path, heading, body, block_kind))
+
+    def add_term(self, path: str, term: str, meaning: str, *, lang: str = "zh") -> None:
+        term = term.strip()
+        meaning = meaning.strip()
+        if not term or not meaning:
+            return
+        self.page.terms.append(
+            Term(
+                lookup_text=term,
+                lang=lang,
+                display_term=term,
+                meaning_text=meaning,
+                translation_text=None,
+                source_path=path,
+            )
+        )
+
+    def add_media(
+        self,
+        url: str,
+        path: str,
+        ordinal: int,
+        *,
+        kind: str,
+        role: str,
+        evidence: str,
+        status: str,
+        label: Optional[str] = None,
+        equivalent_text: Optional[str] = None,
+    ) -> None:
+        url = (url or "").strip()
+        if not url:
+            return
+        self.page.media.append(
+            MediaRef(
+                source_path=path,
+                ordinal=ordinal,
+                kind=kind,
+                url=url,
+                role=role,
+                role_evidence=evidence,
+                role_status=status,
+                label=label,
+                node_path=path.rsplit("/", 1)[0] if "/" in path else path,
+                equivalent_text=equivalent_text,
+            )
+        )
+
+
+def _require_keys(doc: Dict[str, Any], kind: str, ctx: _WikiCtx) -> None:
+    missing = [key for key in _WIKI_REQUIRED_KEYS[kind] if key not in doc]
+    if missing:
+        ctx.note("missing_key", "", f"该类页面缺字段 {missing}")
+
+
+def _panel_level(
+    ctx: _WikiCtx, raw_level: Any, path: str
+) -> Optional[int]:
+    """面板等级键 → 可入库等级；0 与超过 90 的键都不生成事实，各自记 note。"""
+    level = _int_token(raw_level)
+    if level is None:
+        ctx.note("bad_level_value", path, f"等级键不可解析 {raw_level!r}")
+        return None
+    if level < 1:
+        ctx.note("bad_level_value", path, f"面板等级从 1 起，{raw_level!r} 不是有效等级")
+        return None
+    if level > PANEL_MAX_LEVEL:
+        ctx.note(
+            "panel_level_above_90",
+            path,
+            f"原始面板含 {level} 键；页面滑条止于 90，不生成面板事实，仅随原文留档",
+        )
+        return None
+    return level
+
+
+def _check_contiguous(
+    ctx: _WikiCtx, levels: Sequence[int], path: str, label: str
+) -> None:
+    """档位必须从 1 连续到最高档；断档是结构异常，不能静默通过。"""
+    if not levels:
+        return
+    expect = list(range(1, len(levels) + 1))
+    if list(levels) != expect:
+        ctx.note("levels_not_contiguous", path, f"{label} 档位不连续：{levels}")
+
+
+# ---------------------------------------------------------------- 三族入口
+
+
+def parse_wiki_page(
+    doc: Any,
+    *,
+    namespace: int,
+    pageid: int,
+    title: str = "",
+    revid: Optional[int] = None,
+    rev_timestamp: Optional[str] = None,
+    raw_json: Optional[str] = None,
+) -> ParsedWikiPage:
+    """解析一篇 xtlrwiki 详情修订正文（已 `json.loads` 的对象）。
+
+    分派只按命名空间，再由该族必见字段做形态校验：三族形状不通用，按内容猜会串页。
+    """
+    raw = raw_json if isinstance(raw_json, str) else json.dumps(doc, ensure_ascii=False)
+    kind = _WIKI_KIND_BY_NS.get(namespace, "")
+    page = ParsedWikiPage(
+        namespace=namespace,
+        pageid=pageid,
+        title=title,
+        game_id="",
+        name="",
+        kind=kind,
+        schema=_SCHEMA_BY_KIND.get(kind, ""),
+        status=STATUS_OK,
+        source_url=_wiki_source_url(pageid, revid),
+        raw_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        raw_json=raw,
+        revid=revid,
+        rev_timestamp=rev_timestamp,
+    )
+    ctx = _WikiCtx(page)
+    if not kind:
+        page.status = STATUS_UNKNOWN_NAMESPACE
+        ctx.note("unknown_namespace", "", f"命名空间 {namespace} 不在三族范围内")
+        return page
+    if not isinstance(doc, dict):
+        page.status = STATUS_UNKNOWN_SCHEMA
+        ctx.note("unknown_schema", "", f"顶层类型 {type(doc).__name__}")
+        return page
+
+    present = [key for key in _WIKI_REQUIRED_KEYS[kind] if key in doc]
+    if not present:
+        page.status = STATUS_UNKNOWN_SCHEMA
+        ctx.note(
+            "unknown_schema",
+            "",
+            f"ns{namespace} 正文没有该族字段，实见键 {sorted(doc)[:8]}",
+        )
+        return page
+
+    page.game_id = str(doc.get("id") or "").strip()
+    page.name = str(doc.get("name") or "").strip()
+    if not page.game_id:
+        ctx.note("missing_key", "/id", "缺游戏 ID")
+    if not page.name:
+        ctx.note("missing_key", "/name", "缺正式名称")
+
+    if kind == WIKI_KIND_TRAVELER:
+        _wiki_parse_traveler(doc, ctx)
+    elif kind == WIKI_KIND_SIGIL:
+        _wiki_parse_sigil(doc, ctx)
+    else:
+        _wiki_parse_item(doc, ctx)
+
+    page.levels.sort()
+    _finalize_wiki(page)
+    return page
+
+
+def parse_wiki_api_response(payload: Any) -> List[ParsedWikiPage]:
+    """`action=query&prop=revisions&rvslots=main&formatversion=2` 返回体 → 三族页面。
+
+    撤页、无修订、坏 JSON 各自独立状态：它们都不是「成功解析的详情」，调用方据
+    `status` 决定重扫或停止，不能把空壳当已收录。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("wiki API 返回体不是对象")
+    query = payload.get("query")
+    if not isinstance(query, dict):
+        raise ValueError("wiki API 返回体缺 query 段")
+    out: List[ParsedWikiPage] = []
+    for raw_page in query.get("pages") or []:
+        if not isinstance(raw_page, dict):
+            continue
+        namespace = int(raw_page.get("ns") or 0)
+        pageid = int(raw_page.get("pageid") or 0)
+        title = str(raw_page.get("title") or "")
+        revisions = raw_page.get("revisions") or []
+        if not revisions or not isinstance(revisions[0], dict):
+            reason = "撤页/缺页" if raw_page.get("missing") else "无修订"
+            kind = _WIKI_KIND_BY_NS.get(namespace, "")
+            page = ParsedWikiPage(
+                namespace=namespace,
+                pageid=pageid,
+                title=title,
+                game_id="",
+                name="",
+                kind=kind,
+                schema=_SCHEMA_BY_KIND.get(kind, ""),
+                status=STATUS_MISSING_REVISION,
+                source_url=_wiki_source_url(pageid, None),
+                raw_sha256=hashlib.sha256(b"").hexdigest(),
+                raw_json="",
+            )
+            page.notes.append(Note("missing_revision", "", reason))
+            out.append(page)
+            continue
+        revision = revisions[0]
+        revid = _int_token(revision.get("revid"))
+        rev_timestamp = revision.get("timestamp")
+        slots = revision.get("slots") or {}
+        main_slot = slots.get("main") if isinstance(slots, dict) else None
+        content = main_slot.get("content") if isinstance(main_slot, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            kind = _WIKI_KIND_BY_NS.get(namespace, "")
+            page = ParsedWikiPage(
+                namespace=namespace,
+                pageid=pageid,
+                title=title,
+                game_id="",
+                name="",
+                kind=kind,
+                schema=_SCHEMA_BY_KIND.get(kind, ""),
+                status=STATUS_EMPTY,
+                source_url=_wiki_source_url(pageid, revid),
+                raw_sha256=hashlib.sha256(b"").hexdigest(),
+                raw_json="",
+                revid=revid,
+                rev_timestamp=rev_timestamp if isinstance(rev_timestamp, str) else None,
+            )
+            page.notes.append(Note("empty_content", "", "revisions[0].slots.main.content 为空"))
+            out.append(page)
+            continue
+        try:
+            doc = json.loads(content)
+        except Exception as exc:
+            kind = _WIKI_KIND_BY_NS.get(namespace, "")
+            page = ParsedWikiPage(
+                namespace=namespace,
+                pageid=pageid,
+                title=title,
+                game_id="",
+                name="",
+                kind=kind,
+                schema=_SCHEMA_BY_KIND.get(kind, ""),
+                status=STATUS_BAD_JSON,
+                source_url=_wiki_source_url(pageid, revid),
+                raw_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                raw_json=content,
+                revid=revid,
+                rev_timestamp=rev_timestamp if isinstance(rev_timestamp, str) else None,
+            )
+            page.notes.append(Note("bad_json", "", f"{type(exc).__name__}: {exc}"))
+            out.append(page)
+            continue
+        out.append(
+            parse_wiki_page(
+                doc,
+                namespace=namespace,
+                pageid=pageid,
+                title=title,
+                revid=revid,
+                rev_timestamp=rev_timestamp if isinstance(rev_timestamp, str) else None,
+                raw_json=content,
+            )
+        )
+    return out
+
+
+def _finalize_wiki(page: ParsedWikiPage) -> None:
+    if page.status != STATUS_OK:
+        return
+    if any(note.code in _WIKI_HARD_NOTES for note in page.notes):
+        page.status = STATUS_PARTIAL
+        return
+    if page.facts or page.chunks or page.terms:
+        page.status = STATUS_OK
+        return
+    page.status = STATUS_NO_TEXT
+    page.notes.append(Note("no_text_no_media", "", "结构可枚举但既无事实也无文本"))
+
+
+# ---------------------------------------------------------------- 旅人
+
+
+def _wiki_parse_traveler(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    page = ctx.page
+    page.schema = SCHEMA_WIKI_TRAVELER
+    _require_keys(doc, WIKI_KIND_TRAVELER, ctx)
+
+    _identity_facts(doc, ctx, prefix="traveler")
+    _archive_facts(doc, ctx)
+    _traveler_panel(doc, ctx)
+    _traveler_abilities(doc, ctx)
+    _traveler_potentials(doc, ctx)
+    _traveler_talents(doc, ctx)
+    _traveler_gifts(doc, ctx)
+
+    # 过期邀约：按计划不入库，也不随附原始正文；留一条观察证明是「主动排除」
+    dating = doc.get("dating")
+    if dating is not None:
+        count = len(dating) if isinstance(dating, list) else 0
+        ctx.note(
+            "dating_skipped",
+            "/dating",
+            f"过期邀约 {count} 条：不产出事实/文本块/词条（计划 §1、§6）",
+        )
+    if doc.get("customAttrs"):
+        ctx.note("custom_attrs_archived", "/customAttrs", "customAttrs 只随原文留档，不生成用户可见字段")
+
+
+def _identity_facts(doc: Dict[str, Any], ctx: _WikiCtx, *, prefix: str) -> None:
+    """星级/元素/势力/定位/距离：分类信息各自一条，列表项按原顺序保留。"""
+    star = doc.get("star")
+    if star not in (None, ""):
+        ctx.add_fact(f"{prefix}.star", str(star), "/star", extra={"star": str(star)})
+    element = doc.get("element")
+    if element not in (None, ""):
+        extra: Dict[str, Any] = {"element": str(element)}
+        if doc.get("elementId") is not None:
+            extra["element_id"] = str(doc.get("elementId"))
+        ctx.add_fact(f"{prefix}.element", str(element), "/element", extra=extra)
+    for field, path in (("faction", "/faction"), ("position", "/position")):
+        values = doc.get(field)
+        if values is None:
+            continue
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, list):
+            ctx.note("missing_key", path, f"{field} 不是数组")
+            continue
+        for i, value in enumerate(values):
+            text = str(value).strip()
+            if text:
+                ctx.add_fact(
+                    f"{prefix}.{field}",
+                    text,
+                    _ptr(path, i),
+                    extra={"index": i},
+                    ordinal_override=i + 1,
+                )
+    distance = doc.get("distance")
+    if distance not in (None, ""):
+        ctx.add_fact(f"{prefix}.distance", str(distance), "/distance")
+
+
+def _archive_facts(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    """档案子项：所属（势力）与基本信息的势力列表分开存，不合成一个字段。"""
+    archive = doc.get("archive")
+    if not isinstance(archive, dict):
+        ctx.note("missing_key", "/archive", "archive 不是对象")
+        return
+    for key, field_key in _ARCHIVE_FIELDS.items():
+        value = archive.get(key)
+        if value in (None, ""):
+            continue
+        ctx.add_fact(field_key, str(value), _ptr("/archive", key), extra={"label": key})
+    for key in archive:
+        if key not in _ARCHIVE_FIELDS:
+            ctx.note("custom_attrs_archived", _ptr("/archive", key), f"未映射的档案字段 {key!r} 只留档")
+
+
+def _traveler_panel(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    level_map = doc.get("levelMap")
+    if not isinstance(level_map, dict):
+        ctx.note("missing_key", "/levelMap", "levelMap 不是对象")
+        return
+    for raw_level in sorted(level_map, key=_level_sort_key):
+        path = _ptr("/levelMap", raw_level)
+        level = _panel_level(ctx, raw_level, path)
+        if level is None:
+            continue
+        entry = level_map[raw_level]
+        if not isinstance(entry, dict):
+            ctx.note("bad_level_value", path, "面板项不是对象")
+            continue
+        if level not in ctx.page.levels:
+            ctx.page.levels.append(level)
+        for raw_key in _TRAVELER_PANEL_ORDER:
+            if raw_key not in entry:
+                continue
+            field_key, label = _TRAVELER_PANEL_STAT[raw_key]
+            value = entry.get(raw_key)
+            if value in (None, ""):
+                continue
+            ctx.add_fact(
+                field_key,
+                str(value),
+                _ptr(path, raw_key),
+                qualifier=f"level:{level}",
+                extra={"label": label, "level": level, "axis": "panel", "raw_key": raw_key},
+            )
+        for raw_key in entry:
+            if raw_key not in _TRAVELER_PANEL_STAT:
+                ctx.note("unknown_panel_key", _ptr(path, raw_key), f"未映射的面板键 {raw_key!r}")
+
+
+def _traveler_abilities(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    abilities = doc.get("abilities")
+    if not isinstance(abilities, list):
+        ctx.note("missing_key", "/abilities", "abilities 不是数组")
+        return
+    for i, ability in enumerate(abilities):
+        apath = _ptr("/abilities", i)
+        if not isinstance(ability, dict):
+            ctx.note("bad_effect_shape", apath, "能力项不是对象")
+            continue
+        effect = str(ability.get("effect") or "").strip()
+        slot = _ABILITY_SLOTS.get(effect)
+        if slot is None:
+            ctx.note("unknown_ability_slot", apath, f"未知能力槽 {effect!r}")
+            slot_id, slot_label = f"unknown{i + 1}", effect
+        else:
+            slot_id, slot_label = slot
+        name = str(ability.get("name") or "").strip()
+        field_key = f"traveler.ability.{slot_id}"
+        levels = ability.get("levels")
+        level_values: List[int] = []
+        lines: List[str] = []
+        if not isinstance(levels, list):
+            ctx.note("bad_effect_shape", _ptr(apath, "levels"), "levels 不是数组")
+            continue
+        for j, entry in enumerate(levels):
+            lpath = _ptr(_ptr(apath, "levels"), j)
+            if not isinstance(entry, dict):
+                ctx.note("bad_effect_shape", lpath, "档位项不是对象")
+                continue
+            level = _int_token(entry.get("level"))
+            raw_desc = str(entry.get("description") or "")
+            if level is None:
+                ctx.note("bad_level_value", lpath, f"等级不可解析 {entry.get('level')!r}")
+                continue
+            level_values.append(level)
+            text = _clean_color(raw_desc).strip()
+            if not text:
+                ctx.note("field_absent", _ptr(lpath, "description"), "该档没有描述")
+                continue
+            extra: Dict[str, Any] = {
+                "axis": "ability",
+                "slot": slot_id,
+                "slot_label": slot_label,
+                "ability_name": name,
+                "level": level,
+            }
+            extra.update(numeric_profile(raw_desc))
+            ctx.add_fact(
+                field_key,
+                text,
+                _ptr(lpath, "description"),
+                qualifier=f"ability:{slot_id};level:{level}",
+                extra=extra,
+            )
+            lines.append(f"Lv.{level}：{text}")
+        level_values.sort()
+        _check_contiguous(ctx, level_values, _ptr(apath, "levels"), f"能力「{name}」")
+        heading = f"能力·{slot_label}·{name}" if name else f"能力·{slot_label}"
+        ctx.add_chunk(apath, heading, "\n".join([name, *lines]) if name else "\n".join(lines), "traveler-ability")
+
+
+def _traveler_potentials(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    potentials = doc.get("potentials")
+    if not isinstance(potentials, list):
+        ctx.note("missing_key", "/potentials", "potentials 不是数组")
+        return
+    for i, potential in enumerate(potentials):
+        ppath = _ptr("/potentials", i)
+        if not isinstance(potential, dict):
+            ctx.note("bad_effect_shape", ppath, "潜能项不是对象")
+            continue
+        tag = str(potential.get("tag") or "").strip()
+        build = str(potential.get("Build") or "").strip()
+        effect = str(potential.get("effect") or "").strip()
+        name = str(potential.get("name") or "").strip()
+        slug = "/".join(part for part in (effect or "未知位", build or "未分流派", name or f"第{i + 1}条") if part)
+        levels = potential.get("levels")
+        if not isinstance(levels, list):
+            ctx.note("bad_effect_shape", _ptr(ppath, "levels"), "levels 不是数组")
+            continue
+        level_values: List[int] = []
+        lines: List[str] = []
+        for j, entry in enumerate(levels):
+            lpath = _ptr(_ptr(ppath, "levels"), j)
+            if not isinstance(entry, dict):
+                ctx.note("bad_effect_shape", lpath, "档位项不是对象")
+                continue
+            level = _int_token(entry.get("level"))
+            raw_desc = str(entry.get("description") or "")
+            if level is None:
+                ctx.note("bad_level_value", lpath, f"等级不可解析 {entry.get('level')!r}")
+                continue
+            level_values.append(level)
+            text = _clean_color(raw_desc).strip()
+            if not text:
+                ctx.note("field_absent", _ptr(lpath, "description"), "该档没有描述")
+                continue
+            extra: Dict[str, Any] = {
+                "axis": "potential",
+                "tag": tag,
+                "tag_kind": _POTENTIAL_TAG_KIND.get(tag, "unknown"),
+                "build": build,
+                "effect": effect,
+                "name": name,
+                "level": level,
+                "tier_count": len(levels),
+            }
+            extra.update(numeric_profile(raw_desc))
+            ctx.add_fact(
+                "traveler.potential",
+                text,
+                _ptr(lpath, "description"),
+                qualifier=f"potential:{slug};level:{level}",
+                extra=extra,
+            )
+            lines.append(f"Lv.{level}：{text}")
+        level_values.sort()
+        _check_contiguous(ctx, level_values, _ptr(ppath, "levels"), f"潜能「{name}」")
+        heading = f"潜能·{tag}·{name}" if tag else f"潜能·{name}"
+        if build:
+            heading = f"{heading}·{build}"
+        ctx.add_chunk(ppath, heading, "\n".join(lines), "traveler-potential")
+
+
+def _traveler_talents(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    talents = doc.get("talents")
+    if not isinstance(talents, list):
+        ctx.note("missing_key", "/talents", "talents 不是数组")
+        return
+    for i, talent in enumerate(talents):
+        tpath = _ptr("/talents", i)
+        if not isinstance(talent, dict):
+            ctx.note("bad_effect_shape", tpath, "天赋项不是对象")
+            continue
+        name = str(talent.get("name") or "").strip()
+        raw_desc = str(talent.get("description") or "")
+        text = _clean_color(raw_desc).strip()
+        extra: Dict[str, Any] = {
+            "axis": "talent",
+            "name": name,
+            "order": i + 1,
+            "background": str(talent.get("background") or ""),
+        }
+        extra.update(numeric_profile(raw_desc))
+        # 天赋是固定事实：无等级轴，ordinal 只表示原文顺序
+        ctx.add_fact(
+            "skill.talent",
+            text or name,
+            _ptr(tpath, "description") if text else _ptr(tpath, "name"),
+            extra=extra,
+            ordinal_override=i + 1,
+        )
+        heading = f"天赋·{name}" if name else f"天赋·第{i + 1}条"
+        ctx.add_chunk(tpath, heading, text or name, "traveler-talent")
+
+
+def _traveler_gifts(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    """礼物只登记待关联数据：`name` 是类别，`id` 才是道具 ID。"""
+    gifts = doc.get("gifts")
+    if not isinstance(gifts, dict):
+        ctx.note("missing_key", "/gifts", "gifts 不是对象")
+        return
+    for polarity in ("prefer", "hate"):
+        entries = gifts.get(polarity)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            ctx.note("bad_effect_shape", _ptr("/gifts", polarity), f"gifts.{polarity} 不是数组")
+            continue
+        for i, gift in enumerate(entries):
+            gpath = _ptr(_ptr("/gifts", polarity), i)
+            if not isinstance(gift, dict):
+                ctx.note("bad_effect_shape", gpath, "礼物项不是对象")
+                continue
+            item_id = str(gift.get("id") or "").strip()
+            if not item_id:
+                ctx.note("missing_key", gpath, "礼物项缺道具 ID")
+                continue
+            ctx.page.gifts.append(
+                GiftRelation(
+                    traveler_id=ctx.page.game_id,
+                    item_id=item_id,
+                    polarity=polarity,
+                    category_name=str(gift.get("name") or "").strip(),
+                    source_path=gpath,
+                    rarity=_int_token(gift.get("rarity")),
+                    icon=str(gift.get("icon") or "").strip() or None,
+                )
+            )
+    for polarity in gifts:
+        if polarity not in ("prefer", "hate"):
+            ctx.note("custom_attrs_archived", _ptr("/gifts", polarity), f"未知礼物维度 {polarity!r} 只留档")
+
+
+# ---------------------------------------------------------------- 秘纹
+
+
+def _wiki_parse_sigil(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    page = ctx.page
+    page.schema = SCHEMA_WIKI_SIGIL
+    _require_keys(doc, WIKI_KIND_SIGIL, ctx)
+
+    _identity_facts(doc, ctx, prefix="sigil")
+    _sigil_notes(doc, ctx)
+    _sigil_panel(doc, ctx)
+    _sigil_main_effects(doc, ctx)
+    _sigil_secondary_effects(doc, ctx)
+    _sigil_sub_effects(doc, ctx)
+
+    if doc.get("customAttrs"):
+        ctx.note("custom_attrs_archived", "/customAttrs", "customAttrs 只随原文留档，不生成用户可见字段")
+
+
+def _sigil_notes(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    notes = doc.get("note")
+    note_ids = doc.get("noteId")
+    if not isinstance(notes, list):
+        return
+    if not isinstance(note_ids, list) or len(note_ids) != len(notes):
+        ctx.note("bad_effect_shape", "/note", "note 与 noteId 不成对")
+        note_ids = []
+    for i, note_name in enumerate(notes):
+        text = str(note_name).strip()
+        if not text:
+            continue
+        note_id = str(note_ids[i]) if note_ids else ""
+        extra = {"note_id": note_id} if note_id else {}
+        ctx.add_fact(
+            "sigil.note",
+            text,
+            _ptr("/note", i),
+            qualifier=f"note:{note_id}" if note_id else "",
+            extra=extra,
+            ordinal_override=i + 1,
+        )
+
+
+def _sigil_panel(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    """秘纹面板：主/副属性由当档的名称和值决定，不写死主属性必为攻击。"""
+    level_map = doc.get("levelMap")
+    if not isinstance(level_map, dict):
+        ctx.note("missing_key", "/levelMap", "levelMap 不是对象")
+        return
+    for raw_level in sorted(level_map, key=_level_sort_key):
+        path = _ptr("/levelMap", raw_level)
+        level = _panel_level(ctx, raw_level, path)
+        if level is None:
+            continue
+        entry = level_map[raw_level]
+        if not isinstance(entry, dict):
+            ctx.note("bad_level_value", path, "面板项不是对象")
+            continue
+        if level not in ctx.page.levels:
+            ctx.page.levels.append(level)
+        for role, name_key, value_key in (
+            ("main", "main_attname", "main_attvalue"),
+            ("sub", "sub_attname", "sub_attvalue"),
+        ):
+            label = str(entry.get(name_key) or "").strip()
+            value = entry.get(value_key)
+            if not label or value in (None, ""):
+                ctx.note("missing_key", _ptr(path, name_key), f"面板缺 {role} 属性名或值")
+                continue
+            ctx.add_fact(
+                stat_field_key(label),
+                str(value),
+                _ptr(path, value_key),
+                qualifier=f"level:{level}",
+                extra={"label": label, "level": level, "axis": "panel", "role": role},
+                ordinal_override=1 if role == "main" else 2,
+            )
+        for raw_key in entry:
+            if raw_key not in ("main_attname", "main_attvalue", "sub_attname", "sub_attvalue"):
+                ctx.note("unknown_panel_key", _ptr(path, raw_key), f"未映射的面板键 {raw_key!r}")
+
+
+def _sigil_main_effects(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    effects = doc.get("mainEffects")
+    if not isinstance(effects, list):
+        ctx.note("missing_key", "/mainEffects", "mainEffects 不是数组")
+        return
+    for i, effect in enumerate(effects):
+        epath = _ptr("/mainEffects", i)
+        if not isinstance(effect, dict):
+            ctx.note("bad_effect_shape", epath, "主位效果不是对象")
+            continue
+        name = str(effect.get("name") or "").strip()
+        slug = name or f"第{i + 1}条"
+        levels = effect.get("levels")
+        if not isinstance(levels, list):
+            ctx.note("bad_effect_shape", _ptr(epath, "levels"), "levels 不是数组")
+            continue
+        level_values: List[int] = []
+        lines: List[str] = []
+        for j, entry in enumerate(levels):
+            lpath = _ptr(_ptr(epath, "levels"), j)
+            if not isinstance(entry, dict):
+                ctx.note("bad_effect_shape", lpath, "档位项不是对象")
+                continue
+            level = _int_token(entry.get("level"))
+            raw_desc = str(entry.get("description") or "")
+            if level is None:
+                ctx.note("bad_level_value", lpath, f"等级不可解析 {entry.get('level')!r}")
+                continue
+            level_values.append(level)
+            text = _clean_color(raw_desc).strip()
+            if not text:
+                ctx.note("field_absent", _ptr(lpath, "description"), "该档没有描述")
+                continue
+            extra: Dict[str, Any] = {"axis": "main_effect", "effect_name": name, "level": level}
+            extra.update(numeric_profile(raw_desc))
+            ctx.add_fact(
+                "sigil.main_effect",
+                text,
+                _ptr(lpath, "description"),
+                qualifier=f"main_effect:{slug};level:{level}",
+                extra=extra,
+            )
+            lines.append(f"Lv.{level}：{text}")
+        level_values.sort()
+        _check_contiguous(ctx, level_values, _ptr(epath, "levels"), f"主位效果「{name}」")
+        ctx.add_chunk(epath, f"秘纹主位·{name}" if name else "秘纹主位", "\n".join(lines), "sigil-main-effect")
+
+
+def _sigil_secondary_effects(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    """协奏：每档带自己的音符门槛，门槛的音符 ID、名称、阈值都要留。"""
+    effects = doc.get("secondaryEffects")
+    if not isinstance(effects, list):
+        ctx.note("missing_key", "/secondaryEffects", "secondaryEffects 不是数组")
+        return
+    for i, effect in enumerate(effects):
+        epath = _ptr("/secondaryEffects", i)
+        if not isinstance(effect, dict):
+            ctx.note("bad_effect_shape", epath, "协奏效果不是对象")
+            continue
+        effect_id = str(effect.get("id") or "").strip()
+        name = str(effect.get("name") or "").strip()
+        key_id = effect_id or f"index{i}"
+        levels = effect.get("levels")
+        if not isinstance(levels, list):
+            ctx.note("bad_effect_shape", _ptr(epath, "levels"), "levels 不是数组")
+            continue
+        level_values: List[int] = []
+        lines: List[str] = []
+        for j, entry in enumerate(levels):
+            lpath = _ptr(_ptr(epath, "levels"), j)
+            if not isinstance(entry, dict):
+                ctx.note("bad_effect_shape", lpath, "档位项不是对象")
+                continue
+            level = _int_token(entry.get("level"))
+            raw_desc = str(entry.get("description") or "")
+            if level is None:
+                ctx.note("bad_level_value", lpath, f"等级不可解析 {entry.get('level')!r}")
+                continue
+            level_values.append(level)
+            text = _clean_color(raw_desc).strip()
+            conditions: List[Dict[str, Any]] = []
+            for k, condition in enumerate(entry.get("conditions") or []):
+                cpath = _ptr(_ptr(lpath, "conditions"), k)
+                if not isinstance(condition, dict):
+                    ctx.note("bad_effect_shape", cpath, "音符条件不是对象")
+                    continue
+                cond_id = str(condition.get("id") or "").strip()
+                cond_name = str(condition.get("name") or "").strip()
+                limit = str(condition.get("limit") or "").strip()
+                if not cond_name and not limit:
+                    ctx.note("missing_key", cpath, "音符条件既无名称也无阈值")
+                    continue
+                conditions.append(
+                    {
+                        "note_id": cond_id,
+                        "name": cond_name,
+                        "limit": limit,
+                        "icon": condition.get("icon"),
+                        "source_path": cpath,
+                    }
+                )
+                ctx.add_fact(
+                    "sigil.secondary_condition",
+                    f"{cond_name}{limit}",
+                    cpath,
+                    qualifier=f"secondary_effect:{key_id};level:{level};note:{cond_id}",
+                    extra={
+                        "axis": "secondary_effect",
+                        "effect_id": effect_id,
+                        "effect_name": name,
+                        "level": level,
+                        "note_id": cond_id,
+                        "note_name": cond_name,
+                        "limit": limit,
+                    },
+                )
+            if not text:
+                ctx.note("field_absent", _ptr(lpath, "description"), "该档没有描述")
+                continue
+            extra: Dict[str, Any] = {
+                "axis": "secondary_effect",
+                "effect_id": effect_id,
+                "effect_name": name,
+                "level": level,
+                "conditions": conditions,
+            }
+            extra.update(numeric_profile(raw_desc))
+            ctx.add_fact(
+                "sigil.secondary_effect",
+                text,
+                _ptr(lpath, "description"),
+                qualifier=f"secondary_effect:{key_id};level:{level}",
+                extra=extra,
+            )
+            gate = "；".join(f"{c['name']}{c['limit']}" for c in conditions)
+            lines.append(f"Lv.{level}：{text}" + (f"（音符门槛：{gate}）" if gate else ""))
+        level_values.sort()
+        _check_contiguous(ctx, level_values, _ptr(epath, "levels"), f"协奏「{name}」")
+        heading = f"协奏·{name}" if name else f"协奏·{key_id}"
+        ctx.add_chunk(epath, heading, "\n".join(lines), "sigil-secondary-effect")
+
+
+def _sigil_sub_effects(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    """辅位音符：来源只给初始音符和每个音符的说明，**没有技能档位轴**。"""
+    effects = doc.get("subEffects")
+    if not isinstance(effects, list):
+        ctx.note("missing_key", "/subEffects", "subEffects 不是数组")
+        return
+    for i, effect in enumerate(effects):
+        epath = _ptr("/subEffects", i)
+        if not isinstance(effect, dict):
+            ctx.note("bad_effect_shape", epath, "辅位音符不是对象")
+            continue
+        note_id = str(effect.get("id") or "").strip()
+        name = str(effect.get("name") or "").strip()
+        initial_level = _int_token(effect.get("level"))
+        raw_desc = str(effect.get("description") or "")
+        text = _clean_color(raw_desc).strip()
+        if initial_level is None:
+            ctx.note("bad_level_value", _ptr(epath, "level"), f"初始音符等级不可解析 {effect.get('level')!r}")
+        if not text:
+            ctx.note("missing_key", _ptr(epath, "description"), "辅位音符缺说明")
+            continue
+        extra: Dict[str, Any] = {
+            "axis": "sub_effect",
+            "note_id": note_id,
+            "note_name": name,
+            "initial_level": initial_level,
+            "icon": effect.get("icon"),
+        }
+        extra.update(numeric_profile(raw_desc))
+        ctx.add_fact(
+            "sigil.sub_effect",
+            text,
+            _ptr(epath, "description"),
+            qualifier=f"note:{note_id}" if note_id else "",
+            extra=extra,
+        )
+        # 音符本身在这里有名称 + 定义，够格做词条；协奏里只被引用、本页无定义的音符不做
+        ctx.add_term(_ptr(epath, "description"), name, text)
+        heading = f"辅位音符·{name}" if name else f"辅位音符·{note_id}"
+        level_line = f"初始 Lv.{initial_level}" if initial_level is not None else ""
+        ctx.add_chunk(
+            epath,
+            heading,
+            "\n".join(part for part in (level_line, text) if part),
+            "sigil-sub-effect",
+        )
+
+
+# ---------------------------------------------------------------- 道具
+
+
+def _wiki_parse_item(doc: Dict[str, Any], ctx: _WikiCtx) -> None:
+    page = ctx.page
+    page.schema = SCHEMA_WIKI_ITEM
+    _require_keys(doc, WIKI_KIND_ITEM, ctx)
+
+    name = page.name
+    desc = str(doc.get("desc") or "").strip()
+    literary = str(doc.get("literary") or "").strip()
+    rarity = _int_token(doc.get("rarity"))
+    icon = str(doc.get("icon") or "").strip()
+
+    if desc:
+        extra: Dict[str, Any] = {"axis": "item", "field": "desc"}
+        # 说明里写明的赠礼点数直接是个数，不另算偏好系数
+        bond = re.search(r"提升旅人\s*(\d+)\s*点默契", desc)
+        if bond:
+            extra["bond_points"] = int(bond.group(1))
+        ctx.add_fact("item.desc", desc, "/desc", extra=extra)
+    else:
+        ctx.note("field_absent", "/desc", "该页没有用途说明")
+
+    if rarity is None:
+        ctx.note("bad_level_value", "/rarity", f"稀有度不可解析 {doc.get('rarity')!r}")
+    else:
+        label = _ITEM_RARITY_LABEL.get(rarity)
+        if label is None:
+            ctx.note("unknown_panel_key", "/rarity", f"稀有度 {rarity} 不在本批映射 1–5 内")
+        else:
+            ctx.add_fact(
+                "item.rarity",
+                label,
+                "/rarity",
+                extra={
+                    "axis": "item",
+                    "rarity_raw": rarity,
+                    "mapping": "1 彩 / 2 金 / 3 蓝 / 4 绿 / 5 灰",
+                },
+            )
+
+    if literary:
+        ctx.add_fact("item.literary", literary, "/literary", extra={"axis": "item"})
+    else:
+        # 风味文本缺失是「该页没有这项」，不是结构损坏：不把整页降级成 partial
+        ctx.note("field_absent", "/literary", "该页没有风味文本")
+
+    if icon:
+        ctx.add_media(
+            icon,
+            "/icon",
+            0,
+            kind=KIND_IMAGE,
+            role=ROLE_ICON,
+            evidence="道具详情 icon 字段（道具图标引用）",
+            status=JUDGED,
+            label=name or None,
+            equivalent_text=name or None,
+        )
+    else:
+        ctx.note("field_absent", "/icon", "该页没有图标引用")
+
+    body = [part for part in (desc, literary) if part]
+    heading = f"道具·{name}" if name else "道具"
+    ctx.add_chunk("", heading, "\n".join(body), "item-entry")

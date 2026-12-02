@@ -1,18 +1,26 @@
 # -*- coding: utf-8 -*-
-"""stellasora_what 资料库：分代只读访问 + 手动扩采增量刷新（v2）。
+"""stellasora_what 资料库：分代只读访问 + 手动扩采增量刷新（双源）。
 
 核心纪律：
 1. **在线可查 vs 迁移可读分离**：`open_current()` 对结构完好的 v1 旧库返回
    `WhatLibraryUnavailable("pending", ..., reason="schema_upgrade")`，不报损坏也不开放
    未做知识连接/隔离的旧全文；`load_previous()` 用显式 v1 只读适配器提取 `raw_gzip`
-   离线重编为 v2，但线上刷新仍正常核对清单、抓取新增源与抽验。
-2. **首次 v2 切代备份 v1 指针**：原子备份 `current.v1.bak.json`（保留旧代 `.sqlite3`），
+   离线重编为 v3，但线上刷新仍正常核对清单、抓取新增源与抽验。
+   v2 代走另一条通道：`READABLE_SCHEMA_VERSIONS` 明确允许在线查询，见第 5 条。
+2. **首次切代备份 v1 指针**：原子备份 `current.v1.bak.json`（保留旧代 `.sqlite3`），
    失败或回退不丢旧快照。
 3. **取消与提交单锁互斥**：`commit_lock` 把「最终取消检查」和 `os.replace(current.json)`
    包进同一临界区，`pointer_written` 只在 `os.replace` 成功后置位；已切代后状态写入或
    通知异常绝不倒改发布状态。
 4. **防预算外误删**：仅权威 `pageList` 中确认移除的条目计为删除；站内发现队列超出本轮
    预算的旧发现文章保留其已核验原文与旧核验时刻，不按集合差删掉。
+5. **两源同代发布**：`/st_update` 的后台阶段 A 先在约定快照目录
+   `data_dir/what/wiki-snapshot` 上按修订采一轮三族 xtlrwiki 快照（同修订复用已验
+   正文，采集工作由 `what_wiki_collect` 负责），建库本身只读本地文件。wiki 侧的采集
+   失败或任何不完整（缺清单/缺族/坏 JSON/页级状态非 ok/未决主体映射）都是整代失败：
+   不发布部分数据、不退回 GameKee 单源库、旧指针不动。即使 GameKee 一个字都没变，
+   只要 wiki 修订号变了也一定重建新代：本库从不跳过构建，`RefreshResult.wiki_changed`
+   只用来如实报告「这一代 wiki 内容动过没有」，不参与是否发布的判断。
 """
 
 from __future__ import annotations
@@ -24,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import email.utils
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -86,9 +95,25 @@ POINTER_NAME = "current.json"
 V1_BACKUP_POINTER_NAME = "current.v1.bak.json"
 STATE_NAME = "refresh-state.json"
 STAGING_DIRNAME = "staging"
+# xtlrwiki 快照的默认落点：`data_dir/what/wiki-snapshot`，与 `kb-*.sqlite3` 同一个
+# 目录家族。插件运行时不接受额外配置项：操作员执行 `/st_update` 时，本库就在这个固定
+# 位置按修订采一轮三族快照再建双源库（冷启动没有快照也能从零抓齐）。构造函数显式给了
+# `wiki_snapshot` 时，那是调用方自管的目录（离线复跑/测试），只读、不改写。
+WIKI_SNAPSHOT_DIRNAME = "wiki-snapshot"
 GENERATION_PREFIX = "kb-"
 POINTER_SCHEMA = "what-library-2"
 SUPPORTED_POINTER_SCHEMAS = ("what-library-1", POINTER_SCHEMA)
+
+# 在线查询可读的 schema 版本。
+#
+# v2 是 1.6.0 已发布的 GameKee 单源格式。查询按 schema 版本选择读法：v2 不读 v3 才有的
+# `fact.fact_id`、`fact.source`、`article.source` 或 `gift_relation`，仍可查询原有档案、
+# 媒体、CV 和专题。首次双源构建失败时，原 v2 代仍可读。
+#
+# 这不是放宽**发布**校验：`verify_staging` 仍然只认 `what_db.SCHEMA_VERSION`，
+# 新代一律得是 v3。`READABLE_SCHEMA_VERSIONS` 只影响只读侧，且必须显式列出——
+# 不在表里的版本（例如实验库、更旧的 v1）照旧拒绝，不静默放行。
+READABLE_SCHEMA_VERSIONS = (2, what_db.SCHEMA_VERSION)
 
 STATUS_PUBLISHED = "published"
 STATUS_FAILED = "failed"
@@ -288,6 +313,11 @@ class RefreshResult:
     embed_reused: int = 0
     embed_computed: int = 0
     embed_failed: int = 0
+    # 两源：这一代实际入库的 xtlrwiki 页数与内容摘要；`wiki_changed` 只作如实报告
+    # （GameKee 没变而 wiki 修订变了也必须建新代，本库从不跳过构建）
+    wiki_pages: int = 0
+    wiki_digest: Optional[str] = None
+    wiki_changed: bool = False
     reasons: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -331,6 +361,9 @@ class RefreshResult:
             "embed_reused": self.embed_reused,
             "embed_computed": self.embed_computed,
             "embed_failed": self.embed_failed,
+            "wiki_pages": self.wiki_pages,
+            "wiki_digest": self.wiki_digest,
+            "wiki_changed": self.wiki_changed,
             "reasons": list(self.reasons),
         }
 
@@ -468,7 +501,7 @@ def _commit_lock_for(root: Path) -> threading.Lock:
 
 
 class WhatLibrary:
-    """插件私有 `data_dir/what` 的代际资料库（v2）。"""
+    """插件私有 `data_dir/what` 的代际资料库（双源，schema v3）。"""
 
     def __init__(
         self,
@@ -485,6 +518,8 @@ class WhatLibrary:
         discovery_max_hops: int = DEFAULT_DISCOVERY_MAX_HOPS,
         discovery_budget: int = DEFAULT_DISCOVERY_BUDGET,
         connections_path: Optional[Path] = None,
+        wiki_snapshot: Optional[Any] = None,
+        wiki_client: Optional[Any] = None,
     ) -> None:
         self.root = Path(root)
         self._fetch = fetch
@@ -498,6 +533,20 @@ class WhatLibrary:
         self.discovery_max_hops = int(discovery_max_hops)
         self.discovery_budget = int(discovery_budget)
         self._connections_path = connections_path
+        # xtlrwiki 快照目录：显式给了就是调用方自管的目录（离线复跑/测试，只读不改写）；
+        # 不给就用约定落点 `data_dir/what/wiki-snapshot`，`/st_update` 的后台阶段 A 会在
+        # 这个目录上按修订采一轮三族快照（冷启动没有清单时从零抓齐）。采集用的客户端
+        # 可以注入（测试用，`what_wiki_collect.WikiClient`），不给就按默认传输层现场建。
+        self.wiki_snapshot_dir: Path = (
+            Path(wiki_snapshot) if wiki_snapshot is not None else self.root / WIKI_SNAPSHOT_DIRNAME
+        )
+        self._wiki_snapshot_managed = wiki_snapshot is None
+        self._wiki_client = wiki_client
+        if self._wiki_snapshot_managed:
+            manifest = self.wiki_snapshot_dir / "manifest.json"
+            self.wiki_snapshot: Optional[Path] = self.wiki_snapshot_dir if manifest.is_file() else None
+        else:
+            self.wiki_snapshot = self.wiki_snapshot_dir
 
         self._lock = _root_lock(self.root)
         self._commit_lock = _commit_lock_for(self.root)
@@ -528,7 +577,10 @@ class WhatLibrary:
 
         try:
             schema_ver = self._check_generation(
-                conn, expected_articles=generation.articles, allow_v1_upgrade=True
+                conn,
+                expected_articles=generation.articles,
+                allow_v1_upgrade=True,
+                readable_versions=READABLE_SCHEMA_VERSIONS,
             )
             if schema_ver == 1:
                 # 在线查询不开放未隔离/未建立连接的 v1 全文，也不报库损坏
@@ -563,7 +615,14 @@ class WhatLibrary:
         *,
         expected_articles: Optional[int] = None,
         allow_v1_upgrade: bool = False,
+        readable_versions: Optional[Tuple[int, ...]] = None,
     ) -> int:
+        """校验库的 schema 版本与（可选的）篇数，返回实际版本。
+
+        `readable_versions` 是只读侧的显式白名单；不给就只认当前
+        `what_db.SCHEMA_VERSION`（发布校验走这条路，绝不放宽）。
+        `allow_v1_upgrade` 是历史口径，等价于把 v1 号也加进白名单。
+        """
         try:
             row = conn.execute("PRAGMA user_version").fetchone()
         except sqlite3.Error as exc:
@@ -572,7 +631,12 @@ class WhatLibrary:
             version = int(row[0]) if row else -1
         except (TypeError, ValueError):
             version = -1
-        allowed = (1, what_db.SCHEMA_VERSION) if allow_v1_upgrade else (what_db.SCHEMA_VERSION,)
+        if readable_versions is None:
+            allowed = (1, what_db.SCHEMA_VERSION) if allow_v1_upgrade else (what_db.SCHEMA_VERSION,)
+        else:
+            allowed = tuple(readable_versions)
+            if allow_v1_upgrade and 1 not in allowed:
+                allowed = (1, *allowed)
         if version not in allowed:
             raise WhatLibraryUnavailable(
                 "corrupt",
@@ -651,7 +715,12 @@ class WhatLibrary:
         progress: Optional[Callable[[Dict[str, Any]], None]] = None,
         full: bool = False,
     ) -> RefreshResult:
-        """同步全流程（抓取 → 建库 → 校验 → 提交指针），兼容阶段 2 词面与测试调用。"""
+        """同步全流程（抓取 → 建库 → 校验 → 提交指针），兼容阶段 2 词面与测试调用。
+
+        本入口只读本地 xtlrwiki 快照，**不联网采集**：需要采集的是 `/st_update`
+        后台支路的 `prepare_staging_with_lease`（它自己会先刷新约定快照目录）。
+        离线复核与既有测试因此不会因为一次刷新就去抓整站 wiki。
+        """
         started = time.monotonic()
         attempt_at = self._now_iso()
         token = _as_cancel(cancel)
@@ -678,6 +747,7 @@ class WhatLibrary:
                 full=full,
                 attempt_at=attempt_at,
                 started=started,
+                collect_wiki=False,
             )
             if prep is None:
                 return early_result
@@ -699,7 +769,12 @@ class WhatLibrary:
         progress: Optional[Callable[[Dict[str, Any]], None]] = None,
         full: bool = False,
     ) -> Tuple[Optional[PreparedStaging], RefreshResult]:
-        """在调用方已持 `acquire_write_lease()` 的前提下运行阶段 A，**不提交指针**。"""
+        """在调用方已持 `acquire_write_lease()` 的前提下运行阶段 A，**不提交指针**。
+
+        这是 `/st_update` 的后台支路：先在约定快照目录按修订采一轮 xtlrwiki（同修订
+        复用已验正文、只拉变更页），再拉 GameKee 并建双源 staging。采集失败或清单
+        不完整都整代失败——不发布 GameKee 单源库，也不动旧代。
+        """
         started = time.monotonic()
         attempt_at = self._now_iso()
         token = _as_cancel(cancel)
@@ -711,6 +786,7 @@ class WhatLibrary:
             full=full,
             attempt_at=attempt_at,
             started=started,
+            collect_wiki=True,
         )
 
     def commit_prepared_with_lease(
@@ -759,6 +835,7 @@ class WhatLibrary:
         full: bool,
         attempt_at: str,
         started: float,
+        collect_wiki: bool,
     ) -> Tuple[Optional[PreparedStaging], RefreshResult]:
         result = RefreshResult(
             status=STATUS_FAILED,
@@ -791,6 +868,12 @@ class WhatLibrary:
                     stage="cooldown",
                     retry_after=remaining,
                 )
+
+            # 0) 运营更新支路先刷 xtlrwiki 快照：约定目录按修订采一轮三族（同修订不重抓
+            #    正文），冷启动没有清单时从零抓齐。放在 GameKee 拉取之前——wiki 采不到就
+            #    整代失败，不值得先消耗 GameKee 的请求预算。
+            if collect_wiki:
+                self._collect_wiki_snapshot()
 
             # 1) 目录树 + 清单 + 首页/indexV2/CDK（仅在 /st_update 期间拉取）
             result.stage = "tree"
@@ -1034,6 +1117,20 @@ class WhatLibrary:
             result.media_only = sum(1 for a in all_articles if a.status == what_parse.STATUS_MEDIA_ONLY)
             result.partial_parse = sum(1 for a in all_articles if a.status == what_parse.STATUS_PARTIAL)
 
+            # 6.5) xtlrwiki 本地快照（只读、零网络）。约定目录在阶段 A 开头已经按修订
+            #      采过（`_collect_wiki_snapshot`）；显式给了快照目录就只读它。两者都没有
+            #      时（低层 `refresh()`）这一代仍是 GameKee 单源，不猜、不联网采集。
+            wiki_pages: List[Any] = []
+            wiki_info: Dict[str, Any] = {}
+            if self.wiki_snapshot is not None:
+                result.stage = "wiki"
+                emit({"stage": "wiki", "done": 0, "total": 1, "label": "wiki"})
+                wiki_pages, wiki_info = self.load_wiki_pages()
+                result.wiki_pages = len(wiki_pages)
+                result.wiki_digest = wiki_info["digest"]
+                result.wiki_changed = self._wiki_digest_changed(wiki_info["digest"])
+                reasons.append({"code": "wiki_snapshot", **wiki_info["summary"]})
+
             coverage = {
                 "list_pages": listing["pages"],
                 "list_total": listing["total"],
@@ -1047,6 +1144,9 @@ class WhatLibrary:
                 "list_page_meta": listing["page_meta"],
                 "servers": v2_data["servers"],
                 "cdks": len(cdks),
+                "wiki_pages": len(wiki_pages),
+                "wiki_digest": wiki_info.get("digest"),
+                "wiki_namespaces": wiki_info.get("summary", {}).get("namespaces", {}),
             }
             self._parts.listing = coverage
             reasons.append(
@@ -1058,6 +1158,7 @@ class WhatLibrary:
                     "excluded_type": excluded_type,
                     "discovered": len(discovered_articles),
                     "retained_discovered": len(retained_extra),
+                    "wiki_pages": len(wiki_pages),
                 }
             )
 
@@ -1079,7 +1180,22 @@ class WhatLibrary:
                     home_items=home_items,
                     discovery_sources=discovery_sources,
                     trad_notice_cids=v2_data["trad_notice_cids"],
+                    wiki_pages=wiki_pages,
+                    wiki_digest=wiki_info.get("digest"),
                 )
+            except what_db.IdentityAmbiguityError as exc:
+                # 未决主体映射：整代不发布，旧指针不动（计划 §7 阶段 4）
+                raise _Stop(
+                    "identity_ambiguous",
+                    f"两源合库出现 {len(exc.ambiguities)} 条未决主体映射，本代不发布",
+                    stage="build",
+                ) from exc
+            except what_db.GiftLinkError as exc:
+                raise _Stop(
+                    "gift_link_failed",
+                    f"{len(exc.unresolved)} 条礼物关系无法按道具 ID 唯一关联，本代不发布",
+                    stage="build",
+                ) from exc
             except (sqlite3.Error, OSError) as exc:
                 raise _Stop(
                     "build_failed",
@@ -1089,9 +1205,10 @@ class WhatLibrary:
 
             result.stage = "verify"
             emit({"stage": "verify", "done": 0, "total": 1, "label": "verify"})
+            # 发布校验只认当前 schema：v3 是唯一可发布的版本，这里不放宽
             self.verify_staging(
                 staging_path,
-                expected_articles=len(all_articles),
+                expected_articles=len(all_articles) + len(wiki_pages),
                 expected_chunks=expected_chunks,
                 expected_rag_chunks=expected_rag_chunks,
             )
@@ -1107,7 +1224,7 @@ class WhatLibrary:
                 built_at=built_at,
                 last_verified=last_verified,
                 listed=len(targets),
-                expected_articles=len(all_articles),
+                expected_articles=len(all_articles) + len(wiki_pages),
                 expected_chunks=expected_chunks,
                 coverage=coverage,
                 source_verified=source_verified,
@@ -1766,7 +1883,10 @@ class WhatLibrary:
             return generation, {}, False, pointer, None
         try:
             ver = self._check_generation(
-                conn, expected_articles=generation.articles, allow_v1_upgrade=True
+                conn,
+                expected_articles=generation.articles,
+                allow_v1_upgrade=True,
+                readable_versions=READABLE_SCHEMA_VERSIONS,
             )
             base_cols = (
                 "content_id,title,summary,type,word_count,image_num,list_entry_id,"
@@ -1859,6 +1979,8 @@ class WhatLibrary:
         home_items: Optional[List[Dict[str, Any]]] = None,
         discovery_sources: Optional[Dict[int, str]] = None,
         trad_notice_cids: Optional[Set[int]] = None,
+        wiki_pages: Optional[List[Any]] = None,
+        wiki_digest: Optional[str] = None,
     ) -> Tuple[Path, int, int, List[Tuple[int, str, str]]]:
         staging_dir = self.root / STAGING_DIRNAME
         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -1879,6 +2001,8 @@ class WhatLibrary:
             "list_total": listing["total"],
             "schema": f"what-{what_db.SCHEMA_VERSION}",
             "seg_separator": "U+0001",
+            "wiki_pages": len(wiki_pages or ()),
+            "wiki_digest": wiki_digest,
         }
         stats = what_db.build_from_articles(
             staging_path,
@@ -1891,6 +2015,7 @@ class WhatLibrary:
             trad_notice_cids=trad_notice_cids,
             connections=connections,
             last_checked_at=built_at,
+            wiki_pages=wiki_pages,
         )
         rag_items: List[Tuple[int, str, str]] = []
         conn = what_db.open_db(str(staging_path), readonly=True)
@@ -1907,6 +2032,213 @@ class WhatLibrary:
             conn.close()
         self._parts.staging_path = staging_path
         return staging_path, int(stats.chunks), int(stats.rag_chunks), rag_items
+
+    # ------------------------------------------------------------ xtlrwiki 本地快照
+
+    def _collect_wiki_snapshot(self) -> None:
+        """`/st_update` 后台阶段 A：在约定快照目录上按修订采一轮三族快照。
+
+        只由 `prepare_staging_with_lease`（`/st_update` 的 worker）调用，运行在
+        `asyncio.to_thread` 的工作线程里，不占事件循环；查询路径永远不走这里。
+        采集器负责「同修订复用已验正文、只拉变更页」，冷启动没有清单时抓齐三族。
+        显式给了 `wiki_snapshot` 的目录由调用方自管，本库不改写。
+
+        失败一律抛 `_Stop("wiki_collect_failed")`：整代不发布、旧指针不动，也不退回
+        GameKee 单源库；原因（网络错/429 用尽/缺页/坏 JSON/清单不可信）原样写进
+        `reasons` 与 `result.error`，由插件的进度/失败报告如实告诉操作员。
+        """
+        if not self._wiki_snapshot_managed:
+            return
+        import what_wiki_collect
+
+        emit = self._parts.emit
+        emit({"stage": "wiki", "done": 0, "total": 1, "label": "采集 xtlrwiki 快照"})
+        self._check_cancel()
+        client = self._wiki_client or what_wiki_collect.WikiClient()
+        try:
+            report = what_wiki_collect.collect_snapshot(self.wiki_snapshot_dir, client=client)
+        except what_wiki_collect.CollectFailed as exc:
+            raise _Stop(
+                "wiki_collect_failed",
+                f"xtlrwiki 采集失败（{exc.reason}）：{exc.message}",
+                stage="wiki",
+            ) from exc
+        except what_wiki_collect.WikiError as exc:
+            raise _Stop(
+                "wiki_collect_failed",
+                f"xtlrwiki 采集失败（{type(exc).__name__}）：{exc}",
+                stage="wiki",
+            ) from exc
+        except OSError as exc:
+            raise _Stop(
+                "wiki_collect_failed",
+                f"xtlrwiki 快照目录写入失败：{type(exc).__name__}: {exc}",
+                stage="wiki",
+            ) from exc
+        if not report.published:
+            raise _Stop(
+                "wiki_collect_failed",
+                "xtlrwiki 采集未拿到完整快照（published=False）",
+                stage="wiki",
+            )
+        self._check_cancel()
+        self.wiki_snapshot = self.wiki_snapshot_dir
+        self._parts.reasons.append(
+            {
+                "code": "wiki_collect",
+                "pages": report.totals["pages"],
+                "reused": report.totals["reused"],
+                "fetched": report.totals["fetched"],
+                "removed": report.totals["removed"],
+                "requests": dict(report.requests_by_kind),
+            }
+        )
+        emit(
+            {
+                "stage": "wiki",
+                "done": 1,
+                "total": 1,
+                "label": f"采集 {report.totals['pages']} 页",
+            }
+        )
+
+    def load_wiki_pages(self) -> Tuple[List[Any], Dict[str, Any]]:
+        """读本地 xtlrwiki 快照并把整批状态裁决到可发布/不可发布。
+
+        返回 `(pages, info)`。`pages` 只有在**整批**都干净时才是完整的；任何一项不合格
+        都抛 `_Stop`，调用方因此不会拿半份 wiki 数据去建代。这里只读本地文件，零网络：
+        采集已在阶段 A 开头由 `_collect_wiki_snapshot` 完成（`what_wiki_collect`）。
+        """
+        snapshot = self.wiki_snapshot
+        if snapshot is None:
+            return [], {"digest": None, "summary": {"pages": 0}}
+        manifest_path = snapshot / "manifest.json"
+        if not manifest_path.is_file():
+            raise _Stop(
+                "wiki_snapshot_missing",
+                f"xtlrwiki 快照清单不存在: {manifest_path}",
+                stage="wiki",
+            )
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _Stop(
+                "wiki_snapshot_invalid",
+                f"xtlrwiki 快照清单不可读: {type(exc).__name__}: {exc}",
+                stage="wiki",
+            ) from exc
+
+        # 清单指着但正文不在/已被改动：先逐页核对一遍，好让失败原因精确到页，
+        # 而不是笼统的「快照不可读」。
+        missing_pages = _wiki_missing_bodies(snapshot, manifest)
+        if missing_pages:
+            head = ", ".join(f"ns{ns}:{pageid}" for ns, pageid in missing_pages[:5])
+            raise _Stop(
+                "wiki_page_missing",
+                f"{len(missing_pages)} 页正文缺失或与清单哈希不符（{head}），整批不发布",
+                stage="wiki",
+            )
+
+        try:
+            pages = what_db.load_wiki_pages_from_snapshot(snapshot)
+        except Exception as exc:
+            raise _Stop(
+                "wiki_snapshot_invalid",
+                f"xtlrwiki 快照正文不可读: {type(exc).__name__}: {exc}",
+                stage="wiki",
+            ) from exc
+
+        # 清单结构本身先对账：页数、三族齐全、页级状态。任何一项不合格都整批拒绝。
+        by_ns: Dict[int, int] = {}
+        for page in pages:
+            by_ns[page.namespace] = by_ns.get(page.namespace, 0) + 1
+        expected_ns = (what_parse.WIKI_NS_TRAVELER, what_parse.WIKI_NS_SIGIL, what_parse.WIKI_NS_ITEM)
+        unexpected = sorted(set(by_ns) - set(expected_ns))
+        if unexpected:
+            raise _Stop(
+                "wiki_unexpected_namespace",
+                f"xtlrwiki 快照含非三族命名空间 {unexpected}（只处理 {list(expected_ns)}）",
+                stage="wiki",
+            )
+        missing = sorted(set(expected_ns) - set(by_ns))
+        if missing:
+            raise _Stop(
+                "wiki_namespace_missing",
+                f"xtlrwiki 快照缺命名空间 {missing}，缩水清单不发布",
+                stage="wiki",
+            )
+
+        declared = (manifest.get("totals") or {}).get("pages")
+        if isinstance(declared, int) and declared != len(pages):
+            raise _Stop(
+                "wiki_page_count_mismatch",
+                f"xtlrwiki 清单声明 {declared} 页，实际解析 {len(pages)} 页",
+                stage="wiki",
+            )
+
+        not_ok = [p for p in pages if p.status != what_parse.STATUS_OK]
+        if not_ok:
+            head = ", ".join(f"ns{p.namespace}:{p.pageid}={p.status}" for p in not_ok[:5])
+            raise _Stop(
+                "wiki_page_not_ok",
+                f"{len(not_ok)}/{len(pages)} 页不是 ok（{head}），整批不发布",
+                stage="wiki",
+            )
+
+        digest = _wiki_digest(pages)
+        summary = {
+            "pages": len(pages),
+            "namespaces": {str(ns): n for ns, n in sorted(by_ns.items())},
+            "generated_at": manifest.get("generated_at"),
+            "removed": len(
+                [
+                    item
+                    for row in (manifest.get("namespaces") or [])
+                    if isinstance(row, dict)
+                    for item in (row.get("removed") or [])
+                ]
+            ),
+            "digest": digest,
+        }
+        self._parts.emit(
+            {"stage": "wiki", "done": 1, "total": 1, "label": f"{len(pages)} 页"}
+        )
+        return pages, {"digest": digest, "summary": summary}
+
+    def _wiki_digest_changed(self, digest: Optional[str]) -> bool:
+        """这一代的 wiki 内容与当前已发布代相比有没有变（只报告，不决定建不建）。
+
+        已发布代里读 `meta.wiki_digest`。读不到（旧代/单源代/库打不开）一律当「变过」：
+        没有证据说明它没变时，不能说它没变。
+        """
+        if digest is None:
+            return False
+        pointer, pointer_state = self._read_pointer()
+        if pointer_state != "ok" or pointer is None:
+            return True
+        generation = self._generation_from_pointer(pointer)
+        try:
+            conn = what_db.open_db(str(generation.db_path), readonly=True)
+        except (sqlite3.Error, OSError):
+            return True
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key='wiki_digest'").fetchone()
+        except sqlite3.Error:
+            return True
+        finally:
+            conn.close()
+        if row is None:
+            return True
+        raw = row[0]
+        try:
+            previous = json.loads(raw)
+        except (TypeError, ValueError):
+            return True
+        # 上一代是单源代时 meta.wiki_digest 是 JSON null：这不是「wiki 变了」，
+        # 而是「上一次根本没有 wiki」，按首次接入处理。
+        if previous is None:
+            return True
+        return previous != digest
 
     def verify_staging(
         self,
@@ -2153,3 +2485,41 @@ def _as_int(value: Any) -> Optional[int]:
 
 def _as_text(value: Any) -> Optional[str]:
     return str(value) if isinstance(value, str) and value else None
+
+
+def _wiki_missing_bodies(snapshot: Path, manifest: Dict[str, Any]) -> List[Tuple[int, int]]:
+    """清单里登记、但正文文件缺失或哈希对不上的页（`[(ns, pageid)]`）。
+
+    只做文件级核对，不解析内容：这样「缺页」与「正文坏了」是两条互不混淆的失败原因。
+    """
+    out: List[Tuple[int, int]] = []
+    for item in manifest.get("pages") or []:
+        if not isinstance(item, dict):
+            continue
+        ns = _as_int(item.get("ns"))
+        pageid = _as_int(item.get("pageid"))
+        rel = item.get("body_path")
+        if ns is None or pageid is None or not isinstance(rel, str) or not rel:
+            out.append((ns or -1, pageid or -1))
+            continue
+        try:
+            data = (snapshot / rel).read_bytes()
+        except OSError:
+            out.append((ns, pageid))
+            continue
+        if len(data) != item.get("body_bytes") or hashlib.sha256(data).hexdigest() != item.get(
+            "body_sha256"
+        ):
+            out.append((ns, pageid))
+    return out
+
+
+def _wiki_digest(pages: Sequence[Any]) -> str:
+    """这一批 wiki 页的内容摘要：按「身份 + 修订号 + 正文哈希」排序后取 SHA-256。
+
+    只用稳定身份与修订号，不用抓取时间：同一批快照算出来永远一样，才算得出「有没有变」。
+    """
+    items = sorted(
+        f"{page.namespace}:{page.pageid}:{page.revid}:{page.raw_sha256}" for page in pages
+    )
+    return hashlib.sha256("\n".join(items).encode("utf-8")).hexdigest()

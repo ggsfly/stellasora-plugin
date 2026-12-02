@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "special_pages": {
     "pool_table_cid": 712509,
     "cv_table_cid": 727328,
@@ -10,6 +10,15 @@
     "emoji_collection_cid": 719780,
     "how_guide_cids": [714580, 715868, 715966, 715957, 715960, 715965]
   },
+  "wiki_sources": {
+    "traveler_ns": 3000,
+    "sigil_ns": 3002,
+    "item_ns": 3004,
+    "site": "https://www.xtlrwiki.cc",
+    "note": "xtlrwiki 三族详情页；采集与解析由 what_wiki_collect.py / what_parse.py 负责，本文件只记合库侧的稳定身份与人工核验锚定"
+  },
+  "wiki_entity_links": [],
+  "wiki_entity_links_note": "2026-12-03 对账：xtlrwiki 42 旅人 + 102 秘纹，与 GameKee 同类型名册按 NFKC 归一后逐条唯一命中（42/42、102/102，0 多处命中、0 未命中），全部自动绑定，无需人工锚定，故本表为空。键格式为 '<ns>:<pageid>'（pageid，不是 oldid）；kind 必须与被锚定实体的类型一致。仅当**将来**出现归一后无法唯一命中的页面时才在此补条目，并在 note 写明核验依据。",
   "entity_merges": [
     {
       "canonical_content_id": 728992,
