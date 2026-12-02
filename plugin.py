@@ -1328,7 +1328,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         description="查询星塔旅人一图流攻略：返回角色或属性的开局/配队/纹章/秘纹攻略图"
                     "（GameKee 攻略组或 B站@铃儿的猫猫球，按配置的攻略来源选取）。"
                     "'XX攻略/XX怎么玩/风队怎么玩'调用本工具。"
-                    "角色客观资料（属性/技能/素材）不在本工具范围。"
+                    "角色客观资料（属性/技能/素材/邀约/约会事件）不在本工具范围。"
                     "分工：仅在要角色/属性一图流攻略、配队图、队伍码或裸问「XX怎么配队」时使用；"
                     "严禁同一轮同时调用 stellasora_how 与 stellasora_what，"
                     "若一句话同时涉及攻略配队与百科资料，优先只调用本工具。",
@@ -1684,6 +1684,8 @@ class StellaSoraPlugin(MaiBotPlugin):
             "若问一图流攻略、队伍码或裸问「XX怎么配队」，优先只调用 stellasora_how。"
             "排行榜名次/分数/前百排名不在本工具范围（归 stellasora_leaderboard 或 /st_bb・/st_fe），"
             "本工具只答机制与资料。"
+            "仅问星塔旅人角色/旅人的约会事件选什么时，不调用查询工具，"
+            "直接回复「约会选项已经可以直接看到选什么」。"
         ),
         parameters=[
             ToolParameterInfo(

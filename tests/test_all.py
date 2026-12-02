@@ -1417,6 +1417,9 @@ def run_tool_query_desc() -> None:
           and "不在本工具范围" in how_desc
           and "question" not in how_required and "presets" not in how_required,
           f"desc={how_desc}, required={how_required}")
+    check("J2b how.description 划界排除邀约/约会事件",
+          "邀约/约会事件" in how_desc and "不在本工具范围" in how_desc,
+          how_desc)
     # J3 query 参数：预设码/队伍码现在是合法自然语言入口（无 presets 参数——码查询
     # 与攻略查询共用同一条 query，由内容词区分意图）；"兜底归一"旧宣称仍清除
     check("J3 how.query 清除旧契约宣称（兜底归一）+ 无 presets/question 参数",
@@ -4307,6 +4310,9 @@ async def section_declaration(runtime: FakeRuntime) -> None:
                         "不要与 reply 同批调用", "原样写入 reply 的 chat_anlyze", "被动回复器")
           ),
           what_desc[:120])
+    check("W0d2 what 描述约会选问法不调用查询工具",
+          all(w in what_desc for w in ("约会事件", "不调用查询工具", "约会选项已经可以直接看到选什么")),
+          what_desc[:200])
     check("W0e how 描述明示单轮互斥与重叠优先 how",
           "严禁同一轮同时调用" in how_desc and "优先只调用本工具" in how_desc,
           how_desc[:120])
@@ -4327,8 +4333,8 @@ async def section_declaration(runtime: FakeRuntime) -> None:
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
-    check("W0k manifest 版本 1.6.0 且声明组件热切换与嵌入两项能力",
-          manifest.get("version") == "1.6.0"
+    check("W0k manifest 版本 1.6.1 且声明组件热切换与嵌入两项能力",
+          manifest.get("version") == "1.6.1"
           and {"component.enable", "component.disable", "llm.embed"} <= caps,
           f"version={manifest.get('version')} caps={sorted(caps)}")
     check("W0l 兼容范围收敛（host 1.4.4–1.4.99 / sdk 2.23.0–2.23.99）",
