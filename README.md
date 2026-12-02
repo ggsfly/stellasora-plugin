@@ -58,7 +58,7 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 
 ### 宿主要求与依赖
 
-- 兼容范围以 `_manifest.json` 为准：MaiBot host **1.4.8–1.4.99**、SDK **2.23.0–2.23.99**。
+- 兼容范围以 `_manifest.json` 为准：MaiBot host **1.4.4–1.4.99**、SDK **2.23.0–2.23.99**。
 - 插件直接复用宿主环境，**无需额外 `pip install`**，也不随包携带 `requirements*.txt`。各包的用途与缺失时的表现：
 
   | 包 | 用途 | 缺失时 |
@@ -143,6 +143,7 @@ permission = ["qq:你的QQ号"]  # /st_update、/st_status 仅操作员可触发
 两种模式都不发图、不附队伍码。纯感叹不发送，拒答或引导不一定带出处。
 
 - **不处理实时排名**：问「前 100 名」「多少分才能进榜」属于榜单工具的范围；WHAT 识别到这类查榜请求时只给出使用榜单入口的引导，不猜测名次或分数，也不代为查询。
+- **不报具体养成消耗**：具体材料及数量不入库，泛问材料只引导用户查看 GameKee 总表；HOW 也只查攻略图与队伍码，不查具体养成消耗。
 - **检索模式与降级**：状态头标明 `structured`（确定性直查）、混合检索或词面检索；向量被关闭或不可用时，回复明确标出仅词面检索及原因。
 - 未建库 / 建库中 / 库损坏 / v1 代待重建（schema 升级）分别给出对应短句，绝不冒充「未收录」；
 - 纯感叹、抱怨（如「翠煌之刃太难打了吧~」）直接返回 `no_request`，零开库、零发送；
@@ -166,7 +167,7 @@ permission = ["qq:你的QQ号"]  # /st_update、/st_status 仅操作员可触发
 
 **礼物喜好**：直接答具体礼物名（不答类别），默契点数照道具说明。例如「送乙叶奢豪风枪加多少默契？」→「奢豪风枪能增加 2000 点默契」；也可问「乙叶喜欢什么礼物」「欢心爱烛适合送谁」。
 
-**建库**：开启 `[what] enabled` 后仍需操作员 `/st_update` 建库，现在会同时抓上述两源；按修订复用、整批校验通过才发布，失败保留旧库。离线重建可用 `python -B tools/what_offline.py build --snapshot <GameKee快照> --wiki-snapshot <xtlrwiki快照>`。首次从旧版升级，资料库 schema v2→v3，需执行一次 `/st_update` 全量重建；重建前旧库仍可只读查询旧字段。过期邀约选项不入库。
+**建库**：开启 `[what] enabled` 后仍需操作员 `/st_update` 建库，现在会在同一轮同步两源（先完成 xtlrwiki 快照采集，再拉 GameKee；同修订不重下正文）；整批校验通过才发布，失败或取消保留上一发布库。离线重建可用 `python -B tools/what_offline.py --snapshot "<GameKee快照>" --wiki-snapshot "<xtlrwiki快照>" --build-dir "<新目录>" build`（全局选项须写在 `build` 之前）；省略 `--wiki-snapshot` 只建 GameKee 单源库，`--build-dir` 下已有正式库时不覆盖、请换新目录重建。首次从旧版升级，资料库 schema v2→v3，需执行一次 `/st_update` 全量重建；重建前旧库仍可只读查询旧字段。过期邀约选项不入库。
 
 ## 榜单指令参数
 
@@ -227,7 +228,8 @@ permission = ["qq:你的QQ号"]  # /st_update、/st_status 仅操作员可触发
 |---|---|
 | `<MaiBot>/data/plugins/ggsfly.stellasora-plugin/gamekee/` | state.json（探查时间戳）+ index.json（索引快照） |
 | `<MaiBot>/data/plugins/ggsfly.stellasora-plugin/leaderboard/` | 榜单瘦身缓存（meta/season/{sid}_top.json） |
-| `<MaiBot>/data/plugins/ggsfly.stellasora-plugin/what/` | 资料库：`current.json` 指针 + 已发布代 `kb-*.sqlite3`（及可选的向量索引 `kb-*.faiss`）+ `staging/`；从旧版升级后才会出现 `current.v1.bak.json`（内部迁移备份，不代表可回退并在线查询 v1，v1 库仍需 `/st_update` 重建） |
+| `<MaiBot>/data/plugins/ggsfly.stellasora-plugin/what/` | 发布库（查询只读这里）：`current.json` 指针 + 已发布代 `kb-*.sqlite3`（及可选的向量索引 `kb-*.faiss`）+ `staging/`；从旧版升级后才会出现 `current.v1.bak.json`（内部迁移备份，不代表可回退并在线查询 v1，v1 库仍需 `/st_update` 重建） |
+| `<MaiBot>/data/plugins/ggsfly.stellasora-plugin/what/wiki-snapshot/` | xtlrwiki 采集快照（三族 `manifest.json` + 逐页正文与修订）：`/st_update` 只按修订更新这里，再以它整批建库，不直接改写已发布库 |
 | `<MaiBot>/data/plugins/ggsfly.stellasora-plugin/what/embed_cache.sqlite3` | 向量缓存（5 元指纹：task_name/model_name/dim/embed_epoch/preprocess_version），换模型不会误用旧向量 |
 | `<MaiBot>/temp/plugins/ggsfly.stellasora-plugin/cache/gamekee_images/` | GameKee 攻略图缓存（SHA-256 文件名，7 天/128MiB 回收） |
 | `<MaiBot>/temp/plugins/ggsfly.stellasora-plugin/cache/bili_guides/` | 猫猫球攻略图缓存（`<opus_id>/*.webp` + meta.json；**无 TTL/无淘汰**，卸载不清理） |

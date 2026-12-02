@@ -1,8 +1,8 @@
 """星塔旅人（Stella Sora）攻略与排行榜插件
 
-GameKee 中文源（一图流攻略原图直发）+ ssleaderboard 排行榜图片化：
+攻略源 GameKee（一图流攻略原图直发）/ 猫猫球（B站），资料查询为 GameKee + xtlrwiki 双源，榜单经 ssleaderboard 图片化：
   - stellasora_how  Tool  一图流攻略查询（六属性 24 角色小节，合并转发）
-  - stellasora_what Tool  GameKee 客观资料查询（默认关闭，回复器整理或原文合并转发）
+  - stellasora_what Tool  客观资料查询（GameKee + xtlrwiki 双源，按事实来源标注出处；默认关闭，回复器整理或原文合并转发）
   - stellasora_leaderboard Tool 自然语言查榜（当期整榜直发，可指定区服）
   - /st_bb・/st_fe   Command  当期整榜图片（国服默认，可加区服参数如 `/st_bb 日服`）
   - /st_update      Command  强刷两榜 + 探查攻略源（操作员；what 开启时另起一路建库）
@@ -1328,7 +1328,8 @@ class StellaSoraPlugin(MaiBotPlugin):
         description="查询星塔旅人一图流攻略：返回角色或属性的开局/配队/纹章/秘纹攻略图"
                     "（GameKee 攻略组或 B站@铃儿的猫猫球，按配置的攻略来源选取）。"
                     "'XX攻略/XX怎么玩/风队怎么玩'调用本工具。"
-                    "角色客观资料（属性/技能/素材/邀约/约会事件）不在本工具范围。"
+                    "本工具只查攻略图和队伍码，不查具体养成消耗（材料及数量）；"
+                    "角色客观资料（属性/技能/邀约/约会事件）也不在本工具范围。"
                     "分工：仅在要角色/属性一图流攻略、配队图、队伍码或裸问「XX怎么配队」时使用；"
                     "严禁同一轮同时调用 stellasora_how 与 stellasora_what，"
                     "若一句话同时涉及攻略配队与百科资料，优先只调用本工具。",
@@ -1673,8 +1674,10 @@ class StellaSoraPlugin(MaiBotPlugin):
     @Tool(
         _WHAT_TOOL,
         description=(
-            "查询星塔旅人客观资料与百科（角色生日/声优/天赋、秘纹效果与卡池配套、"
-            "国服卡池与兑换码、目录合集、立绘页入口、B站播放链接与攻略文字解读）；"
+            "查询星塔旅人客观资料与百科（资料源 GameKee + xtlrwiki，按事实来源标注出处）："
+            "能力/潜能倍率、旅人与秘纹逐级面板、秘纹主位/协奏/辅位效果、"
+            "道具实体与礼物喜好，角色生日/声优/天赋、国服卡池与兑换码、"
+            "目录合集、立绘页入口、B站播放链接与攻略文字解读；"
             "不包含队伍码、不发图片。只调用一次，不要与 reply 同批调用。"
             "若结果要求转交证据引用，下一步把引用原样写入 reply 的 chat_anlyze；"
             "若 reply 不可用，把引用作为 Planner 最终正文交给被动回复器。"
@@ -2143,6 +2146,7 @@ class StellaSoraPlugin(MaiBotPlugin):
     @Command(
         "st_update",
         description="触发星塔旅人数据更新（操作员）：强刷当期两榜数据 + 探查 GameKee 攻略源更新，"
+        "`[what]` 开启时同一轮同步 xtlrwiki 与 GameKee 两源资料（先完成 xtlrwiki 快照采集），"
         "后台执行完成后报告各榜结果（1.5.0 起不再 reload 插件，数据即时生效）",
         pattern=r"^/st_update",
         permission="operator",
