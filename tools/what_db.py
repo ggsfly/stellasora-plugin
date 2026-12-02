@@ -1942,7 +1942,9 @@ def load_wiki_snapshot(root: Path) -> WikiSnapshotLoad:
         try:
             text = data.decode("utf-8")
             doc = json.loads(text)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except ValueError as exc:
+            # 只收解码/解析边界的数据异常（坏 UTF-8、坏 JSON、超 Python 整数位数上限等）；
+            # 解析器（`parse_wiki_page`）内部抛的异常照旧上抛，不在这里吞掉。
             pages.append(_wiki_unreadable_page(record, f"{type(exc).__name__}: {record.body_path}"))
             continue
         pages.append(

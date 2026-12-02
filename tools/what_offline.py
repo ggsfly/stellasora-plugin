@@ -334,12 +334,18 @@ def parse_wiki_snapshot(
             }
         )
 
-    # 4) 页级状态：任何非 ok 都是阻断项（坏 JSON/未知结构/撤页残留）
-    if facts.not_ok:
+    # 4) 页级状态：任何非 ok 都是阻断项（坏 JSON/未知结构/撤页残留）。
+    #    已归入 body_issues 的缺页/字节不符只在 wiki_page_missing 报一次，
+    #    不再重复成「解析问题」；坏 JSON/结构不合格照旧单独报 wiki_page_not_ok。
+    body_issue_keys = {(issue.ns, issue.pageid) for issue in loaded.body_issues}
+    not_ok_pages = [
+        page for page in facts.not_ok if (page.namespace, page.pageid) not in body_issue_keys
+    ]
+    if not_ok_pages:
         manifest_errors.append(
             {
                 "code": "wiki_page_not_ok",
-                "count": len(facts.not_ok),
+                "count": len(not_ok_pages),
                 "items": [
                     {
                         "ns": page.namespace,
@@ -348,7 +354,7 @@ def parse_wiki_snapshot(
                         "status": page.status,
                         "notes": [note.code for note in page.notes][:6],
                     }
-                    for page in facts.not_ok[:20]
+                    for page in not_ok_pages[:20]
                 ],
             }
         )

@@ -1111,7 +1111,7 @@ def test_wiki_bad_json_blocks_publish(tmp_path):
 
 
 def test_wiki_snapshot_single_pass_and_hash_mismatch_keeps_code(tmp_path, monkeypatch):
-    """A1: 一次刷新每页只读一遍正文；正文被改而清单没同步仍按缺页拦截。"""
+    """A1: 一次刷新每页只读一遍正文（底层 Path 读取也只读一次）；哈希不符仍按缺页拦截。"""
     upstream = FakeGameKee()
     upstream.add(3001, "优叶", nodes=TRAVELER_NODES)
     wiki = write_wiki_snapshot(tmp_path / "wiki")
@@ -1125,18 +1125,23 @@ def test_wiki_snapshot_single_pass_and_hash_mismatch_keeps_code(tmp_path, monkey
         wiki_snapshot=wiki,
     )
 
-    reads: List[int] = []
-    original_read_bytes = wiki_collect.Snapshot.read_bytes
+    pages_dir = wiki / "pages"
+    body_reads: List[Path] = []
+    original_read_bytes = Path.read_bytes
 
-    def counting_read_bytes(snapshot: Any, record: Any) -> bytes:
-        reads.append(record.pageid)
-        return original_read_bytes(snapshot, record)
+    def counting_read_bytes(path: Path) -> bytes:
+        if path.is_relative_to(pages_dir):
+            body_reads.append(path)
+        return original_read_bytes(path)
 
-    monkeypatch.setattr(wiki_collect.Snapshot, "read_bytes", counting_read_bytes)
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
     good = library.refresh()
     assert good.status == what_library.STATUS_PUBLISHED
-    # 三页各读一次：预扫与解析不再各读一遍（旧路径这里是 6 次）
-    assert reads == [5001, 5002, 5003]
+    # 快照正文的底层读取每页一次：旧实现（预扫 + 解析各读一遍）是 6 次
+    assert len(body_reads) == 3
+    assert {path.name for path in body_reads} == {
+        path.name for path in pages_dir.rglob("*.json")
+    }
 
     # 正文被改动而清单没跟上（字节/哈希不符）：仍是缺页错误码，不降级成坏 JSON
     victim = next((wiki / "pages" / "ns3002").glob("*.json"))
@@ -1145,6 +1150,58 @@ def test_wiki_snapshot_single_pass_and_hash_mismatch_keeps_code(tmp_path, monkey
     assert report.status == what_library.STATUS_FAILED
     assert report.error_code == "wiki_page_missing"
     assert pointer_of(root)["generation"] == good.generation
+
+
+def test_wiki_mixed_missing_page_and_bad_json_keep_priority(tmp_path):
+    """缺文件 + 超限整数 JSON 混合：缺页仍是首要错误码，旧指针不动。
+
+    超限整数在 JSON 解码边界抛 ValueError（既不是 JSONDecodeError，也不是正文读取失败）：
+    它只能记成该页自己的坏页状态，不能让整轮提前失败成 wiki_snapshot_invalid。
+    """
+    upstream = FakeGameKee()
+    upstream.add(3001, "优叶", nodes=TRAVELER_NODES)
+    wiki = write_wiki_snapshot(tmp_path / "wiki")
+    root = tmp_path / "data"
+    library = what_library.WhatLibrary(
+        root,
+        fetch=upstream.fetch,
+        clock=Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki,
+    )
+    good = library.refresh()
+    assert good.status == what_library.STATUS_PUBLISHED
+
+    missing = next((wiki / "pages" / "ns3002").glob("*.json"))
+    missing.unlink()
+    huge = next((wiki / "pages" / "ns3004").glob("*.json"))
+    raw = ('{"huge": ' + "9" * 5000 + "}").encode("utf-8")
+    huge.write_bytes(raw)
+    manifest = json.loads((wiki / "manifest.json").read_text(encoding="utf-8"))
+    for item in manifest["pages"]:
+        if item["ns"] == what_parse.WIKI_NS_ITEM:
+            item["body_sha256"] = hashlib.sha256(raw).hexdigest()
+            item["body_bytes"] = len(raw)
+    (wiki / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+    report = library.refresh()
+    assert report.status == what_library.STATUS_FAILED
+    assert report.error_code == "wiki_page_missing"
+    assert pointer_of(root)["generation"] == good.generation
+
+    # 离线报告同口径：缺页只报一次，坏页（超限整数）单独进 wiki_page_not_ok
+    _pages, wiki_report = what_offline.parse_wiki_snapshot(wiki)
+    assert wiki_report["blocking"] is True
+    codes = [err["code"] for err in wiki_report["manifest_errors"]]
+    assert "wiki_page_missing" in codes
+    not_ok = next(
+        err for err in wiki_report["manifest_errors"] if err["code"] == "wiki_page_not_ok"
+    )
+    assert not_ok["count"] == 1
+    assert [item["pageid"] for item in not_ok["items"]] == [5002]
 
 
 def test_identity_conflict_blocks_publish(tmp_path):

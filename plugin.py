@@ -2403,7 +2403,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             if acquired:
                 library.release_write_lease()
 
-    def _what_acquire_lease_sync(self) -> Tuple[Any, bool]:
+    def _what_acquire_lease_sync(self) -> Tuple["what_library.WhatLibrary", bool]:
         """构造资料库并取写租约：整段在租约 worker 线程里执行。
 
         `WhatLibrary` 构造会同步探测快照清单（`manifest.is_file()`）；把它和
