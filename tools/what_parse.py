@@ -1902,79 +1902,15 @@ def _parse_sigil_effect_block(
 
             has_more_info = "moreInfo" in entry and entry.get("moreInfo") is not None
             if not has_more_info:
-                # 仅对「未带 moreInfo 且为纯 desc 文本」的历史/最小夹具做受控边界处理；
-                # 若 desc 含有分档/激活条件特征或两者全空，则必须报错，不静默降级。
-                if not desc:
-                    raise SigilParseError(
-                        what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
-                        cid,
-                        default_axis,
-                        raw_key or None,
-                        None,
-                        epath,
-                        "skillList 条目既无 moreInfo 也无 desc",
-                    )
-                if _SIGIL_COND_TEXT_HINT_RE.search(desc) or any(
-                    _SIGIL_LV_HEADER_RE.fullmatch(line.strip()) for line in desc.splitlines()
-                ):
-                    raise SigilParseError(
-                        what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
-                        cid,
-                        default_axis,
-                        raw_key or None,
-                        None,
-                        epath,
-                        "条目缺少 moreInfo 但 desc 含分档或激活条件特征",
-                    )
-                effect_key = raw_key or slot_key
-                if not raw_key:
-                    ctx.note(
-                        "sigil_slot_key_fallback",
-                        epath,
-                        f"skillList[{si}] 缺上游 key，使用仅对当前版本稳定的页内槽位键 {effect_key!r}",
-                    )
-                seen_keys = ctx.sigil_keys_by_axis.setdefault(default_axis, set())
-                if effect_key in seen_keys:
-                    raise SigilParseError(
-                        what_sigil_contract.SIGIL_ERR_DUPLICATE_KEY,
-                        cid,
-                        default_axis,
-                        effect_key,
-                        None,
-                        epath,
-                        f"同页同轴 ({default_axis}) 下存在重复 effect_key={effect_key!r}",
-                    )
-                seen_keys.add(effect_key)
-                axis_ordinal = ctx.sigil_axis_ordinals.get(default_axis, 0) + 1
-                ctx.sigil_axis_ordinals[default_axis] = axis_ordinal
-                ctx.note(
-                    "sigil_more_info_absent",
-                    epath,
-                    f"{block_title} 条目缺 moreInfo，按受控边界保留 desc",
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+                    cid,
+                    default_axis,
+                    raw_key or None,
+                    None,
+                    _ptr(epath, "moreInfo") if "moreInfo" in entry else epath,
+                    f"{block_title} 条目缺少 moreInfo 分档",
                 )
-                ctx.add_fact(
-                    what_sigil_contract.AXIS_TO_FIELD_KEY[default_axis],
-                    desc,
-                    _ptr(epath, "desc"),
-                    extra={
-                        "axis": default_axis,
-                        "effect_key": effect_key,
-                        "effect_name": name,
-                        "block_title": block_title,
-                        "tab": group,
-                        "slot_index": si + 1,
-                    },
-                    ordinal_override=axis_ordinal,
-                )
-                for sub in ("name", "desc"):
-                    holder = entry.get(sub)
-                    if isinstance(holder, dict):
-                        for pi, para in enumerate(editor_paragraphs(holder)):
-                            _walk_nodes(
-                                para, _ptr(_ptr(_ptr(epath, sub), "data"), pi), ctx,
-                                field_key=sub, side=None, entry_name=name or None,
-                            )
-                continue
 
             more_holder = entry.get("moreInfo")
             if not isinstance(more_holder, dict) or not isinstance(more_holder.get("data"), list):
@@ -2157,7 +2093,7 @@ def _block_skill(bdata: Dict[str, Any], bpath: str, ctx: _Ctx) -> None:
     if (
         not ctx.nested_depth
         and block_title in ("主位效果", "辅位效果")
-        and (ctx.art.entity_kind == "sigil" or ctx.art.category is None)
+        and (ctx.art.entity_kind == "sigil" or ctx.art.category == "秘纹")
     ):
         _parse_sigil_effect_block(bdata, bpath, ctx, block_title=block_title)
         return

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from unittest import mock
 import asyncio
 import copy
@@ -46,13 +46,20 @@ import email.utils
 import hashlib
 import json
 import math
-import pytest
+import inspect
 import sqlite3
+import statistics
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
+
+import faiss
+import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -65,6 +72,7 @@ import what_offline  # noqa: E402
 import what_parse  # noqa: E402
 import what_query  # noqa: E402
 import what_rag  # noqa: E402
+import what_replay_161  # noqa: E402
 import what_sigil_contract  # noqa: E402
 import what_source_policy  # noqa: E402
 import what_wiki_collect as collect  # noqa: E402
@@ -135,20 +143,44 @@ def fight_info(levels: Sequence[Sequence[Any]]) -> Dict[str, Any]:
     )
 
 
-def skill_info(title: str, entries: Sequence[Sequence[Any]]) -> Dict[str, Any]:
+def skill_info(
+    title: str,
+    entries: Sequence[Sequence[Any]],
+    *,
+    more_levels: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    skill_list: List[Dict[str, Any]] = []
+    for item in entries:
+        name, desc = item[0], item[1]
+        more_paras_raw = item[2] if len(item) > 2 else None
+        obj: Dict[str, Any] = {
+            "name": simple_editor(name) if name else {"type": "simpleEditor", "data": []},
+            "desc": simple_editor(desc),
+        }
+        if more_paras_raw is not None:
+            obj["moreInfo"] = {
+                "type": "simpleEditor",
+                "data": [rich_paragraph({"text": line}) for line in more_paras_raw],
+            }
+        elif more_levels is not None:
+            lines: List[str] = []
+            for idx, lv in enumerate(more_levels):
+                if idx > 0:
+                    lines.append("")
+                lines.append(f"Lv{lv}")
+                lines.append(desc if idx == 0 else desc.replace("水系", "全属性"))
+            obj["moreInfo"] = {
+                "type": "simpleEditor",
+                "data": [rich_paragraph({"text": line}) for line in lines],
+            }
+        skill_list.append(obj)
     return illustrated(
         "skill-info",
         {
             "title": title,
             "isShowTabs": False,
             "tabs": [],
-            "skillList": [
-                {
-                    "name": simple_editor(name) if name else {"type": "simpleEditor", "data": []},
-                    "desc": simple_editor(desc),
-                }
-                for name, desc in entries
-            ],
+            "skillList": skill_list,
         },
     )
 
@@ -158,8 +190,16 @@ TRAVELER_NODES = [
     fight_info([(1, 100, 700), ("90", 7484, 51179)]),
 ]
 SIGIL_NODES = [
-    skill_info("主位效果", [("梦幻泡影", "全队水系伤害提升6%。")]),
-    skill_info("辅位效果", [("", "进入星塔时，获得水之音3个。")]),
+    skill_info(
+        "主位效果",
+        [("梦幻泡影", "全队水系伤害提升6%。")],
+        more_levels=range(1, 7),
+    ),
+    skill_info(
+        "辅位效果",
+        [("", "进入星塔时，获得水之音3个。")],
+        more_levels=range(0, 9),
+    ),
 ]
 MEDIA_ONLY_NODES = [rich_paragraph(image_node("//cdnimg-v2.gamekee.com/a.png"))]
 AMBAR_NODES = [profile_block([("生日", "7月7日")])]
@@ -4186,8 +4226,16 @@ class QueryTests(unittest.TestCase):
                         "audio-info",
                         {"title": "基本信息", "tabs": [], "list": []},
                     ),
-                    skill_info("主位效果", [("梦幻泡影", "全队水系伤害提升6%。")]),
-                    skill_info("辅位效果", [("", "进入星塔时，获得水之音3个，每个提升0.3%水系伤害。")]),
+                    skill_info(
+                        "主位效果",
+                        [("梦幻泡影", "全队水系伤害提升6%。")],
+                        more_levels=range(1, 7),
+                    ),
+                    skill_info(
+                        "辅位效果",
+                        [("", "进入星塔时，获得水之音3个，每个提升0.3%水系伤害。")],
+                        more_levels=range(0, 9),
+                    ),
                 ],
                 title="泡沫",
             ),
@@ -4196,7 +4244,13 @@ class QueryTests(unittest.TestCase):
         sigil_b = what_parse.parse_raw_dir_entry(
             detail_payload(
                 1003,
-                [skill_info("辅位效果", [("", "进入星塔时，获得水之音3个，每个提升0.3%水系伤害。")])],
+                [
+                    skill_info(
+                        "辅位效果",
+                        [("", "进入星塔时，获得水之音3个，每个提升0.3%水系伤害。")],
+                        more_levels=range(0, 9),
+                    )
+                ],
                 title="浪花",
             ),
             tree_path="/秘纹图鉴/秘纹图鉴/浪花",
@@ -5745,6 +5799,7 @@ class StructuredFormattingAndGuardTests(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         try:
             what_db.create_schema(conn)
+            conn.execute("PRAGMA user_version = 2")
             conn.executemany(
                 "INSERT INTO article(content_id,title,title_alt,availability,source_url,doc_role,entity_kind,entity_name,entity_name_src,raw_sha256) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -9553,6 +9608,10645 @@ def test_wiki_integration_operator_update_wiki_collect_failure_keeps_old_generat
     with library.open_current() as (conn, generation):
         assert generation.name == good.generation
         assert conn.execute("SELECT COUNT(*) FROM article").fetchone()[0] >= 1
+
+
+# ---------------------------------------------------------------- 1.6.1 parser coverage
+
+
+_SNAPSHOT_DIR = ROOT / ".zcode" / "what-research" / "20261125-full"
+_SNAPSHOT_MANIFEST = _SNAPSHOT_DIR / "manifest.json"
+
+
+# ---------------------------------------------------------------- 测试夹具构造器
+
+
+def _para(
+    text: str = "",
+    *,
+    bold: bool = False,
+    color: Optional[str] = None,
+    inline_image: Optional[str] = None,
+) -> Dict[str, Any]:
+    children: List[Dict[str, Any]] = []
+    if inline_image is not None:
+        children.append({"text": ""})
+        children.append(
+            {
+                "type": "image",
+                "src": inline_image,
+                "href": "",
+                "alt": "",
+                "children": [{"text": ""}],
+            }
+        )
+    leaf: Dict[str, Any] = {"text": text}
+    if bold:
+        leaf["bold"] = True
+    if color:
+        leaf["color"] = color
+    children.append(leaf)
+    return {"type": "paragraph", "children": children}
+
+
+def _editor(paras: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    return {"type": "simpleEditor", "data": list(paras)}
+
+
+def _skill_entry(
+    *,
+    name: str,
+    desc_paras: Sequence[Dict[str, Any]],
+    more_paras: Optional[Sequence[Dict[str, Any]]] = None,
+    key: Optional[str] = None,
+    include_more_key: bool = True,
+    icon: Optional[str] = None,
+) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "name": _editor([_para(name)]) if name else {"type": "simpleEditor", "data": []},
+        "desc": _editor(desc_paras),
+    }
+    if key is not None:
+        entry["key"] = key
+    if icon is not None:
+        entry["icon"] = icon
+    if include_more_key:
+        entry["moreInfo"] = _editor(more_paras or [])
+    return entry
+
+
+def _skill_block(title: str, entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "skill-info",
+                "data": {
+                    "title": title,
+                    "isShowTabs": False,
+                    "tabs": [],
+                    "skillList": list(entries),
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _fight_block(levels: Sequence[Tuple[Any, int, int]]) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "fight-info",
+                "data": {
+                    "title": "属性",
+                    "levelList": [
+                        {
+                            "level": lv,
+                            "levelInfoList": [
+                                {"title": _editor([_para("攻击")]), "content": _editor([_para(str(atk))])},
+                                {"title": _editor([_para("生命")]), "content": _editor([_para(str(hp))])},
+                            ],
+                        }
+                        for lv, atk, hp in levels
+                    ],
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _tab_block(url: str) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "tab-info",
+                "data": {
+                    "title": "",
+                    "tabList": [{"title": "秘纹立绘", "type": "image", "content": [url]}],
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _build_leveled_paras(
+    tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
+    *,
+    lv_prefix: str = "Lv",
+    with_blank_between: bool = True,
+) -> List[Dict[str, Any]]:
+    paras: List[Dict[str, Any]] = []
+    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
+        if idx > 0 and with_blank_between:
+            paras.append(_para(""))
+        paras.append(_para(f"{lv_prefix}{lv}", bold=True))
+        for line in body_lines:
+            paras.append(_para(line))
+        if cond_lines:
+            paras.append(_para("激活条件：", bold=True))
+            for ctext, cimg in cond_lines:
+                paras.append(_para(ctext, inline_image=cimg))
+    return paras
+
+
+def _sigil_detail(
+    cid: int,
+    title: str,
+    blocks: Sequence[Dict[str, Any]],
+    *,
+    code: int = 0,
+) -> Dict[str, Any]:
+    return {
+        "code": code,
+        "msg": "成功",
+        "data": {
+            "id": cid,
+            "content_id": cid,
+            "type": 4,
+            "title": title,
+            "image_num": 1,
+            "word_count": 200,
+            "updated_at": 1795000000,
+            "content_json": json.dumps(list(blocks), ensure_ascii=False),
+        },
+    }
+
+
+def _make_713854_fixture() -> Dict[str, Any]:
+    """冻结真实形状夹具：713854《浮光掠影》（主位1-6 + 两协奏1-5 + 辅位0-8 + 面板10档）。"""
+    main_tiers = [
+        (
+            lv,
+            [
+                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
+                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
+                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
+            ],
+            [],
+        )
+        for lv in range(1, 7)
+    ]
+    sec1_tiers = [
+        (
+            lv,
+            [
+                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
+                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
+            ],
+            [
+                (f"强攻之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_atk.png"),
+                (f"水之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_water.png"),
+            ],
+        )
+        for lv in range(1, 6)
+    ]
+    sec2_tiers = [
+        (
+            lv,
+            [
+                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
+                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
+            ],
+            [
+                (f"强攻之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_atk.png"),
+                (f"幸运之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_luck.png"),
+                (f"水之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_water.png"),
+            ],
+        )
+        for lv in range(1, 6)
+    ]
+    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
+    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
+    sub1_tiers = [
+        (lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], [])
+        for lv in range(9)
+    ]
+    sub2_tiers = [
+        (lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], [])
+        for lv in range(9)
+    ]
+    panel_levels = [(1, 134, 1500), *((lv, 134 + lv * 9, 1500 + lv * 100) for lv in range(10, 90, 10)), (90, 981, 11730)]
+    return _sigil_detail(
+        713854,
+        "浮光掠影",
+        [
+            _tab_block("//cdnimg-v2.gamekee.com/713854_art.png"),
+            _fight_block(panel_levels),
+            _skill_block(
+                "主位效果",
+                [
+                    _skill_entry(
+                        name="浮光掠影",
+                        key="0.834439955ea7",
+                        desc_paras=[_para(main_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(main_tiers),
+                    ),
+                    _skill_entry(
+                        name="碧海回音",
+                        key="0.5bb50e40757df8",
+                        desc_paras=[_para(sec1_tiers[0][1][0]), _para("激活条件："), _para("强攻之音 ≥Lv.10")],
+                        more_paras=_build_leveled_paras(sec1_tiers),
+                    ),
+                    _skill_entry(
+                        name="白沙映日",
+                        key="0.ca77d61165d8f",
+                        desc_paras=[_para(sec2_tiers[0][1][0]), _para("激活条件："), _para("水之音 ≥Lv.15")],
+                        more_paras=_build_leveled_paras(sec2_tiers),
+                    ),
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    # 与主位共用同一 key '0.834439955ea7'：跨轴不报错
+                    _skill_entry(
+                        name="幸运之音",
+                        key="0.834439955ea7",
+                        desc_paras=[_para(sub1_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sub1_tiers),
+                    ),
+                    _skill_entry(
+                        name="水之音",
+                        key="0.61b99323c81a5",
+                        desc_paras=[_para(sub2_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sub2_tiers),
+                    ),
+                ],
+            ),
+            _skill_block(
+                "秘纹故事",
+                [_skill_entry(name="技能名称", desc_paras=[_para("这是属于艾蕾的特别秘纹故事~")], include_more_key=False)],
+            ),
+        ],
+    )
+
+
+def _std_main_entry(key: str = "k_main", name: str = "主位示例", *, lv_prefix: str = "Lv") -> Dict[str, Any]:
+    tiers = [(lv, [f"全队伤害提升{lv * 5}%。"], []) for lv in range(1, 7)]
+    return _skill_entry(
+        name=name,
+        key=key,
+        desc_paras=[_para(tiers[0][1][0])],
+        more_paras=_build_leveled_paras(tiers, lv_prefix=lv_prefix),
+    )
+
+
+def _std_sec_entry(
+    key: str = "k_sec",
+    name: str = "协奏示例",
+    *,
+    op: str = "≥",
+    lv_prefix: str = "Lv",
+) -> Dict[str, Any]:
+    tiers = [
+        (lv, [f"暴击伤害提升{lv * 4}%。"], [(f"水之音 {op}Lv.{10 * lv}", "//cdn/note.png")])
+        for lv in range(1, 6)
+    ]
+    return _skill_entry(
+        name=name,
+        key=key,
+        desc_paras=[_para(tiers[0][1][0]), _para("激活条件："), _para(f"水之音 {op}Lv.10")],
+        more_paras=_build_leveled_paras(tiers, lv_prefix=lv_prefix),
+    )
+
+
+def _std_sub_entry(
+    key: str = "k_sub",
+    name: str = "水之音",
+    *,
+    lv_prefix: str = "Lv",
+) -> Dict[str, Any]:
+    tiers = [
+        (lv, [f"进入星塔时，获得水之音{lv + 2}个，每个提升0.3%水系伤害。"], [])
+        for lv in range(9)
+    ]
+    return _skill_entry(
+        name=name,
+        key=key,
+        desc_paras=[_para(tiers[0][1][0])],
+        more_paras=_build_leveled_paras(tiers, lv_prefix=lv_prefix),
+    )
+
+
+# ---------------------------------------------------------------- C1 契约单测
+
+
+class TestSigilContract:
+    def test_axes_and_field_mapping_frozen(self) -> None:
+        assert what_sigil_contract.SIGIL_AXES == (
+            what_sigil_contract.AXIS_MAIN_EFFECT,
+            what_sigil_contract.AXIS_SECONDARY_EFFECT,
+            what_sigil_contract.AXIS_SUB_EFFECT,
+        )
+        assert what_sigil_contract.AXIS_TO_FIELD_KEY == {
+            "main_effect": "sigil.main_effect",
+            "secondary_effect": "sigil.secondary_effect",
+            "sub_effect": "sigil.sub_effect",
+        }
+        assert what_sigil_contract.FIELD_KEY_TO_AXIS["sigil.main_effect"] == "main_effect"
+        assert what_sigil_contract.FIELD_KEY_TO_AXIS["sigil.secondary_effect"] == "secondary_effect"
+        assert what_sigil_contract.FIELD_KEY_TO_AXIS["sigil.sub_effect"] == "sub_effect"
+        assert what_sigil_contract.EXPECTED_LEVELS_BY_AXIS == {
+            "main_effect": (1, 2, 3, 4, 5, 6),
+            "secondary_effect": (1, 2, 3, 4, 5),
+            "sub_effect": (0, 1, 2, 3, 4, 5, 6, 7, 8),
+        }
+        assert len(what_sigil_contract.CANONICAL_NOTE_SET) == 13
+
+    def test_qualifier_roundtrip_and_escaping(self) -> None:
+        for key, lv in [
+            ("0.834439955ea7", 1),
+            ("slot_1", 0),
+            ("a:b;c/d%e 空白", 6),
+            ("主位:协奏;中文键", 5),
+        ]:
+            q = what_sigil_contract.make_sigil_qualifier(key, lv)
+            assert q.count(";") == 1
+            assert q.count(":") == 2
+            eff_part, lvl_part = q.split(";")
+            assert ";" not in eff_part[len("effect:") :]
+            assert ":" not in eff_part[len("effect:") :]
+            assert lvl_part == f"level:{lv}"
+            assert what_sigil_contract.parse_sigil_qualifier(q) == (key, lv)
+
+    @pytest.mark.parametrize(
+        "bad_q",
+        [
+            "",
+            "effect:abc",
+            "effect:abc;level:1;extra:2",
+            "name:abc;level:1",
+            "effect:abc;lv:1",
+            "effect:;level:1",
+            "effect:a:b;level:1",
+            "effect:a%ZZ;level:1",
+            "effect:a%2;level:1",
+            "effect:abc;level:-1",
+            "effect:abc;level:1.5",
+            "effect:abc;level:一",
+            "effect:abc;level:",
+        ],
+    )
+    def test_qualifier_parse_rejects_malformed(self, bad_q: str) -> None:
+        with pytest.raises(ValueError):
+            what_sigil_contract.parse_sigil_qualifier(bad_q)
+
+    def test_sigil_parse_error_contract(self) -> None:
+        err = what_sigil_contract.SigilParseError(
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+            713854,
+            what_sigil_contract.AXIS_SECONDARY_EFFECT,
+            "k1",
+            2,
+            "/3/data/0/data/skillList/1/moreInfo/data/9",
+            "条件格式异常",
+        )
+        assert err.code == "sigil_condition_invalid"
+        assert err.cid == 713854
+        assert err.axis == "secondary_effect"
+        assert err.effect_key == "k1"
+        assert err.level == 2
+        assert err.path == "/3/data/0/data/skillList/1/moreInfo/data/9"
+        assert err.to_dict()["detail"] == "条件格式异常"
+
+        with pytest.raises(ValueError):
+            what_sigil_contract.SigilParseError("unknown_code", 1, None, None, None, "/", "bad")
+
+
+# ---------------------------------------------------------------- 冻结正例夹具测试
+
+
+class TestSigilParsePositiveFixtures:
+    def test_713854_full_shape_and_cross_axis_same_key(self) -> None:
+        payload = _make_713854_fixture()
+        doc = json.loads(payload["data"]["content_json"])
+        art = what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/浮光掠影")
+
+        assert art.status == what_parse.STATUS_OK
+        assert art.entity_kind == "sigil"
+        assert art.category == "秘纹"
+        assert art.levels == [1, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+        assert any(m.role == what_parse.ROLE_ART for m in art.media)
+        assert any(f.field_key == "sigil.story" for f in art.facts)
+
+        mains = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_MAIN_EFFECT]
+        secs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT]
+        subs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SUB_EFFECT]
+
+        assert len(mains) == 6
+        assert len(secs) == 10
+        assert len(subs) == 18
+
+        # 已成功解析分档的条目不写重复无档 desc fact
+        for f in mains + secs + subs:
+            assert what_sigil_contract.parse_sigil_qualifier(f.qualifier) == (f.extra["effect_key"], f.extra["level"])
+            hit, _ = what_parse.resolve_pointer(doc, f.source_path)
+            assert hit is True
+            for ptr in f.extra["effect_pointers"]:
+                ok_ptr, _ = what_parse.resolve_pointer(doc, ptr)
+                assert ok_ptr is True
+            for cond in f.extra["conditions"]:
+                ok_c, _ = what_parse.resolve_pointer(doc, cond["source_pointer"])
+                assert ok_c is True
+                assert cond["op"] in (">=", ">")
+                assert isinstance(cond["min_level"], int)
+                assert cond["note_name"] in what_sigil_contract.CANONICAL_NOTE_SET
+
+        # 主位 Lv6 值
+        lv6 = [f for f in mains if f.extra["level"] == 6][0]
+        assert "40%" in lv6.value_text and "30%" in lv6.value_text
+        assert lv6.ordinal == 1
+
+        # 两条协奏 ordinal 分别为 1, 2
+        sec1 = [f for f in secs if f.extra["effect_name"] == "碧海回音"]
+        sec2 = [f for f in secs if f.extra["effect_name"] == "白沙映日"]
+        assert [f.extra["level"] for f in sec1] == [1, 2, 3, 4, 5]
+        assert [f.extra["level"] for f in sec2] == [1, 2, 3, 4, 5]
+        assert {f.ordinal for f in sec1} == {1}
+        assert {f.ordinal for f in sec2} == {2}
+        assert len(sec1[1].extra["conditions"]) == 2
+        assert sec1[1].extra["conditions"][0]["min_level"] == 25
+        assert len(sec2[4].extra["conditions"]) == 3
+        assert sec2[4].extra["conditions"][2]["min_level"] == 75
+
+        # 辅位 0..8 枚数与单枚结构化字段
+        luck = [f for f in subs if f.extra["note_name"] == "幸运之音"]
+        water = [f for f in subs if f.extra["note_name"] == "水之音"]
+        assert [f.extra["level"] for f in luck] == list(range(9))
+        assert [f.extra["level"] for f in water] == list(range(9))
+        assert luck[0].extra["note_count"] == 2
+        assert luck[8].extra["note_count"] == 4
+        assert water[0].extra["note_count"] == 4
+        assert water[8].extra["note_count"] == 10
+        assert water[8].extra["per_note_value"] == 0.3
+        assert water[8].extra["per_note_unit"] == "%"
+        assert water[8].extra["per_note_stat"] == "水系伤害"
+
+    @pytest.mark.parametrize("cid,title", [(729250, "帐幕下的酣梦"), (713190, "繁花幻梦")])
+    def test_729250_and_713190_shape(self, cid: int, title: str) -> None:
+        payload = _sigil_detail(
+            cid,
+            title,
+            [
+                _fight_block([(1, 100, 1000), (90, 981, 11730)]),
+                _skill_block(
+                    "主位效果",
+                    [
+                        _std_main_entry("0.834439955ea7", title),
+                        _std_sec_entry("0.5bb50e40757df8", "协奏一"),
+                        _std_sec_entry("0.ca77d61165d8f", "协奏二"),
+                    ],
+                ),
+                _skill_block(
+                    "辅位效果",
+                    [
+                        _std_sub_entry("0.834439955ea7", "水之音"),
+                        _std_sub_entry("0.61b99323c81a5", "幸运之音"),
+                    ],
+                ),
+            ],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path=f"/秘纹图鉴/秘纹图鉴/{title}")
+        assert art.status == what_parse.STATUS_OK
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_MAIN_EFFECT]) == 6
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT]) == 10
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SUB_EFFECT]) == 18
+
+    def test_710004_no_panel_is_valid(self) -> None:
+        sec_tiers = [
+            (
+                lv,
+                [f"火系角色及其仆从攻击力提升{1.8 * lv:.1f}%。"],
+                [
+                    (f"暴发之音 ≥Lv.{10 + 15 * (lv - 1)}", None),
+                    (f"技巧之音 ≥Lv.{10 + 15 * (lv - 1)}", None),
+                    (f"绝招之音 ≥Lv.{10 + 15 * (lv - 1)}", None),
+                ],
+            )
+            for lv in range(1, 6)
+        ]
+        payload = _sigil_detail(
+            710004,
+            "诅咒爱河",
+            [
+                _skill_block(
+                    "主位效果",
+                    [
+                        _std_main_entry("k_main", "提灯祝祷"),
+                        _skill_entry(
+                            name="举火",
+                            key="k_sec",
+                            desc_paras=[_para(sec_tiers[0][1][0]), _para("激活条件："), _para("暴发之音 ≥Lv.10")],
+                            more_paras=_build_leveled_paras(sec_tiers),
+                        ),
+                    ],
+                ),
+                _skill_block("辅位效果", [_std_sub_entry("k_sub1"), _std_sub_entry("k_sub2")]),
+            ],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/诅咒爱河")
+        assert art.status == what_parse.STATUS_OK
+        assert art.levels == []
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_MAIN_EFFECT]) == 6
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT]) == 5
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SUB_EFFECT]) == 18
+
+    def test_723521_two_body_paragraphs_and_723542_three_body_paragraphs(self) -> None:
+        main_3para_tiers = [
+            (
+                lv,
+                [
+                    f"第1段：获得「希望」，Lv.{lv}。",
+                    f"第2段：水系技能伤害提升{6 + lv}%。",
+                    f"第3段：印记伤害提升{15 + lv}%。",
+                ],
+                [],
+            )
+            for lv in range(1, 7)
+        ]
+        sec_2para_tiers = [
+            (
+                lv,
+                [
+                    f"协奏第1段：攻击力提升{2.4 * lv:.1f}%。",
+                    f"协奏第2段：目标受到水系技能伤害提升{2.5 * lv:.1f}%。",
+                ],
+                [(f"水之音 ≥Lv.{10 + 15 * (lv - 1)}", None), (f"技巧之音 ≥Lv.{10 + 15 * (lv - 1)}", None)],
+            )
+            for lv in range(1, 6)
+        ]
+        payload = _sigil_detail(
+            723542,
+            "美好，尽在昨日",
+            [
+                _skill_block(
+                    "主位效果",
+                    [
+                        _skill_entry(
+                            name="美好，尽在昨日",
+                            key="k_main",
+                            desc_paras=[_para(x) for x in main_3para_tiers[0][1]],
+                            more_paras=_build_leveled_paras(main_3para_tiers),
+                        ),
+                        _skill_entry(
+                            name="昨日余光",
+                            key="k_sec1",
+                            desc_paras=[_para(x) for x in sec_2para_tiers[0][1]],
+                            more_paras=_build_leveled_paras(sec_2para_tiers),
+                        ),
+                    ],
+                ),
+                _skill_block("辅位效果", [_std_sub_entry("k_sub")]),
+            ],
+        )
+        doc = json.loads(payload["data"]["content_json"])
+        art = what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/美好，尽在昨日")
+        mains = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_MAIN_EFFECT]
+        secs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT]
+
+        assert len(mains[0].extra["effect_pointers"]) == 3
+        assert mains[0].source_path == mains[0].extra["effect_pointers"][0]
+        assert mains[0].value_text == "\n".join(main_3para_tiers[0][1])
+
+        assert len(secs[0].extra["effect_pointers"]) == 2
+        assert secs[0].source_path == secs[0].extra["effect_pointers"][0]
+        assert secs[0].value_text == "\n".join(sec_2para_tiers[0][1])
+        for ptr in mains[0].extra["effect_pointers"] + secs[0].extra["effect_pointers"]:
+            ok, _ = what_parse.resolve_pointer(doc, ptr)
+            assert ok is True
+
+    def test_no_secondary_sigil_is_valid(self) -> None:
+        payload = _sigil_detail(
+            708439,
+            "泡沫",
+            [
+                _skill_block("主位效果", [_std_main_entry("k_main", "涌水泡沫")]),
+                _skill_block("辅位效果", [_std_sub_entry("k_sub", "水之音")]),
+            ],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/泡沫")
+        assert art.status == what_parse.STATUS_OK
+        assert [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT] == []
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_MAIN_EFFECT]) == 6
+        assert len([f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SUB_EFFECT]) == 9
+
+    def test_lv_dot_and_gt_operator_and_blank_paragraphs_and_inline_image(self) -> None:
+        sec_entry = _std_sec_entry("k_sec", "协奏", op=">", lv_prefix="Lv.")
+        # 在正文与条件间插入空白段
+        more = list(sec_entry["moreInfo"]["data"])
+        more.insert(2, _para("   "))
+        sec_entry["moreInfo"]["data"] = more
+
+        payload = _sigil_detail(
+            900001,
+            "兼容测试秘纹",
+            [
+                _skill_block(
+                    "主位效果",
+                    [
+                        _std_main_entry("k_main", "主位", lv_prefix="Lv. "),
+                        sec_entry,
+                    ],
+                ),
+                _skill_block("辅位效果", [_std_sub_entry("k_sub", "水之音", lv_prefix="Lv.")]),
+            ],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/兼容测试秘纹")
+        assert art.status == what_parse.STATUS_OK
+        secs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT]
+        assert secs[0].extra["conditions"][0]["op"] == ">"
+        # 内联图标媒体未丢失
+        assert any(m.url == "//cdn/note.png" for m in art.media)
+
+    def test_missing_upstream_key_uses_page_slot_fallback(self) -> None:
+        main_e = _std_main_entry(key="tmp")
+        del main_e["key"]
+        sub_e = _std_sub_entry(key="tmp")
+        del sub_e["key"]
+        payload = _sigil_detail(
+            900002,
+            "缺key秘纹",
+            [
+                _skill_block("主位效果", [main_e]),
+                _skill_block("辅位效果", [sub_e]),
+            ],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/缺key秘纹")
+        assert art.status == what_parse.STATUS_OK
+        assert any(n.code == "sigil_slot_key_fallback" for n in art.notes)
+        mains = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_MAIN_EFFECT]
+        subs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SUB_EFFECT]
+        assert mains[0].extra["effect_key"] == "slot_1"
+        assert subs[0].extra["effect_key"] == "slot_1"
+
+    def test_same_body_text_different_keys_not_deduped(self) -> None:
+        sec1 = _std_sec_entry("k_sec_1", "协奏甲")
+        sec2 = _std_sec_entry("k_sec_2", "协奏乙")
+        payload = _sigil_detail(
+            900003,
+            "同文异键",
+            [
+                _skill_block("主位效果", [_std_main_entry("k_main"), sec1, sec2]),
+                _skill_block("辅位效果", [_std_sub_entry("k_sub")]),
+            ],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/同文异键")
+        secs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT]
+        assert len(secs) == 10
+        assert {f.extra["effect_key"] for f in secs} == {"k_sec_1", "k_sec_2"}
+
+    def test_non_sigil_skill_info_untouched(self) -> None:
+        payload = _sigil_detail(
+            900004,
+            "旅人天赋",
+            [
+                _skill_block(
+                    "天赋",
+                    [
+                        _skill_entry(name="天赋一", desc_paras=[_para("无分档普通天赋描述")], include_more_key=False),
+                        _skill_entry(name="天赋二", desc_paras=[_para("第二条普通天赋")], include_more_key=False),
+                    ],
+                )
+            ],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path="/旅人图鉴/旅人图鉴/测试旅人")
+        assert art.status == what_parse.STATUS_OK
+        talents = [f for f in art.facts if f.field_key == "skill.talent"]
+        assert [(f.ordinal, f.value_text) for f in talents] == [
+            (1, "无分档普通天赋描述"),
+            (2, "第二条普通天赋"),
+        ]
+
+
+# ---------------------------------------------------------------- 负例与错误映射测试
+
+
+class TestSigilParseNegativeFixtures:
+    def _expect_error(
+        self,
+        payload: Dict[str, Any],
+        expected_code: str,
+        *,
+        tree_path: str = "/秘纹图鉴/秘纹图鉴/坏秘纹",
+    ) -> what_parse.SigilParseError:
+        with pytest.raises(what_parse.SigilParseError) as exc_info:
+            what_parse.parse_detail(payload["data"], tree_path=tree_path)
+        assert exc_info.value.code == expected_code
+
+        # 在线包装：不假装 ok，映射到 STATUS_SIGIL_ERROR 且带 cid/source/path 供 bad_article 拦截
+        wrapped = what_parse.parse_raw_dir_entry(payload, tree_path=tree_path)
+        assert wrapped.status == what_parse.STATUS_SIGIL_ERROR
+        assert wrapped.status not in (
+            what_parse.STATUS_OK,
+            what_parse.STATUS_MEDIA_ONLY,
+            what_parse.STATUS_PARTIAL,
+        )
+        sigil_notes = [n for n in wrapped.notes if n.code == expected_code]
+        assert len(sigil_notes) == 1
+        assert f"cid={payload['data']['content_id']}" in sigil_notes[0].detail
+        assert f"https://www.gamekee.com/stellasora/{payload['data']['content_id']}.html" in sigil_notes[0].detail
+        assert wrapped.category == "秘纹"
+        assert wrapped.raw_gzip
+        return exc_info.value
+
+    def test_missing_level_in_main_sec_sub_and_empty_moreinfo(self) -> None:
+        # 主位缺 Lv6
+        e_main = _std_main_entry("k_main")
+        e_main["moreInfo"]["data"] = e_main["moreInfo"]["data"][:-3]
+        self._expect_error(
+            _sigil_detail(910001, "主位缺档", [_skill_block("主位效果", [e_main])]),
+            what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+        )
+
+        # 协奏缺 Lv3
+        e_sec = _std_sec_entry("k_sec")
+        # 删掉 Lv3 段落组 (每档 4 段: Lv, 正文, 激活条件, 音符 + 空段)
+        e_sec["moreInfo"]["data"] = [
+            p for p in e_sec["moreInfo"]["data"]
+            if not (what_parse.rich_text(p).strip() == "Lv3" or "12%" in what_parse.rich_text(p) or "30" in what_parse.rich_text(p))
+        ]
+        # 简单构造缺 Lv3
+        e_sec2 = _skill_entry(
+            name="协奏",
+            key="k_sec",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras(
+                [(lv, [f"效果{lv}"], [(f"水之音 ≥Lv.{10 * lv}", None)]) for lv in (1, 2, 4, 5)]
+            ),
+        )
+        err = self._expect_error(
+            _sigil_detail(910002, "协奏缺档", [_skill_block("主位效果", [_std_main_entry(), e_sec2])]),
+            what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+        )
+        assert err.level == 3
+
+        # 辅位缺 Lv0
+        e_sub = _skill_entry(
+            name="水之音",
+            key="k_sub",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras(
+                [(lv, [f"进入星塔时，获得水之音{lv + 2}个，每个提升0.3%水系伤害。"], []) for lv in range(1, 9)]
+            ),
+        )
+        err_sub = self._expect_error(
+            _sigil_detail(910003, "辅位缺0", [_skill_block("辅位效果", [e_sub])]),
+            what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+        )
+        assert err_sub.level == 0
+
+        # 显式存在空 moreInfo
+        e_empty = _skill_entry(name="空", key="k_empty", desc_paras=[_para("全队水系伤害提升6%。")], more_paras=[])
+        self._expect_error(
+            _sigil_detail(910004, "空moreInfo", [_skill_block("主位效果", [e_empty])]),
+            what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+        )
+
+    def test_duplicate_level_raises_duplicate_key(self) -> None:
+        e_dup = _skill_entry(
+            name="重复档",
+            key="k_main",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras([(lv, [f"效果{lv}"], []) for lv in (1, 2, 2, 3, 4, 5, 6)]),
+        )
+        err = self._expect_error(
+            _sigil_detail(910005, "重复档", [_skill_block("主位效果", [e_dup])]),
+            what_sigil_contract.SIGIL_ERR_DUPLICATE_KEY,
+        )
+        assert err.level == 2
+
+    def test_out_of_range_and_bad_shape(self) -> None:
+        # 主位出现 Lv7
+        e_main7 = _skill_entry(
+            name="超范围",
+            key="k_main",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras([(lv, [f"效果{lv}"], []) for lv in range(1, 8)]),
+        )
+        err = self._expect_error(
+            _sigil_detail(910006, "主位超范围", [_skill_block("主位效果", [e_main7])]),
+            what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+        )
+        assert err.level == 7
+
+        # 协奏出现 Lv6
+        e_sec6 = _skill_entry(
+            name="协奏超范围",
+            key="k_sec",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras(
+                [(lv, [f"效果{lv}"], [(f"水之音 ≥Lv.{10 * lv}", None)]) for lv in range(1, 7)]
+            ),
+        )
+        err_s = self._expect_error(
+            _sigil_detail(910007, "协奏超范围", [_skill_block("主位效果", [_std_main_entry(), e_sec6])]),
+            what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+        )
+        assert err_s.level == 6
+
+        # 辅位出现 Lv9
+        e_sub9 = _skill_entry(
+            name="水之音",
+            key="k_sub",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras(
+                [(lv, [f"进入星塔时，获得水之音{lv + 2}个，每个提升0.3%水系伤害。"], []) for lv in range(10)]
+            ),
+        )
+        err_sub = self._expect_error(
+            _sigil_detail(910008, "辅位超范围", [_skill_block("辅位效果", [e_sub9])]),
+            what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+        )
+        assert err_sub.level == 9
+
+        # 某档缺少正文段
+        e_nobody = _skill_entry(
+            name="无正文",
+            key="k_main",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras(
+                [(1, [], []), *((lv, [f"效果{lv}"], []) for lv in range(2, 7))]
+            ),
+        )
+        self._expect_error(
+            _sigil_detail(910009, "无正文段", [_skill_block("主位效果", [e_nobody])]),
+            what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+        )
+
+    @pytest.mark.parametrize(
+        "cond_text",
+        [
+            "未知之音 ≥Lv.10",
+            "水之音 <=Lv.10",
+            "水之音 Lv.10",
+            "水之音 ≥Lv.0",
+            "水之音 ≥Lv.abc",
+        ],
+    )
+    def test_invalid_condition_format(self, cond_text: str) -> None:
+        e_bad_cond = _skill_entry(
+            name="坏条件",
+            key="k_sec",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras(
+                [(lv, [f"效果{lv}"], [(cond_text if lv == 1 else f"水之音 ≥Lv.{10 * lv}", None)]) for lv in range(1, 6)]
+            ),
+        )
+        self._expect_error(
+            _sigil_detail(910010, "坏条件", [_skill_block("主位效果", [_std_main_entry(), e_bad_cond])]),
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+        )
+
+    def test_secondary_missing_condition_or_looks_like_secondary_without_conditions(self) -> None:
+        # 1) 激活条件标题后无门槛
+        e_empty_cond = _skill_entry(
+            name="空条件",
+            key="k_sec",
+            desc_paras=[_para("desc")],
+            more_paras=[
+                _para("Lv1", bold=True),
+                _para("效果1"),
+                _para("激活条件：", bold=True),
+                _para("Lv2", bold=True),
+                _para("效果2"),
+                _para("激活条件：", bold=True),
+                _para("水之音 ≥Lv.20"),
+            ],
+        )
+        self._expect_error(
+            _sigil_detail(910011, "空条件", [_skill_block("主位效果", [_std_main_entry(), e_empty_cond])]),
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+        )
+
+        # 2) 无条件但形似协奏：第 2 条目 1..5 档却无激活条件
+        e_looks_sec = _skill_entry(
+            name="疑似协奏",
+            key="k_sec",
+            desc_paras=[_para("效果1")],
+            more_paras=_build_leveled_paras([(lv, [f"效果{lv}"], []) for lv in range(1, 6)]),
+        )
+        self._expect_error(
+            _sigil_detail(910012, "形似协奏无条件", [_skill_block("主位效果", [_std_main_entry(), e_looks_sec])]),
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+        )
+
+        # 3) desc 有激活条件线索但 moreInfo 没有激活条件段
+        e_desc_clue = _skill_entry(
+            name="desc有线索",
+            key="k_sec",
+            desc_paras=[_para("效果1"), _para("激活条件："), _para("水之音 ≥Lv.10")],
+            more_paras=_build_leveled_paras([(lv, [f"效果{lv}"], []) for lv in range(1, 7)]),
+        )
+        self._expect_error(
+            _sigil_detail(910013, "desc有线索", [_skill_block("主位效果", [e_desc_clue])]),
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+        )
+
+        # 4) moreInfo 中某档缺激活条件（其余档有）
+        e_one_lv_no_cond = _skill_entry(
+            name="单档漏条件",
+            key="k_sec",
+            desc_paras=[_para("desc")],
+            more_paras=_build_leveled_paras(
+                [
+                    (1, ["效果1"], [("水之音 ≥Lv.10", None)]),
+                    (2, ["效果2"], []),
+                    (3, ["效果3"], [("水之音 ≥Lv.30", None)]),
+                    (4, ["效果4"], [("水之音 ≥Lv.40", None)]),
+                    (5, ["效果5"], [("水之音 ≥Lv.50", None)]),
+                ]
+            ),
+        )
+        err = self._expect_error(
+            _sigil_detail(910014, "单档漏条件", [_skill_block("主位效果", [_std_main_entry(), e_one_lv_no_cond])]),
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+        )
+        assert err.level == 2
+
+    def test_duplicate_key_same_axis_rejected(self) -> None:
+        # 协奏同轴同 key
+        self._expect_error(
+            _sigil_detail(
+                910015,
+                "协奏同键冲突",
+                [
+                    _skill_block(
+                        "主位效果",
+                        [
+                            _std_main_entry("k_main"),
+                            _std_sec_entry("dup_k", "协奏1"),
+                            _std_sec_entry("dup_k", "协奏2"),
+                        ],
+                    )
+                ],
+            ),
+            what_sigil_contract.SIGIL_ERR_DUPLICATE_KEY,
+        )
+
+        # 辅位同轴同 key
+        self._expect_error(
+            _sigil_detail(
+                910016,
+                "辅位同键冲突",
+                [
+                    _skill_block(
+                        "辅位效果",
+                        [
+                            _std_sub_entry("dup_sub", "水之音"),
+                            _std_sub_entry("dup_sub", "火之音"),
+                        ],
+                    )
+                ],
+            ),
+            what_sigil_contract.SIGIL_ERR_DUPLICATE_KEY,
+        )
+
+    def test_upstream_nonzero_code_does_not_mask_sigil_error(self) -> None:
+        e_main = _std_main_entry("k_main")
+        e_main["moreInfo"]["data"] = e_main["moreInfo"]["data"][:-3]
+        payload = _sigil_detail(910017, "坏秘纹且非零code", [_skill_block("主位效果", [e_main])], code=500)
+        wrapped = what_parse.parse_raw_dir_entry(payload, tree_path="/秘纹图鉴/秘纹图鉴/坏秘纹")
+        assert wrapped.status == what_parse.STATUS_SIGIL_ERROR
+        assert any(n.code == what_sigil_contract.SIGIL_ERR_MISSING_LEVEL for n in wrapped.notes)
+        assert any(n.code == "upstream_code" for n in wrapped.notes)
+
+
+    def test_deleting_713854_main_more_info_must_block(self) -> None:
+        payload = _make_713854_fixture()
+        doc = json.loads(payload["data"]["content_json"])
+        main_entry = doc[2]["data"][0]["data"]["skillList"][0]
+        del main_entry["moreInfo"]
+        payload["data"]["content_json"] = json.dumps(doc, ensure_ascii=False)
+
+        err = self._expect_error(
+            payload,
+            what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+            tree_path="/秘纹图鉴/秘纹图鉴/浮光掠影",
+        )
+        assert err.cid == 713854
+        assert err.axis == what_sigil_contract.AXIS_MAIN_EFFECT
+        assert err.path == "/2/data/0/data/skillList/0"
+
+    def test_unknown_category_non_sigil_article_not_forced_into_strict_sigil(self) -> None:
+        # tree_path=None（category=None）的不明类型文章不强行按严格秘纹解析
+        payload = _sigil_detail(
+            910099,
+            "未知分类技能说明",
+            [_skill_block("主位效果", [_skill_entry(name="测试说明", desc_paras=[_para("说明文字。")], include_more_key=False)])],
+        )
+        art = what_parse.parse_detail(payload["data"], tree_path=None)
+        assert art.status == what_parse.STATUS_OK
+        assert art.entity_kind == "article"
+        assert any(f.field_key == "sigil.main_effect" and f.value_text == "说明文字。" for f in art.facts)
+
+
+# ---------------------------------------------------------------- 本地冻结全量 106 秘纹回放（可选）
+
+
+def _load_tree_by_cid(tree_path: Path) -> Dict[int, str]:
+    payload = json.loads(tree_path.read_text(encoding="utf-8"))
+    out: Dict[int, str] = {}
+
+    def walk(nodes: Any, prefix: str) -> None:
+        if not isinstance(nodes, list):
+            return
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            name = (node.get("name") or "").strip()
+            here = f"{prefix}/{name}" if name else prefix
+            cid = node.get("content_id")
+            if cid:
+                out[int(cid)] = here
+            walk(node.get("child"), here)
+
+    walk(payload.get("data"), "")
+    return out
+
+
+@pytest.mark.skipif(
+    not _SNAPSHOT_MANIFEST.exists(),
+    reason="本地冻结快照 .zcode/what-research/20261125-full/manifest.json 不存在，跳过真实 106 秘纹只读回放",
+)
+def test_frozen_snapshot_all_106_sigils_readonly() -> None:
+    tree_by_cid = _load_tree_by_cid(_SNAPSHOT_DIR / "raw" / "tree.json")
+    detail_dir = _SNAPSHOT_DIR / "raw" / "detail"
+
+    sigil_count = 0
+    main_count = 0
+    sec_count = 0
+    sub_count = 0
+    sec_entry_hist = {0: 0, 1: 0, 2: 0}
+    panel_pages = 0
+    no_panel_cids: List[int] = []
+    multi_para_main = 0
+    multi_para_sec = 0
+
+    for detail_path in sorted(detail_dir.glob("*.json")):
+        cid = int(detail_path.stem)
+        tpath = tree_by_cid.get(cid)
+        if not tpath or not tpath.startswith("/秘纹图鉴/"):
+            continue
+        sigil_count += 1
+        payload = json.loads(detail_path.read_text(encoding="utf-8"))
+        raw_doc = json.loads(payload["data"]["content_json"])
+        art = what_parse.parse_detail(payload["data"], tree_path=tpath)
+
+        assert art.status == what_parse.STATUS_OK, f"cid={cid} status={art.status}"
+        assert art.entity_kind == "sigil"
+        if art.levels:
+            panel_pages += 1
+            assert art.levels == [1, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+        else:
+            no_panel_cids.append(cid)
+
+        mains = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_MAIN_EFFECT]
+        secs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT]
+        subs = [f for f in art.facts if f.field_key == what_sigil_contract.FIELD_SUB_EFFECT]
+
+        main_count += len(mains)
+        sec_count += len(secs)
+        sub_count += len(subs)
+        sec_entry_count = len({f.extra["effect_key"] for f in secs})
+        sec_entry_hist[sec_entry_count] += 1
+
+        for fact in mains + secs + subs:
+            assert what_sigil_contract.parse_sigil_qualifier(fact.qualifier) == (
+                fact.extra["effect_key"],
+                fact.extra["level"],
+            )
+            ok_sp, _ = what_parse.resolve_pointer(raw_doc, fact.source_path)
+            assert ok_sp is True
+            for ptr in fact.extra["effect_pointers"]:
+                ok_ep, _ = what_parse.resolve_pointer(raw_doc, ptr)
+                assert ok_ep is True
+            for cond in fact.extra["conditions"]:
+                ok_cp, _ = what_parse.resolve_pointer(raw_doc, cond["source_pointer"])
+                assert ok_cp is True
+                assert cond["note_name"] in what_sigil_contract.CANONICAL_NOTE_SET
+                assert cond["op"] in (">=", ">")
+                assert isinstance(cond["min_level"], int)
+            if fact.field_key == what_sigil_contract.FIELD_MAIN_EFFECT and len(fact.extra["effect_pointers"]) > 1:
+                multi_para_main += 1
+            if fact.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT and len(fact.extra["effect_pointers"]) > 1:
+                multi_para_sec += 1
+
+    assert sigil_count == 106
+    assert main_count == 106 * 6
+    assert sec_count == 152 * 5
+    assert sub_count == 195 * 9
+    assert sec_entry_hist == {2: 63, 1: 26, 0: 17}
+    assert panel_pages == 105
+    assert no_panel_cids == [710004]
+    assert multi_para_main == 12
+    assert multi_para_sec == 15
+
+
+# ---------------------------------------------------------------- 1.6.1 sigil coverage
+
+
+# ---------------------------------------------------------------- 合成 C1 夹具构造器
+
+
+def _sigil_para(text: str = "", *, bold: bool = False, inline_image: Optional[str] = None) -> Dict[str, Any]:
+    children: List[Dict[str, Any]] = []
+    if inline_image is not None:
+        children.append({"text": ""})
+        children.append(
+            {
+                "type": "image",
+                "src": inline_image,
+                "href": "",
+                "alt": "",
+                "children": [{"text": ""}],
+            }
+        )
+    leaf: Dict[str, Any] = {"text": text}
+    if bold:
+        leaf["bold"] = True
+    children.append(leaf)
+    return {"type": "paragraph", "children": children}
+
+
+def _sigil_build_leveled_paras(
+    tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
+) -> List[Dict[str, Any]]:
+    paras: List[Dict[str, Any]] = []
+    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
+        if idx > 0:
+            paras.append(_sigil_para(""))
+        paras.append(_sigil_para(f"Lv{lv}", bold=True))
+        for line in body_lines:
+            paras.append(_sigil_para(line))
+        if cond_lines:
+            paras.append(_sigil_para("激活条件：", bold=True))
+            for ctext, cimg in cond_lines:
+                paras.append(_sigil_para(ctext, inline_image=cimg))
+    return paras
+
+
+def _sigil_skill_entry(
+    *,
+    name: str,
+    desc_paras: Sequence[Dict[str, Any]],
+    more_paras: Optional[Sequence[Dict[str, Any]]] = None,
+    key: Optional[str] = None,
+    include_more_key: bool = True,
+) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "name": _editor([_sigil_para(name)]) if name else {"type": "simpleEditor", "data": []},
+        "desc": _editor(desc_paras),
+    }
+    if key is not None:
+        entry["key"] = key
+    if include_more_key:
+        entry["moreInfo"] = _editor(more_paras or [])
+    return entry
+
+
+def _sigil_fight_block(levels: Sequence[Tuple[Any, int, int]]) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "fight-info",
+                "data": {
+                    "title": "属性",
+                    "levelList": [
+                        {
+                            "level": lv,
+                            "levelInfoList": [
+                                {"title": _editor([_sigil_para("攻击")]), "content": _editor([_sigil_para(str(atk))])},
+                                {"title": _editor([_sigil_para("生命")]), "content": _editor([_sigil_para(str(hp))])},
+                            ],
+                        }
+                        for lv, atk, hp in levels
+                    ],
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _sigil_payload(
+    cid: int,
+    title: str,
+    blocks: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "code": 0,
+        "msg": "成功",
+        "data": {
+            "id": cid,
+            "content_id": cid,
+            "type": 4,
+            "title": title,
+            "image_num": 0,
+            "word_count": 200,
+            "updated_at": 1795000000,
+            "content_json": json.dumps(list(blocks), ensure_ascii=False),
+        },
+    }
+
+
+def _make_713854_article() -> what_parse.ParsedArticle:
+    """713854《浮光掠影》：主位1-6（Lv6: 40%/30%）+ 两协奏1-5 + 辅位0-8 + 面板10档（90级攻击981）。"""
+    main_tiers = [
+        (
+            lv,
+            [
+                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
+                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
+                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
+            ],
+            [],
+        )
+        for lv in range(1, 7)
+    ]
+    sec1_tiers = [
+        (
+            lv,
+            [
+                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
+                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
+            ],
+            [
+                (f"强攻之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_atk.png"),
+                (f"水之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_water.png"),
+            ],
+        )
+        for lv in range(1, 6)
+    ]
+    sec2_tiers = [
+        (
+            lv,
+            [
+                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
+                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
+            ],
+            [
+                (f"强攻之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_atk.png"),
+                (f"幸运之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_luck.png"),
+                (f"水之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_water.png"),
+            ],
+        )
+        for lv in range(1, 6)
+    ]
+    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
+    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
+    sub1_tiers = [
+        (lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], [])
+        for lv in range(9)
+    ]
+    sub2_tiers = [
+        (lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], [])
+        for lv in range(9)
+    ]
+    panel_levels = [
+        (1, 134, 1500),
+        *((lv, 134 + lv * 9, 1500 + lv * 100) for lv in range(10, 90, 10)),
+        (90, 981, 11730),
+    ]
+    payload = _sigil_payload(
+        713854,
+        "浮光掠影",
+        [
+            _sigil_fight_block(panel_levels),
+            _skill_block(
+                "主位效果",
+                [
+                    _sigil_skill_entry(
+                        name="浮光掠影",
+                        key="0.834439955ea7",
+                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                    ),
+                    _sigil_skill_entry(
+                        name="碧海回音",
+                        key="0.5bb50e40757df8",
+                        desc_paras=[_sigil_para(sec1_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sec1_tiers),
+                    ),
+                    _sigil_skill_entry(
+                        name="白沙映日",
+                        key="0.ca77d61165d8f",
+                        desc_paras=[_sigil_para(sec2_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sec2_tiers),
+                    ),
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    _sigil_skill_entry(
+                        name="幸运之音",
+                        key="0.834439955ea7",
+                        desc_paras=[_sigil_para(sub1_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sub1_tiers),
+                    ),
+                    _sigil_skill_entry(
+                        name="水之音",
+                        key="0.61b99323c81a5",
+                        desc_paras=[_sigil_para(sub2_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sub2_tiers),
+                    ),
+                ],
+            ),
+            _skill_block(
+                "秘纹故事",
+                [_sigil_skill_entry(name="故事", desc_paras=[_sigil_para("这是属于薇洛(盛夏)的特别秘纹故事~")], include_more_key=False)],
+            ),
+        ],
+    )
+    return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/浮光掠影")
+
+
+def _make_729250_article() -> what_parse.ParsedArticle:
+    """729250《帐幕下的酣梦》：主位1-6 + 两项独立协奏1-5 + 辅位0-8。"""
+    main_tiers = [
+        (lv, [f"队伍内地系角色印记伤害提升{25 + 5 * lv}%。"], [])
+        for lv in range(1, 7)
+    ]
+    sec1_tiers = [
+        (
+            lv,
+            [f"全队地系伤害提升{4 * lv}%。"],
+            [(f"技巧之音 ≥Lv.{10 * lv}", None), (f"地之音 ≥Lv.{10 * lv}", None)],
+        )
+        for lv in range(1, 6)
+    ]
+    sec2_tiers = [
+        (
+            lv,
+            [f"援护角色普攻后地系普攻伤害提升{3 * lv}%。"],
+            [(f"幸运之音 ≥Lv.{15 * lv}", None), (f"地之音 ≥Lv.{15 * lv}", None)],
+        )
+        for lv in range(1, 6)
+    ]
+    sub_tiers = [
+        (lv, [f"进入星塔时，获得地之音{lv + 2}个，每个提升0.3%地系伤害。"], [])
+        for lv in range(9)
+    ]
+    payload = _sigil_payload(
+        729250,
+        "帐幕下的酣梦",
+        [
+            _sigil_fight_block([(1, 120, 1400), (90, 950, 11000)]),
+            _skill_block(
+                "主位效果",
+                [
+                    _sigil_skill_entry(
+                        name="帐幕下的酣梦",
+                        key="k_zm_main",
+                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                    ),
+                    _sigil_skill_entry(
+                        name="觅迹之击",
+                        key="k_zm_sec1",
+                        desc_paras=[_sigil_para(sec1_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sec1_tiers),
+                    ),
+                    _sigil_skill_entry(
+                        name="巡途之击",
+                        key="k_zm_sec2",
+                        desc_paras=[_sigil_para(sec2_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sec2_tiers),
+                    ),
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    _sigil_skill_entry(
+                        name="地之音",
+                        key="k_zm_sub",
+                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                    ),
+                ],
+            ),
+        ],
+    )
+    return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/帐幕下的酣梦")
+
+
+def _make_710004_no_panel_article() -> what_parse.ParsedArticle:
+    """710004《诅咒爱河》：无 fight-info 面板块、无协奏。"""
+    main_tiers = [(lv, [f"全队暗系伤害提升{10 + 2 * lv}%。"], []) for lv in range(1, 7)]
+    sub_tiers = [(lv, [f"进入星塔时，获得暗之音{lv + 1}个。"], []) for lv in range(9)]
+    payload = _sigil_payload(
+        710004,
+        "诅咒爱河",
+        [
+            _skill_block(
+                "主位效果",
+                [
+                    _sigil_skill_entry(
+                        name="诅咒爱河",
+                        key="k_zz_main",
+                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                    )
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    _sigil_skill_entry(
+                        name="暗之音",
+                        key="k_zz_sub",
+                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                    )
+                ],
+            ),
+        ],
+    )
+    return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/诅咒爱河")
+
+
+def _make_708469_cuihuang_sigil() -> what_parse.ParsedArticle:
+    """708469《翠煌之刃》（秘纹）。"""
+    main_tiers = [(lv, [f"全队风系伤害提升{15 + 5 * lv}%。"], []) for lv in range(1, 7)]
+    sub_tiers = [(lv, [f"进入星塔时，获得风之音{lv + 2}个。"], []) for lv in range(9)]
+    payload = _sigil_payload(
+        708469,
+        "翠煌之刃",
+        [
+            _sigil_fight_block([(1, 100, 1200), (90, 880, 10200)]),
+            _skill_block(
+                "主位效果",
+                [
+                    _sigil_skill_entry(
+                        name="翠煌之刃",
+                        key="k_ch_main",
+                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                    )
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    _sigil_skill_entry(
+                        name="风之音",
+                        key="k_ch_sub",
+                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                    )
+                ],
+            ),
+        ],
+    )
+    return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/翠煌之刃")
+
+
+def _make_711586_cuihuang_monster() -> what_parse.ParsedArticle:
+    """711586《翠煌之刃》（魔物，与秘纹同名但 kind 不同）。"""
+    payload = _sigil_payload(
+        711586,
+        "翠煌之刃",
+        [
+            {
+                "type": "illustrated-book",
+                "data": [
+                    {
+                        "type": "character-profile",
+                        "data": {
+                            "name": _editor([_sigil_para("翠煌之刃")]),
+                            "desc": _editor([_sigil_para("盘踞在星塔中的风属性魔物。")]),
+                            "attrList": [
+                                {"title": _editor([_sigil_para("弱点")]), "content": _editor([_sigil_para("火系")])}
+                            ],
+                        },
+                    }
+                ],
+                "children": [{"text": ""}],
+            }
+        ],
+    )
+    payload["data"]["type"] = 3
+    return what_parse.parse_detail(payload["data"], tree_path="/怪物图鉴/翠煌之刃")
+
+
+def _make_strict_gt_and_lower_bound_sigil() -> what_parse.ParsedArticle:
+    """合成边界秘纹 799001《试炼回响》：含严格 `>` 运算符与跨档递增音符门槛（测 lower_bound）。"""
+    # Lv1 仅需 强攻>=10, 水>=10；Lv2 需 强攻>20, 水>=20, 幸运>=15；Lv3..5 递增
+    tiers_sec1 = [
+        (1, ["严格下限测试 Lv.1：暴伤+10%。"], [("强攻之音 ≥Lv.10", None), ("水之音 ≥Lv.10", None)]),
+        (2, ["严格下限测试 Lv.2：暴伤+20%。"], [("强攻之音 >Lv.20", None), ("水之音 ≥Lv.20", None), ("幸运之音 ≥Lv.15", None)]),
+        (3, ["严格下限测试 Lv.3：暴伤+30%。"], [("强攻之音 >Lv.30", None), ("水之音 ≥Lv.30", None), ("幸运之音 ≥Lv.30", None)]),
+        (4, ["严格下限测试 Lv.4：暴伤+40%。"], [("强攻之音 >Lv.40", None), ("水之音 ≥Lv.40", None), ("幸运之音 ≥Lv.45", None)]),
+        (5, ["严格下限测试 Lv.5：暴伤+50%。"], [("强攻之音 >Lv.50", None), ("水之音 ≥Lv.50", None), ("幸运之音 ≥Lv.60", None)]),
+    ]
+    # 第二条协奏从 Lv1 就用严格 `>`：`水之音 >Lv.10`
+    tiers_sec2 = [
+        (lv, [f"严格大于测试 Lv.{lv}：水伤+{5 * lv}%。"], [(f"水之音 >Lv.{10 * lv}", None)])
+        for lv in range(1, 6)
+    ]
+    main_tiers = [(lv, [f"主位增伤{lv * 5}%。"], []) for lv in range(1, 7)]
+    sub_tiers = [(lv, [f"获得强攻之音{lv + 1}个。"], []) for lv in range(9)]
+    payload = _sigil_payload(
+        799001,
+        "试炼回响",
+        [
+            _sigil_fight_block([(1, 100, 1000), (90, 900, 9000)]),
+            _skill_block(
+                "主位效果",
+                [
+                    _sigil_skill_entry(
+                        name="试炼回响",
+                        key="k_test_main",
+                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                    ),
+                    _sigil_skill_entry(
+                        name="阶梯共鸣",
+                        key="k_test_lb",
+                        desc_paras=[_sigil_para(tiers_sec1[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(tiers_sec1),
+                    ),
+                    _sigil_skill_entry(
+                        name="严格大于",
+                        key="k_test_gt",
+                        desc_paras=[_sigil_para(tiers_sec2[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(tiers_sec2),
+                    ),
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    _sigil_skill_entry(
+                        name="强攻之音",
+                        key="k_test_sub",
+                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
+                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                    ),
+                ],
+            ),
+        ],
+    )
+    return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/试炼回响")
+
+
+@pytest.fixture()
+def sigil_db(tmp_path: Path) -> sqlite3.Connection:
+    db_path = tmp_path / "sigil_wp3.sqlite3"
+    articles = [
+        _make_713854_article(),
+        _make_729250_article(),
+        _make_710004_no_panel_article(),
+        _make_708469_cuihuang_sigil(),
+        _make_711586_cuihuang_monster(),
+        _make_strict_gt_and_lower_bound_sigil(),
+    ]
+    what_db.build_from_articles(db_path, articles)
+    what_rag.clear_runtime_caches()
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        yield conn
+    finally:
+        conn.close()
+        what_rag.clear_runtime_caches()
+
+
+def _eid_of(conn: sqlite3.Connection, content_id: int) -> int:
+    row = conn.execute(
+        "SELECT entity_id FROM entity WHERE content_id=?", (content_id,)
+    ).fetchone()
+    assert row is not None, f"missing entity for cid={content_id}"
+    return int(row["entity_id"])
+
+
+# ---------------------------------------------------------------- 1. 音符解析与跨度剥离
+
+
+class TestNoteParsing:
+    def test_longest_canonical_match_no_space_after_book_title(self) -> None:
+        q = "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级，协奏能开几档？"
+        parsed = what_query.parse_sigil_note_spans(q)
+        assert parsed.levels == {"强攻之音": 30, "水之音": 30, "幸运之音": 30}
+        assert parsed.conflicts == frozenset()
+        assert len(parsed.spans) == 3
+        for s, e, name, lv in parsed.spans:
+            assert q[s:e].startswith(name)
+            assert lv == 30
+        stripped = what_query.strip_note_levels(q)
+        assert "《浮光掠影》" in stripped
+        assert "协奏能开几档" in stripped
+        assert "30" not in stripped
+        assert what_query.parse_note_levels(q) == parsed.levels
+
+    def test_spaces_chinese_punct_lv_formats_and_zero_level(self) -> None:
+        q = "《浮光掠影》 强攻之音 Lv.30，水之音Lv30；幸运之音0级"
+        parsed = what_query.parse_sigil_note_spans(q)
+        assert parsed.levels == {"强攻之音": 30, "水之音": 30, "幸运之音": 0}
+        assert parsed.conflicts == frozenset()
+        stripped = what_query.strip_note_levels(q)
+        assert "《浮光掠影》" in stripped
+        assert "0" not in stripped and "30" not in stripped
+
+    def test_all_13_canonical_notes_supported(self) -> None:
+        assert len(what_sigil_contract.CANONICAL_NOTES) == 13
+        parts = [f"{note}{idx}级" for idx, note in enumerate(what_sigil_contract.CANONICAL_NOTES, start=1)]
+        q = "、".join(parts)
+        parsed = what_query.parse_sigil_note_spans(q)
+        assert parsed.conflicts == frozenset()
+        assert parsed.levels == {note: idx for idx, note in enumerate(what_sigil_contract.CANONICAL_NOTES, start=1)}
+        assert what_query.strip_note_levels(q).replace("、", "").strip() == ""
+
+    def test_duplicate_same_level_ok_vs_conflicting_levels(self) -> None:
+        same = what_query.parse_sigil_note_spans("强攻之音30级，强攻之音Lv.30")
+        assert same.conflicts == frozenset()
+        assert same.levels == {"强攻之音": 30}
+
+        conflict = what_query.parse_sigil_note_spans("强攻之音30级，强攻之音10级，水之音20级")
+        assert conflict.conflicts == frozenset({"强攻之音"})
+        assert "强攻之音" not in conflict.levels
+        assert conflict.levels == {"水之音": 20}
+        assert len(conflict.spans) == 3
+
+    def test_effect_stack_and_note_count_not_swallowed(self) -> None:
+        q = "《浮光掠影》可叠加4层，获得幸运之音2个，5级协奏、6级主位、8级辅位"
+        parsed = what_query.parse_sigil_note_spans(q)
+        assert parsed.spans == ()
+        assert parsed.levels == {}
+        assert parsed.conflicts == frozenset()
+        assert what_query.strip_note_levels(q) == q
+
+
+# ---------------------------------------------------------------- 2. 秘纹分轴查档与双链一致性（Q20-Q24/Q26）
+
+
+class TestSigilAxesAndParity:
+    def test_q20_fuguang_main_level_6_and_default_1(self, sigil_db: sqlite3.Connection) -> None:
+        eid = _eid_of(sigil_db, 713854)
+        # 默认主位 1 级（20% / 15%）
+        default_res = what_query.lookup_sigil(
+            sigil_db,
+            entity_id=eid,
+            fields=["sigil.main_effect"],
+            levels_by_axis={},
+            max_axes=(),
+            effect_names=(),
+            notes=what_query.NoteInput(),
+        )
+        assert default_res.status == "ok"
+        assert len(default_res.items) == 1
+        assert default_res.items[0].level == 1
+        assert "20%" in (default_res.items[0].text or "")
+        assert "15%" in (default_res.items[0].text or "")
+
+        # 显式 6 级（40% / 30%），精确链与自然链同档同值
+        precise = what_query.run_query(
+            sigil_db,
+            {
+                "mode": "field",
+                "subject": {"name": "浮光掠影", "kind": "sigil"},
+                "fields": ["主位效果"],
+                "levels": [6],
+                "query": "《浮光掠影》6级主位效果是多少？",
+            },
+        )
+        assert precise.status == "ok"
+        assert len(precise.candidates) == 1
+        assert what_query.qualifier_level(precise.candidates[0].qualifier) == 6
+        assert "40%" in precise.candidates[0].value
+        assert "30%" in precise.candidates[0].value
+        assert precise.candidates[0].source_url == "https://www.gamekee.com/stellasora/713854.html"
+
+        report, need_vec = what_rag.needs_semantic_search(sigil_db, "《浮光掠影》6级主位效果是多少？")
+        assert need_vec is False
+        assert report is not None and report.status == "ok"
+        assert "Lv.6" in report.content
+        assert "40%" in report.content and "30%" in report.content
+        assert "https://www.gamekee.com/stellasora/713854.html" in report.urls
+
+    def test_q21_q26_fuguang_sub_effect_default_0_level_8_and_max(self, sigil_db: sqlite3.Connection) -> None:
+        # Q26 默认辅位 0 级（2 / 4）
+        r_def = what_rag.query_text(sigil_db, "《浮光掠影》辅位效果是什么？")
+        assert r_def.status == "ok"
+        assert "Lv.0" in r_def.content
+        assert "幸运之音2个" in r_def.content
+        assert "水之音4个" in r_def.content
+
+        p_def = what_query.run_query(
+            sigil_db,
+            {"mode": "field", "subject": {"name": "浮光掠影", "kind": "sigil"}, "fields": ["辅位"]},
+        )
+        assert p_def.status == "ok"
+        assert [(what_query.qualifier_level(c.qualifier), c.value) for c in p_def.candidates] == [
+            (0, "进入星塔时，获得幸运之音2个，每个提升0.1%暴击率。"),
+            (0, "进入星塔时，获得水之音4个，每个提升0.3%水系伤害。"),
+        ]
+
+        # Q21 辅位 8 级（4 / 10）及满叠
+        for q in (
+            "《浮光掠影》辅位8级给多少幸运之音、水之音？每个有什么加成？",
+            "《浮光掠影》辅位满叠是多少？",
+        ):
+            r8 = what_rag.query_text(sigil_db, q)
+            assert r8.status == "ok", q
+            assert "Lv.8" in r8.content, q
+            assert "幸运之音4个" in r8.content and "0.1%暴击率" in r8.content, q
+            assert "水之音10个" in r8.content and "0.3%水系伤害" in r8.content, q
+
+        # 非法辅位 9 级：绝不借邻档 Lv.8
+        p9 = what_query.run_query(
+            sigil_db,
+            {"mode": "field", "subject": {"name": "浮光掠影", "kind": "sigil"}, "fields": ["辅位"], "levels": [9]},
+        )
+        assert p9.status == "not_found"
+        assert p9.candidates == []
+        assert p9.rejected[0]["reason"] == "level_not_in_page"
+
+    def test_q22_q23_fuguang_panel_90_default_and_27_no_interpolation(self, sigil_db: sqlite3.Connection) -> None:
+        # Q22 90 级攻击 981（含未标等级默认 90）
+        for q in ("《浮光掠影》90级攻击力多少？", "《浮光掠影》攻击力多少？"):
+            r90 = what_rag.query_text(sigil_db, q)
+            assert r90.status == "ok", q
+            assert "Lv.90" in r90.content and "981" in r90.content, q
+            assert r90.urls == ["https://www.gamekee.com/stellasora/713854.html"]
+
+        p90 = what_query.run_query(
+            sigil_db,
+            {"mode": "field", "subject": {"name": "浮光掠影", "kind": "sigil"}, "fields": ["攻击力"]},
+        )
+        assert p90.status == "ok"
+        assert [(c.value, c.qualifier) for c in p90.candidates] == [("981", "level:90")]
+
+        # Q23 27 级拒绝插值，也不掉入全文 RAG
+        report, need_vec = what_rag.needs_semantic_search(sigil_db, "《浮光掠影》27级攻击多少？")
+        assert need_vec is False
+        assert report is not None and report.status == "not_found"
+        assert "不换邻档" in report.content
+        assert "Lv.27" in report.content
+        assert "981" not in report.content
+
+        p27 = what_query.run_query(
+            sigil_db,
+            {"mode": "field", "subject": {"name": "浮光掠影", "kind": "sigil"}, "fields": ["攻击"], "levels": [27]},
+        )
+        assert p27.status == "not_found"
+        assert p27.candidates == []
+        assert 90 in p27.available_levels and 20 in p27.available_levels
+
+    def test_q24_zhangmu_main6_and_two_secondary5_independent(self, sigil_db: sqlite3.Connection) -> None:
+        q = "《帐幕下的酣梦》6级主位效果与5级协奏效果各多少？"
+        r = what_rag.query_text(sigil_db, q)
+        assert r.status == "ok", r.content
+        assert "Lv.6 主位效果《帐幕下的酣梦》" in r.content
+        assert "55%" in r.content
+        assert "Lv.5 协奏效果《觅迹之击》" in r.content
+        assert "20%" in r.content
+        assert "Lv.5 协奏效果《巡途之击》" in r.content
+        assert "15%" in r.content
+        assert "已激活" not in r.content
+
+        # 无音符概览默认 Lv.1 + 完整门槛，不得说已激活
+        r_ov = what_rag.query_text(sigil_db, "《帐幕下的酣梦》协奏效果是什么？")
+        assert r_ov.status == "ok"
+        assert "Lv.1 协奏效果《觅迹之击》" in r_ov.content
+        assert "Lv.1 协奏效果《巡途之击》" in r_ov.content
+        assert "技巧之音≥Lv.10" in r_ov.content
+        assert "幸运之音≥Lv.15" in r_ov.content
+        assert "已激活" not in r_ov.content
+
+    def test_named_effect_filter_and_max_tier(self, sigil_db: sqlite3.Connection) -> None:
+        # 点名「白沙映日」只答该条，不带碧海回音也不带主位
+        r_named = what_rag.query_text(sigil_db, "《浮光掠影》白沙映日满叠是什么效果？")
+        assert r_named.status == "ok"
+        assert "白沙映日" in r_named.content
+        assert "Lv.5" in r_named.content
+        assert "10%" in r_named.content
+        assert "碧海回音" not in r_named.content
+        assert "主位效果" not in r_named.content
+        assert "已激活" not in r_named.content
+
+        # Q07 协奏满叠：两条均 Lv.5，各自完整门槛，不报已激活
+        r_max = what_rag.query_text(sigil_db, "《浮光掠影》协奏满叠是什么效果？")
+        assert r_max.status == "ok"
+        assert "Lv.5 协奏效果《碧海回音》" in r_max.content
+        assert "强攻之音≥Lv.70" in r_max.content
+        assert "Lv.5 协奏效果《白沙映日》" in r_max.content
+        assert "强攻之音≥Lv.75" in r_max.content
+        assert "已激活" not in r_max.content
+
+
+# ---------------------------------------------------------------- 3. 协奏条件与边界状态
+
+
+class TestResonanceConditionsAndBoundaries:
+    def test_q06_three_notes_30_with_and_without_spaces(self, sigil_db: sqlite3.Connection) -> None:
+        for q in (
+            "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级，协奏能开几档？",
+            "《浮光掠影》 强攻之音 30 级，水之音 Lv.30，幸运之音 Lv30 协奏能开几档",
+        ):
+            r = what_rag.query_text(sigil_db, q)
+            assert r.status == "ok", q
+            assert "Lv.2 协奏效果《碧海回音》（已满足激活条件）" in r.content, q
+            assert "Lv.2 协奏效果《白沙映日》（已满足激活条件）" in r.content, q
+            assert "Lv.3 协奏" not in r.content, q
+
+        p = what_query.run_query(
+            sigil_db,
+            {
+                "mode": "field",
+                "subject": {"name": "浮光掠影", "kind": "sigil"},
+                "fields": ["协奏"],
+                "query": "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级",
+            },
+        )
+        assert p.status == "ok"
+        assert [what_query.qualifier_level(c.qualifier) for c in p.candidates] == [2, 2]
+
+    def test_strict_greater_than_vs_gte_from_structured_conditions(self, sigil_db: sqlite3.Connection) -> None:
+        eid = _eid_of(sigil_db, 799001)
+        # 篡改展示 text 含误导字符（不碰 extra_json），确认求值只读结构化 conditions
+        res_10 = what_query.lookup_sigil(
+            sigil_db,
+            entity_id=eid,
+            fields=["sigil.secondary_effect"],
+            effect_names=["严格大于"],
+            notes=what_query.parse_sigil_note_spans("水之音10级"),
+        )
+        assert res_10.status == "not_found"
+        assert res_10.items[0].diagnosis == "inactive"
+        assert res_10.items[0].unmet_conditions[0]["op"] == ">"
+        assert res_10.items[0].unmet_conditions[0]["min_level"] == 10
+
+        res_11 = what_query.lookup_sigil(
+            sigil_db,
+            entity_id=eid,
+            fields=["sigil.secondary_effect"],
+            effect_names=["严格大于"],
+            notes=what_query.parse_sigil_note_spans("水之音11级"),
+        )
+        assert res_11.status == "ok"
+        assert res_11.items[0].diagnosis == "active"
+        assert res_11.items[0].level == 1
+
+    def test_missing_notes_unknown_vs_confirmed_lower_bound(self, sigil_db: sqlite3.Connection) -> None:
+        # 只报强攻之音30级：白沙映日 Lv.1 门槛本身就因缺幸运/水而未知（不能回退成 active）
+        q = "《浮光掠影》激活白沙映日只知道强攻之音30级，其他音符未知，能开吗？"
+        report, need_vec = what_rag.needs_semantic_search(sigil_db, q)
+        assert need_vec is False
+        assert report is not None
+        assert report.status == "not_found"
+        assert "未知" in report.content
+        assert "幸运之音" in report.content and "水之音" in report.content
+        assert "已满足激活条件" not in report.content
+
+        eid_fg = _eid_of(sigil_db, 713854)
+        lk_unknown = what_query.lookup_sigil(
+            sigil_db,
+            entity_id=eid_fg,
+            fields=["sigil.secondary_effect"],
+            effect_names=["白沙映日"],
+            notes=what_query.parse_sigil_note_spans(q),
+        )
+        assert lk_unknown.status == "not_found"
+        assert lk_unknown.items[0].diagnosis == "unknown"
+        assert lk_unknown.items[0].missing_notes == ("幸运之音", "水之音")
+
+        # 阶梯共鸣：Lv.1 只需 (强攻>=10, 水>=10)，Lv.2 需 (强攻>20, 水>=20, 幸运>=15)
+        eid_trial = _eid_of(sigil_db, 799001)
+        lk_lb = what_query.lookup_sigil(
+            sigil_db,
+            entity_id=eid_trial,
+            fields=["sigil.secondary_effect"],
+            effect_names=["阶梯共鸣"],
+            notes=what_query.parse_sigil_note_spans("强攻之音30级、水之音30级"),
+        )
+        assert lk_lb.status == "ok"
+        it = lk_lb.items[0]
+        assert it.diagnosis == "confirmed_lower_bound"
+        assert it.level == 1 and it.confirmed_level == 1
+        assert it.next_level == 2
+        assert it.missing_notes == ("幸运之音",)
+
+        r_lb = what_rag.query_text(sigil_db, "《试炼回响》阶梯共鸣 强攻之音30级 水之音30级")
+        assert r_lb.status == "ok"
+        assert "已确认下限" in r_lb.content
+        assert "缺少 幸运之音" in r_lb.content
+        assert "Lv.2 协奏效果" not in r_lb.content
+
+        # 若强攻=15、水=15（虽缺幸运之音，但 Lv.2 已被强攻<=20 证伪），则严格为 active(Lv.1)，非 lower_bound
+        lk_exact_lv1 = what_query.lookup_sigil(
+            sigil_db,
+            entity_id=eid_trial,
+            fields=["sigil.secondary_effect"],
+            effect_names=["阶梯共鸣"],
+            notes=what_query.parse_sigil_note_spans("强攻之音15级、水之音15级"),
+        )
+        assert lk_exact_lv1.status == "ok"
+        assert lk_exact_lv1.items[0].diagnosis == "active"
+        assert lk_exact_lv1.items[0].level == 1
+
+    def test_zero_or_below_lv1_is_inactive(self, sigil_db: sqlite3.Connection) -> None:
+        # 已知某音符为 0：即使没报其他音符，也已经明确未满足 Lv.1 -> inactive
+        r0 = what_rag.query_text(sigil_db, "《浮光掠影》强攻之音0级，协奏能开吗？")
+        assert r0.status == "not_found"
+        assert "未激活" in r0.content
+
+        eid = _eid_of(sigil_db, 713854)
+        lk0 = what_query.lookup_sigil(
+            sigil_db,
+            entity_id=eid,
+            fields=["sigil.secondary_effect"],
+            notes=what_query.parse_sigil_note_spans("强攻之音0级"),
+        )
+        assert lk0.status == "not_found"
+        assert all(it.diagnosis == "inactive" for it in lk0.items)
+
+    def test_conflicting_duplicate_notes_clarify(self, sigil_db: sqlite3.Connection) -> None:
+        q = "《浮光掠影》强攻之音30级、强攻之音10级，协奏能开几档？"
+        r = what_rag.query_text(sigil_db, q)
+        assert r.status == "clarify"
+        assert "矛盾" in r.content
+        assert "强攻之音" in r.content
+
+        p = what_query.run_query(
+            sigil_db,
+            {"mode": "field", "subject": {"name": "浮光掠影", "kind": "sigil"}, "fields": ["协奏"], "query": q},
+        )
+        assert p.status == "clarify"
+        assert p.rejected and p.rejected[0]["reason"] == "note_conflict"
+
+    def test_explicit_tier_with_notes_diagnoses_only_requested_tier(self, sigil_db: sqlite3.Connection) -> None:
+        # 显式请求「5级协奏」+ 部分/不足音符：返回 Lv.5 数值，并仅诊断 Lv.5 条件
+        q = "《浮光掠影》强攻之音75级、水之音75级，5级协奏效果是什么？"
+        r = what_rag.query_text(sigil_db, q)
+        assert r.status == "ok"
+        assert "Lv.5 协奏效果《碧海回音》（已满足激活条件）" in r.content
+        assert "Lv.5 协奏效果《白沙映日》（激活状态未知，缺少音符：幸运之音）" in r.content
+
+        q_low = "《浮光掠影》强攻之音30级、水之音30级，5级协奏效果是什么？"
+        r_low = what_rag.query_text(sigil_db, q_low)
+        assert r_low.status == "ok"
+        assert "Lv.5 协奏效果《碧海回音》（所报音符未满足该档门槛" in r_low.content
+        assert "Lv.5 协奏效果《白沙映日》（所报音符未满足该档门槛" in r_low.content
+        assert "Lv.2" not in r_low.content
+
+
+# ---------------------------------------------------------------- 4. 缺项、同名隔离与 GameKee 单源强制
+
+
+class TestMissingFieldsAndSourceIsolation:
+    def test_710004_no_panel_and_no_secondary_never_drop_into_rag(self, sigil_db: sqlite3.Connection) -> None:
+        for q in ("《诅咒爱河》90级攻击多少？", "《诅咒爱河》协奏效果是什么？"):
+            report, need_vec = what_rag.needs_semantic_search(sigil_db, q)
+            assert need_vec is False, q
+            assert report is not None, q
+            assert report.status == "not_found", q
+            assert report.search_mode == "structured", q
+            assert report.urls == ["https://www.gamekee.com/stellasora/710004.html"], q
+
+    def test_same_name_sigil_vs_monster_isolation(self, sigil_db: sqlite3.Connection, tmp_path: Path) -> None:
+        # 同时存在 708469(sigil) 与 711586(monster)：问秘纹满级主位必中 708469，问弱点必中 711586
+        r_sigil = what_rag.query_text(sigil_db, "翠煌之刃秘纹满级主位特效多少？")
+        assert r_sigil.status == "ok"
+        assert "Lv.6" in r_sigil.content and "45%" in r_sigil.content
+        assert r_sigil.urls == ["https://www.gamekee.com/stellasora/708469.html"]
+
+        r_mon = what_rag.query_text(sigil_db, "翠煌之刃弱点是什么？")
+        assert r_mon.urls == ["https://www.gamekee.com/stellasora/711586.html"]
+        assert "708469" not in r_mon.content
+        assert "原页只有图示" in r_mon.content or "火系" in r_mon.content
+
+        # 只有魔物 711586 时问秘纹主位：明确说不是秘纹，绝不串出魔物内容
+        mon_only_path = tmp_path / "mon_only.sqlite3"
+        what_db.build_from_articles(mon_only_path, [_make_711586_cuihuang_monster()])
+        mon_conn = what_db.open_db(str(mon_only_path), readonly=True)
+        try:
+            r_only = what_rag.query_text(mon_conn, "翠煌之刃秘纹满级主位特效多少？")
+            assert r_only.status == "not_found"
+            assert "魔物" in r_only.content
+            assert r_only.urls == [] and r_only.matched_cids == []
+
+            mon_eid = _eid_of(mon_conn, 711586)
+            lk_mon = what_query.lookup_sigil(
+                mon_conn,
+                entity_id=mon_eid,
+                fields=["sigil.main_effect"],
+            )
+            assert lk_mon.status == "not_found"
+            assert "不是秘纹" in lk_mon.reason
+        finally:
+            mon_conn.close()
+
+    def test_lookup_sigil_rejects_wiki_sigil_and_poisoned_wiki_facts(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "poisoned_sigil.sqlite3"
+        what_db.build_from_articles(db_path, [_make_713854_article()])
+        conn = what_db.open_db(str(db_path))
+        try:
+            wiki_cid = what_db.WIKI_CONTENT_ID_BASE + 201
+            conn.execute(
+                "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,"
+                "source_url,entity_kind,entity_name,entity_name_src,raw_sha256) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    wiki_cid,
+                    "xtlrwiki",
+                    "3002",
+                    "xtlrwiki:201",
+                    "Wiki秘纹",
+                    "ok",
+                    "https://www.xtlrwiki.cc/index.php?oldid=201",
+                    "sigil",
+                    "Wiki秘纹",
+                    "title",
+                    "0" * 64,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) "
+                "VALUES(?,?,?,?,?,?)",
+                (99, "sigil:wiki:201", "sigil", "Wiki秘纹", wiki_cid, "/"),
+            )
+            conn.execute(
+                "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source,source_path,value_text,extra_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    99,
+                    "sigil.main_effect",
+                    "effect:w;level:1",
+                    1,
+                    wiki_cid,
+                    "xtlrwiki",
+                    "/0",
+                    "禁入wiki假数值999%",
+                    "{}",
+                ),
+            )
+            # 同时向 713854 注入一条 wiki 污染行
+            gk_eid = _eid_of(conn, 713854)
+            conn.execute(
+                "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source,source_path,value_text,extra_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    gk_eid,
+                    "sigil.main_effect",
+                    "effect:poison;level:1",
+                    99,
+                    wiki_cid,
+                    "xtlrwiki",
+                    "/poison",
+                    "污染主位999%",
+                    json.dumps({"axis": "main_effect", "effect_key": "poison", "effect_name": "污染", "level": 1}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ro = what_db.open_db(str(db_path), readonly=True)
+        try:
+            lk_wiki = what_query.lookup_sigil(ro, entity_id=99, fields=["sigil.main_effect"])
+            assert lk_wiki.status == "not_found"
+            assert lk_wiki.reason == "non_gamekee_source"
+            assert lk_wiki.items == ()
+
+            gk_eid = _eid_of(ro, 713854)
+            lk_gk = what_query.lookup_sigil(ro, entity_id=gk_eid, fields=["sigil.main_effect"])
+            assert lk_gk.status == "ok"
+            assert len(lk_gk.items) == 1
+            assert "999%" not in (lk_gk.items[0].text or "")
+            assert lk_gk.items[0].source_url == "https://www.gamekee.com/stellasora/713854.html"
+        finally:
+            ro.close()
+
+    def test_pool_pair_explicit_level_never_returns_fake_default_numbers(self, tmp_path: Path) -> None:
+        # 角色 + pool_pair 指向 713854（C1 分档）与一个无分档旧夹具：显式 6 级不得由旧 helper 返回假数字
+        db_path = tmp_path / "pair_sigil.sqlite3"
+        traveler_payload = _sigil_payload(
+            713800,
+            "薇洛(盛夏)",
+            [
+                {
+                    "type": "illustrated-book",
+                    "data": [
+                        {
+                            "type": "character-profile",
+                            "data": {
+                                "name": _editor([_sigil_para("薇洛(盛夏)")]),
+                                "attrList": [
+                                    {"title": _editor([_sigil_para("武器")]), "content": _editor([_sigil_para("微笑警告")])}
+                                ],
+                            },
+                        }
+                    ],
+                    "children": [{"text": ""}],
+                }
+            ],
+        )
+        traveler_payload["data"]["type"] = 1
+        traveler_art = what_parse.parse_detail(traveler_payload["data"], tree_path="/旅人图鉴/薇洛(盛夏)")
+        pool_payload = _sigil_payload(712509, "角色卡池一览", [])
+        pool_art = what_parse.parse_detail(pool_payload["data"], tree_path="/游戏攻略/角色卡池一览")
+        what_db.build_from_articles(db_path, [traveler_art, _make_713854_article(), pool_art])
+        conn = what_db.open_db(str(db_path))
+        try:
+            conn.execute(
+                "INSERT INTO pool_pair(character_name,character_cid,sigil_name,sigil_cid,raw_period,start_date,end_date,is_rerun,source_cid,source_path) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("薇洛(盛夏)", 713800, "浮光掠影", 713854, "26.7.21-26.8.11", "2026-07-21", "2026-08-11", 0, 712509, "/0"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        what_rag.clear_runtime_caches()
+        ro = what_db.open_db(str(db_path), readonly=True)
+        try:
+            r = what_rag.query_text(ro, "薇洛(盛夏)的专武6级主位特效是什么？")
+            assert r.status == "ok"
+            assert "Lv.6" in r.content
+            assert "40%" in r.content and "30%" in r.content
+            assert "默认初始等级数值" not in r.content
+        finally:
+            ro.close()
+            what_rag.clear_runtime_caches()
+
+    def test_legacy_unleveled_pool_pair_explicit_level_refuses_fake_desc(self, tmp_path: Path) -> None:
+        # 缺 moreInfo 的秘纹在生产解析必须阻断；正式 v2 旧库即使有旧无档行，显式 6 级也不得拿无档 desc 冒充 Lv.6
+        legacy_sigil_payload = _sigil_payload(
+            729250,
+            "帐幕下的酣梦",
+            [
+                _skill_block(
+                    "主位效果",
+                    [_sigil_skill_entry(name="帐幕下的酣梦", desc_paras=[_sigil_para("印记伤害提升30%。")], include_more_key=False)],
+                ),
+            ],
+        )
+        with pytest.raises(what_parse.SigilParseError) as exc_info:
+            what_parse.parse_detail(legacy_sigil_payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/帐幕下的酣梦")
+        assert exc_info.value.code == what_sigil_contract.SIGIL_ERR_MISSING_LEVEL
+
+        db_path = tmp_path / "legacy_pair.sqlite3"
+        traveler_payload = _sigil_payload(
+            715315,
+            "优叶",
+            [
+                {
+                    "type": "illustrated-book",
+                    "data": [
+                        {
+                            "type": "character-profile",
+                            "data": {"name": _editor([_sigil_para("优叶")])},
+                        }
+                    ],
+                    "children": [{"text": ""}],
+                }
+            ],
+        )
+        traveler_payload["data"]["type"] = 1
+        traveler_art = what_parse.parse_detail(traveler_payload["data"], tree_path="/旅人图鉴/优叶")
+        pool_payload = _sigil_payload(712509, "角色卡池一览", [])
+        pool_art = what_parse.parse_detail(pool_payload["data"], tree_path="/游戏攻略/角色卡池一览")
+        what_db.build_from_articles(db_path, [traveler_art, pool_art])
+        conn = what_db.open_db(str(db_path))
+        try:
+            conn.execute("PRAGMA user_version = 2")
+            conn.execute(
+                "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) "
+                "VALUES(729250,'gamekee','','729250','帐幕下的酣梦','ok','https://www.gamekee.com/stellasora/729250.html','sigil','帐幕下的酣梦','tree','h_legacy','entity_doc')"
+            )
+            conn.execute(
+                "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) "
+                "VALUES(99,'sigil:729250','sigil','帐幕下的酣梦',729250,'/')"
+            )
+            conn.execute(
+                "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES('帐幕下的酣梦','帐幕下的酣梦',99,'canonical','global')"
+            )
+            conn.execute(
+                "INSERT INTO fact(entity_id,content_id,source,field_key,qualifier,ordinal,source_path,value_text,extra_json) "
+                "VALUES(99,729250,'gamekee','sigil.main_effect','',1,'/0/data/0/data/skillList/0/desc','印记伤害提升30%。','{\"name\":\"帐幕下的酣梦\"}')"
+            )
+            conn.execute(
+                "INSERT INTO pool_pair(character_name,character_cid,sigil_name,sigil_cid,raw_period,start_date,end_date,is_rerun,source_cid,source_path) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("优叶", 715315, "帐幕下的酣梦", 729250, "26.11.13-26.12.04", "2026-11-13", "2026-12-04", 0, 712509, "/0"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        what_rag.clear_runtime_caches()
+        ro = what_db.open_db(str(db_path), readonly=True)
+        try:
+            r = what_rag.query_text(ro, "优叶的专武6级主位特效是什么？")
+            # 只有无分档 desc 时，显式 6 级绝不能把 30% 当成 Lv.6 输出
+            assert "30%" not in r.content
+            assert "没有分档数据" in r.content
+        finally:
+            ro.close()
+            what_rag.clear_runtime_caches()
+
+    def test_precise_vs_rag_parity_across_resonance_and_max_axes(self, sigil_db: sqlite3.Connection) -> None:
+        # 精确链与自然链在同一句多轴/下限/无音符概览下裁定完全一致
+        p_lb = what_query.run_query(
+            sigil_db,
+            {
+                "mode": "field",
+                "subject": {"name": "试炼回响", "kind": "sigil"},
+                "fields": ["协奏"],
+                "effect_names": ["阶梯共鸣"],
+                "query": "《试炼回响》阶梯共鸣 强攻之音30级 水之音30级",
+            },
+        )
+        r_lb = what_rag.query_text(sigil_db, "《试炼回响》阶梯共鸣 强攻之音30级 水之音30级")
+        assert p_lb.status == "ok" and r_lb.status == "ok"
+        assert what_query.qualifier_level(p_lb.candidates[0].qualifier) == 1
+        assert "已确认至少可开 Lv.1" in p_lb.candidates[0].level_note
+        assert "已确认下限，至少可激活 Lv.1" in r_lb.content
+
+        p_max = what_query.run_query(
+            sigil_db,
+            {
+                "mode": "field",
+                "subject": {"name": "浮光掠影", "kind": "sigil"},
+                "fields": ["协奏"],
+                "query": "《浮光掠影》协奏满叠",
+            },
+        )
+        r_max = what_rag.query_text(sigil_db, "《浮光掠影》协奏满叠")
+        assert p_max.status == "ok" and r_max.status == "ok"
+        assert [what_query.qualifier_level(c.qualifier) for c in p_max.candidates] == [5, 5]
+        assert "Lv.5 协奏效果《碧海回音》" in r_max.content
+        assert "Lv.5 协奏效果《白沙映日》" in r_max.content
+
+
+# ---------------------------------------------------------------- 1.6.1 policy coverage
+
+
+# ---------------------------------------------------------------- 合成数据源与夹具
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _valid_traveler_body(pageid: int, name: str) -> Dict[str, Any]:
+    return {
+        "id": pageid,
+        "name": name,
+        "star": "5",
+        "element": "水",
+        "elementId": "1",
+        "faction": ["自由旅人"],
+        "position": ["先锋"],
+        "distance": "近战",
+        "archive": {
+            "name": name,
+            "skill": "战斗",
+            "reason": "旅行",
+            "salary": "无",
+            "weapon": "剑",
+            "address": "米拉什",
+            "birthday": "1月1日",
+            "experience": "旅人",
+            "affiliation": "自由旅人",
+        },
+        "talents": [
+            {
+                "icon": "",
+                "name": "天赋1",
+                "background": "1",
+                "description": "攻击力提升10%。",
+            }
+        ],
+        "abilities": [
+            {
+                "name": "普攻",
+                "icons": [],
+                "effect": "普",
+                "levels": [{"level": 1, "description": "造成100%水系伤害"}],
+            }
+        ],
+        "potentials": [
+            {
+                "tag": "核心潜能",
+                "name": "潜能1",
+                "Build": f"{name}流派1",
+                "icons": [],
+                "effect": "主控",
+                "levels": [{"level": 1, "description": "固定描述"}],
+                "cornericon": "",
+                "image_name": "",
+            }
+        ],
+        "advanceMaterials": [],
+        "skillUpgradeMaterials": [],
+        "gifts": {"prefer": [], "hate": []},
+        "dating": [],
+        "levelMap": {},
+        "customAttrs": {},
+    }
+
+
+def _valid_item_body(pageid: int, name: str) -> Dict[str, Any]:
+    return {
+        "id": str(pageid),
+        "name": name,
+        "desc": f"{name}的描述",
+        "icon": f"https://example.invalid/item_{pageid}.png",
+        "rarity": 3,
+        "literary": f"{name}的风味文本",
+    }
+
+
+def _valid_sigil_body(pageid: int, name: str) -> Dict[str, Any]:
+    return {
+        "id": pageid,
+        "name": name,
+        "note": ["水之音"],
+        "star": "3",
+        "tags": ["801"],
+        "avatar": "avatar.png",
+        "noteId": ["90018"],
+        "poster": "poster.png",
+        "element": "水",
+        "levelMap": {
+            "1": {
+                "sub_attname": "生命",
+                "main_attname": "攻击力",
+                "sub_attvalue": "50",
+                "main_attvalue": "5",
+            }
+        },
+        "position": ["元素"],
+        "elementId": "1",
+        "subEffects": [],
+        "secondaryEffects": [],
+        "customAttrs": {},
+    }
+
+
+def _body_json_for(ns: int, pageid: int, title: str) -> str:
+    short_name = title.split(":", 1)[-1]
+    if ns == 3000:
+        doc = _valid_traveler_body(pageid, short_name)
+    elif ns == 3004:
+        doc = _valid_item_body(pageid, short_name)
+    else:
+        doc = _valid_sigil_body(pageid, short_name)
+    return json.dumps(doc, ensure_ascii=False)
+
+
+class MockWikiServer:
+    """零真实网络的 MediaWiki mock：支持分页、revid 变更、撤页与 429 限流。"""
+
+    def __init__(self, catalog: Dict[int, List[Dict[str, Any]]], *, max_batch: int = 500) -> None:
+        self.catalog = catalog
+        self.max_batch = max_batch
+        self.calls: List[Dict[str, Any]] = []
+        self.failures: Dict[str, List[Any]] = {}
+        self.removed: Set[int] = set()
+        self.body_overrides: Dict[int, Tuple[int, str]] = {}
+
+    def pages(self, ns: int) -> List[Dict[str, Any]]:
+        return [page for page in self.catalog.get(ns, []) if page["pageid"] not in self.removed]
+
+    def bump(self, ns: int, pageid: int, *, revid: int, timestamp: str) -> None:
+        for page in self.catalog[ns]:
+            if page["pageid"] == pageid:
+                page["lastrevid"] = revid
+                page["revisions"][0]["revid"] = revid
+                page["revisions"][0]["timestamp"] = timestamp
+
+    def _ns_for_ids(self, pageids: Sequence[int]) -> int:
+        wanted = set(pageids)
+        for ns, rows in self.catalog.items():
+            if {row["pageid"] for row in rows} & wanted:
+                return ns
+        return 0
+
+    def fetch(self, url: str, *, max_bytes: int, timeout: float) -> collect.WikiResponse:
+        params = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(url).query).items()}
+        if params.get("list") == "allpages":
+            kind = "listing"
+        elif params.get("generator") == "allpages":
+            kind = "revision"
+        else:
+            kind = "content"
+        self.calls.append({"kind": kind, "params": params, "url": url})
+
+        queue = self.failures.get(kind)
+        if queue:
+            head = queue.pop(0)
+            if head is not None:
+                if isinstance(head, collect.WikiResponse):
+                    return head
+                if isinstance(head, int):
+                    return collect.WikiResponse(status=head, headers={"retry-after": "1"})
+                raise head
+
+        if kind == "listing":
+            ns = int(params["apnamespace"])
+            limit = min(int(params.get("aplimit", "500")), self.max_batch)
+            start = params.get("apcontinue")
+            rows = [
+                {"pageid": p["pageid"], "ns": p["ns"], "title": p["title"]}
+                for p in sorted(self.pages(ns), key=lambda row: row["title"])
+            ]
+            idx = [r["title"] for r in rows].index(start) if start and start in [r["title"] for r in rows] else 0
+            window = rows[idx : idx + limit]
+            payload: Dict[str, Any] = {"batchcomplete": True, "query": {"allpages": window}}
+            if idx + limit < len(rows):
+                payload["continue"] = {"apcontinue": rows[idx + limit]["title"], "continue": "-||"}
+            return collect.WikiResponse(status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        if kind == "revision":
+            ns = int(params["gapnamespace"])
+            limit = min(int(params.get("gaplimit", "500")), self.max_batch)
+            start = params.get("gapcontinue")
+            rows = sorted(self.pages(ns), key=lambda row: row["title"])
+            idx = [r["title"] for r in rows].index(start) if start and start in [r["title"] for r in rows] else 0
+            window = rows[idx : idx + limit]
+            payload = {"batchcomplete": True, "query": {"pages": [dict(row) for row in window]}}
+            if idx + limit < len(rows):
+                payload["continue"] = {"gapcontinue": rows[idx + limit]["title"], "continue": "gap||"}
+            return collect.WikiResponse(status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        wanted = [int(x) for x in params["pageids"].split("|")]
+        ns = self._ns_for_ids(wanted)
+        by_id = {p["pageid"]: p for p in self.catalog.get(ns, [])}
+        out_pages: List[Dict[str, Any]] = []
+        for pid in wanted:
+            if pid in self.body_overrides:
+                revid, content = self.body_overrides[pid]
+                src = by_id[pid]
+                out_pages.append(
+                    {
+                        "pageid": pid,
+                        "ns": src["ns"],
+                        "title": src["title"],
+                        "lastrevid": revid,
+                        "revisions": [
+                            {"revid": revid, "timestamp": "2026-12-03T00:00:00Z", "slots": {"main": {"content": content}}}
+                        ],
+                    }
+                )
+                continue
+            page = by_id[pid]
+            rev = page["revisions"][0]
+            out_pages.append(
+                {
+                    "pageid": pid,
+                    "ns": page["ns"],
+                    "title": page["title"],
+                    "lastrevid": rev["revid"],
+                    "revisions": [
+                        {
+                            "revid": rev["revid"],
+                            "timestamp": rev["timestamp"],
+                            "slots": {"main": {"content": _body_json_for(page["ns"], pid, page["title"])}},
+                        }
+                    ],
+                }
+            )
+        payload = {"batchcomplete": True, "query": {"pages": out_pages}}
+        return collect.WikiResponse(status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def content_pageids(self) -> List[int]:
+        out: List[int] = []
+        for call in self.calls:
+            if call["kind"] == "content":
+                out.extend(int(token) for token in call["params"]["pageids"].split("|"))
+        return out
+
+
+def _build_catalog(counts: Optional[Dict[int, int]] = None) -> Dict[int, List[Dict[str, Any]]]:
+    counts = counts or {3000: 3, 3002: 2, 3004: 4}
+    prefixes = {3000: "旅人详情:", 3002: "秘纹详情:", 3004: "道具详情:"}
+    catalog: Dict[int, List[Dict[str, Any]]] = {}
+    pid = 100
+    for ns, total in sorted(counts.items()):
+        rows: List[Dict[str, Any]] = []
+        for idx in range(total):
+            pid += 1
+            rows.append(
+                {
+                    "pageid": pid,
+                    "ns": ns,
+                    "title": f"{prefixes[ns]}条目{idx + 1}",
+                    "lastrevid": 1000 + pid,
+                    "revisions": [{"revid": 1000 + pid, "timestamp": "2026-12-01T00:00:00Z"}],
+                }
+            )
+        catalog[ns] = rows
+    return catalog
+
+
+def _write_legacy_three_ns_snapshot(root: Path, *, include_source_policy: Optional[str] = None) -> Dict[Path, str]:
+    """构造旧三族快照目录并返回所有受保护文件的原始 SHA-256。"""
+    root.mkdir(parents=True, exist_ok=True)
+    cases = [
+        (3000, 101, "旅人详情:条目1", 1101),
+        (3002, 201, "秘纹详情:条目1", 1201),
+        (3004, 301, "道具详情:条目1", 1301),
+    ]
+    pages: List[Dict[str, Any]] = []
+    ns_rows: List[Dict[str, Any]] = []
+    protected: Dict[Path, str] = {}
+    for ns, pid, title, revid in cases:
+        raw = _body_json_for(ns, pid, title).encode("utf-8")
+        rel = f"pages/ns{ns}/{pid}.r{revid}.json"
+        body_file = root / rel
+        body_file.parent.mkdir(parents=True, exist_ok=True)
+        body_file.write_bytes(raw)
+        protected[body_file] = _sha256_file(body_file)
+        pages.append(
+            {
+                "ns": ns,
+                "pageid": pid,
+                "title": title,
+                "revid": revid,
+                "rev_timestamp": "2026-11-01T00:00:00Z",
+                "body_sha256": hashlib.sha256(raw).hexdigest(),
+                "body_bytes": len(raw),
+                "body_path": rel,
+                "fetched_at": "2026-11-01T00:00:00+08:00",
+            }
+        )
+        ns_rows.append({"ns": ns, "label": "", "scanned": 1, "reused": 0, "fetched": 1, "removed": []})
+
+    manifest: Dict[str, Any] = {
+        "schema": collect.SCHEMA,
+        "source": collect.SOURCE,
+        "api_base": collect.API_BASE,
+        "generated_at": "2026-11-01T00:00:00+08:00",
+        "partial": False,
+        "namespaces": ns_rows,
+        "totals": {"pages": 3, "reused": 0, "fetched": 3, "removed": 0},
+        "anomalies": [],
+        "pages": pages,
+    }
+    if include_source_policy is not None:
+        manifest["source_policy"] = include_source_policy
+
+    manifest_path = root / collect.MANIFEST_NAME
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    protected[manifest_path] = _sha256_file(manifest_path)
+
+    checkpoint_path = root / collect.CHECKPOINT_NAME
+    checkpoint_path.write_text(
+        json.dumps(
+            {
+                "source": collect.SOURCE,
+                "api_base": collect.API_BASE,
+                "updated_at": "2026-11-01T00:00:00+08:00",
+                "records": pages,
+            },
+            ensure_ascii=False,
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+    protected[checkpoint_path] = _sha256_file(checkpoint_path)
+
+    report_path = root / collect.RUN_REPORT_NAME
+    report_path.write_text(
+        json.dumps(
+            {
+                "snapshot": str(root),
+                "published": True,
+                "generated_at": "2026-11-01T00:00:00+08:00",
+                "totals": {"pages": 3, "reused": 0, "fetched": 3, "removed": 0},
+            },
+            ensure_ascii=False,
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+    protected[report_path] = _sha256_file(report_path)
+    return protected
+
+
+# ---------------------------------------------------------------- C3 常量与收集行为
+
+
+def test_c3_constants_frozen() -> None:
+    assert what_source_policy.ACTIVE_WIKI_NAMESPACES == frozenset({3000, 3004})
+    assert what_source_policy.DEPRECATED_WIKI_NAMESPACES == frozenset({3002})
+    assert what_source_policy.SOURCE_POLICY == "gk-sigil_xw-3000-3004/v1"
+    assert set(collect.ACTIVE_NAMESPACE_SPECS) == {3000, 3004}
+    assert set(collect.NAMESPACE_SPECS) == {3000, 3002, 3004}
+    assert collect.ALL_NAMESPACE_SPECS == collect.NAMESPACE_SPECS
+
+
+def test_two_ns_cold_start_reuse_removal_and_no_old_body_prune(tmp_path: Path) -> None:
+    root = tmp_path / "snap"
+    fake = MockWikiServer(_build_catalog({3000: 3, 3002: 2, 3004: 4}))
+    client = collect.WikiClient(fetch=fake.fetch, sleep=lambda _s: None)
+
+    report1 = collect.Collector(root, client=client).collect()
+    assert report1.published is True
+    assert report1.source_policy == what_source_policy.SOURCE_POLICY
+    assert report1.partial is False
+    assert report1.production_usable is True
+    assert report1.totals == {"pages": 7, "reused": 0, "fetched": 7, "removed": 0}
+    assert [row["ns"] for row in report1.namespaces] == [3000, 3004]
+    assert [row["scanned"] for row in report1.namespaces] == [3, 4]
+    assert not (root / "pages" / "ns3002").exists()
+
+    # 未发任何 3002 请求
+    scanned_ns = {
+        int(c["params"].get("apnamespace") or c["params"].get("gapnamespace"))
+        for c in fake.calls
+        if c["kind"] in ("listing", "revision")
+    }
+    assert scanned_ns == {3000, 3004}
+
+    manifest = json.loads((root / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    run_report = json.loads((root / collect.RUN_REPORT_NAME).read_text(encoding="utf-8"))
+    assert manifest["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert manifest["partial"] is False
+    assert manifest["production_usable"] is True
+    assert run_report["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert run_report["totals"] == report1.totals
+
+    loaded = what_db.load_wiki_snapshot(root)
+    assert what_source_policy.validate_wiki_snapshot(loaded) == []
+
+    # 二次采集：同 revid 复用，变更 revid 重抓，撤页记录在 totals.removed，且生产禁旧正文剪枝
+    old_first = manifest["pages"][0]
+    removed_rec = manifest["pages"][-1]
+    old_body_path = root / old_first["body_path"]
+    removed_body_path = root / removed_rec["body_path"]
+    assert old_body_path.exists()
+    assert removed_body_path.exists()
+
+    fake.bump(3000, old_first["pageid"], revid=old_first["revid"] + 10, timestamp="2026-12-03T01:00:00Z")
+    fake.removed.add(removed_rec["pageid"])
+    fake.calls.clear()
+
+    client2 = collect.WikiClient(fetch=fake.fetch, sleep=lambda _s: None)
+    report2 = collect.Collector(root, client=client2).collect()
+    assert report2.published is True
+    assert report2.totals == {"pages": 6, "reused": 5, "fetched": 1, "removed": 1}
+    assert fake.content_pageids() == [old_first["pageid"]]
+    # 生产路径不删除旧正文和撤页正文
+    assert old_body_path.exists()
+    assert removed_body_path.exists()
+
+    loaded2 = what_db.load_wiki_snapshot(root)
+    assert what_source_policy.validate_wiki_snapshot(loaded2) == []
+
+
+def test_pagination_rate_limit_and_checkpoint_resume(tmp_path: Path) -> None:
+    root = tmp_path / "snap"
+    catalog = _build_catalog({3000: 10, 3004: 4})
+    fake = MockWikiServer(catalog, max_batch=3)
+
+    # 第一轮：第 1 批（8 页）正常落盘并写 checkpoint，第 2 批连续 429 耗尽
+    fake.failures["content"] = [None, 429, 429, 429]
+
+    sleeps: List[float] = []
+    client1 = collect.WikiClient(fetch=fake.fetch, max_retries=2, sleep=sleeps.append)
+    with pytest.raises(collect.CollectFailed) as caught:
+        collect.Collector(root, client=client1).collect()
+    assert caught.value.reason == "rate_limited"
+    assert sleeps == [1.0, 1.0]
+    assert not (root / collect.MANIFEST_NAME).exists()
+
+    cp_path = root / collect.CHECKPOINT_NAME
+    assert cp_path.exists()
+    cp_payload = json.loads(cp_path.read_text(encoding="utf-8"))
+    assert cp_payload["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert cp_payload["namespaces"] == [3000, 3004]
+    assert len(cp_payload["records"]) == 8
+
+    # 续抓：已完成的 8 页不得重复拉正文，仅拉剩余 2 页 ns3000 + 4 页 ns3004
+    fake.calls.clear()
+    fake.failures.clear()
+    # 清单扫描期间注入一次 429 确认可恢复
+    fake.failures["listing"] = [429]
+    sleeps2: List[float] = []
+    client2 = collect.WikiClient(fetch=fake.fetch, max_retries=2, sleep=sleeps2.append)
+    report = collect.Collector(root, client=client2).collect()
+    assert report.published is True
+    assert report.resumed is True
+    assert report.retries == 1
+    assert sleeps2 == [1.0]
+    assert len(fake.content_pageids()) == 6
+    assert not cp_path.exists()
+    assert what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(root)) == []
+
+
+# ---------------------------------------------------------------- A4 防删保护
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "legacy_three_ns_no_policy",
+        "legacy_three_ns_with_policy_claim",
+        "foreign_policy",
+        "two_ns_missing_policy",
+    ],
+)
+def test_a4_preflight_rejects_incompatible_manifest_zero_network_zero_mutation(
+    tmp_path: Path, scenario: str
+) -> None:
+    root = tmp_path / "legacy"
+    if scenario == "legacy_three_ns_no_policy":
+        protected = _write_legacy_three_ns_snapshot(root, include_source_policy=None)
+    elif scenario == "legacy_three_ns_with_policy_claim":
+        protected = _write_legacy_three_ns_snapshot(
+            root, include_source_policy=what_source_policy.SOURCE_POLICY
+        )
+    elif scenario == "foreign_policy":
+        protected = _write_legacy_three_ns_snapshot(root, include_source_policy="legacy-v0")
+    else:
+        protected = _write_legacy_three_ns_snapshot(root, include_source_policy=None)
+        m_path = root / collect.MANIFEST_NAME
+        manifest = json.loads(m_path.read_text(encoding="utf-8"))
+        manifest["namespaces"] = [r for r in manifest["namespaces"] if r["ns"] != 3002]
+        manifest["pages"] = [p for p in manifest["pages"] if p["ns"] != 3002]
+        manifest["totals"]["pages"] = 2
+        m_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        protected[m_path] = _sha256_file(m_path)
+
+    fake = MockWikiServer(_build_catalog())
+    client = collect.WikiClient(fetch=fake.fetch, sleep=lambda _s: None)
+
+    with pytest.raises(collect.CollectFailed) as caught:
+        collect.Collector(root, client=client).collect()
+
+    assert caught.value.reason == "source_policy_mismatch"
+    assert "备份" in caught.value.message
+    assert fake.calls == []
+    for path, expected_sha in protected.items():
+        assert path.exists(), f"protected file deleted: {path}"
+        assert _sha256_file(path) == expected_sha, f"protected file mutated: {path}"
+
+
+def test_a4_preflight_rejects_incompatible_checkpoint_only_and_ns3002_dir(tmp_path: Path) -> None:
+    # 场景 1：仅存在无 source_policy 的旧断点（含 ns3002 记录）
+    root1 = tmp_path / "cp_only"
+    root1.mkdir(parents=True)
+    cp_path = root1 / collect.CHECKPOINT_NAME
+    cp_path.write_text(
+        json.dumps(
+            {
+                "source": collect.SOURCE,
+                "api_base": collect.API_BASE,
+                "updated_at": "2026-11-01T00:00:00+08:00",
+                "records": [{"ns": 3002, "pageid": 201, "title": "秘纹详情:1", "revid": 1, "rev_timestamp": "t", "body_sha256": "0" * 64, "body_bytes": 2, "body_path": "pages/ns3002/201.r1.json", "fetched_at": "t"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    cp_sha = _sha256_file(cp_path)
+    fake = MockWikiServer(_build_catalog())
+
+    with pytest.raises(collect.CollectFailed) as caught1:
+        collect.Collector(root1, client=collect.WikiClient(fetch=fake.fetch)).collect()
+    assert caught1.value.reason == "source_policy_mismatch"
+    assert fake.calls == []
+    assert _sha256_file(cp_path) == cp_sha
+    assert not (root1 / collect.RUN_REPORT_NAME).exists()
+
+    # 场景 2：目录无 manifest/checkpoint，但存在 pages/ns3002 正文
+    root2 = tmp_path / "dir_ns3002"
+    ns3002_file = root2 / "pages" / "ns3002" / "201.r1201.json"
+    ns3002_file.parent.mkdir(parents=True)
+    ns3002_file.write_text('{"id": 201}', encoding="utf-8")
+    ns3002_sha = _sha256_file(ns3002_file)
+
+    with pytest.raises(collect.CollectFailed) as caught2:
+        collect.Collector(root2, client=collect.WikiClient(fetch=fake.fetch)).collect()
+    assert caught2.value.reason == "source_policy_mismatch"
+    assert fake.calls == []
+    assert _sha256_file(ns3002_file) == ns3002_sha
+
+
+def test_partial_and_historical_3002_not_production_usable(tmp_path: Path) -> None:
+    fake = MockWikiServer(_build_catalog())
+
+    # 显式传 3002 但未传 allow_partial -> 直接拒绝且 0 请求
+    with pytest.raises(collect.CollectFailed) as caught_all:
+        collect.Collector(
+            tmp_path / "all3",
+            client=collect.WikiClient(fetch=fake.fetch),
+            specs=collect.ALL_NAMESPACE_SPECS,
+        ).collect()
+    assert caught_all.value.reason == "source_policy_mismatch"
+    assert fake.calls == []
+
+    # 单族未传 allow_partial -> partial_namespace_request 且 0 请求
+    with pytest.raises(collect.CollectFailed) as caught_single:
+        collect.Collector(
+            tmp_path / "single",
+            client=collect.WikiClient(fetch=fake.fetch),
+            specs={3000: collect.NAMESPACE_SPECS[3000]},
+        ).collect()
+    assert caught_single.value.reason == "partial_namespace_request"
+    assert fake.calls == []
+
+    # allow_partial=True 采集历史 3002：明示非生产可用，且生产 validate_wiki_snapshot 拒绝
+    diag_root = tmp_path / "diag_3002"
+    report_3002 = collect.Collector(
+        diag_root,
+        client=collect.WikiClient(fetch=fake.fetch),
+        specs={3002: collect.NAMESPACE_SPECS[3002]},
+        allow_partial=True,
+    ).collect()
+    assert report_3002.published is True
+    assert report_3002.partial is True
+    assert report_3002.production_usable is False
+    assert report_3002.source_policy is None
+    assert "不可供生产建代" in (report_3002.non_production_reason or "")
+    issues_3002 = {i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(diag_root))}
+    assert {
+        what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+        what_source_policy.ERR_WIKI_PARTIAL_SNAPSHOT,
+        what_source_policy.ERR_WIKI_UNEXPECTED_NAMESPACE,
+        what_source_policy.ERR_WIKI_NAMESPACE_MISSING,
+    } <= issues_3002
+
+    # allow_partial=True 采集单族 3000：同样非生产可用，且生产校验拒绝
+    partial_root = tmp_path / "partial_3000"
+    report_3000 = collect.Collector(
+        partial_root,
+        client=collect.WikiClient(fetch=fake.fetch),
+        specs={3000: collect.NAMESPACE_SPECS[3000]},
+        allow_partial=True,
+    ).collect()
+    assert report_3000.partial is True
+    assert report_3000.production_usable is False
+    issues_3000 = {i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(partial_root))}
+    assert {
+        what_source_policy.ERR_WIKI_PARTIAL_SNAPSHOT,
+        what_source_policy.ERR_WIKI_NAMESPACE_MISSING,
+    } <= issues_3000
+
+
+# ---------------------------------------------------------------- validate_wiki_snapshot 矩阵
+
+
+def _make_valid_two_ns_snapshot(root: Path) -> Path:
+    fake = MockWikiServer(_build_catalog({3000: 2, 3004: 2}))
+    collect.Collector(root, client=collect.WikiClient(fetch=fake.fetch, sleep=lambda _s: None)).collect()
+    return root
+
+
+def _write_manifest(root: Path, manifest: Dict[str, Any]) -> None:
+    (root / collect.MANIFEST_NAME).write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+
+def test_validate_wiki_snapshot_negative_cases(tmp_path: Path) -> None:
+    # 1. 缺源策略
+    r1 = _make_valid_two_ns_snapshot(tmp_path / "s1")
+    m1 = json.loads((r1 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    del m1["source_policy"]
+    _write_manifest(r1, m1)
+    assert what_source_policy.ERR_SOURCE_POLICY_MISMATCH in {
+        i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r1))
+    }
+
+    # 2. partial=True
+    r2 = _make_valid_two_ns_snapshot(tmp_path / "s2")
+    m2 = json.loads((r2 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    m2["partial"] = True
+    _write_manifest(r2, m2)
+    assert what_source_policy.ERR_WIKI_PARTIAL_SNAPSHOT in {
+        i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r2))
+    }
+
+    # 3. 缺活动族（如缺 3004）
+    r3 = _make_valid_two_ns_snapshot(tmp_path / "s3")
+    m3 = json.loads((r3 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    m3["namespaces"] = [row for row in m3["namespaces"] if row["ns"] != 3004]
+    m3["pages"] = [p for p in m3["pages"] if p["ns"] != 3004]
+    m3["totals"]["pages"] = len(m3["pages"])
+    _write_manifest(r3, m3)
+    assert what_source_policy.ERR_WIKI_NAMESPACE_MISSING in {
+        i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r3))
+    }
+
+    # 4. 多出 ns3002
+    r4 = _make_valid_two_ns_snapshot(tmp_path / "s4")
+    m4 = json.loads((r4 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    raw_3002 = _body_json_for(3002, 299, "秘纹详情:非法").encode("utf-8")
+    p_3002 = r4 / "pages" / "ns3002" / "299.r1299.json"
+    p_3002.parent.mkdir(parents=True, exist_ok=True)
+    p_3002.write_bytes(raw_3002)
+    m4["namespaces"].append({"ns": 3002, "label": "秘纹详情", "scanned": 1, "removed": []})
+    m4["pages"].append(
+        {
+            "ns": 3002,
+            "pageid": 299,
+            "title": "秘纹详情:非法",
+            "revid": 1299,
+            "rev_timestamp": "2026-12-03T00:00:00Z",
+            "body_sha256": hashlib.sha256(raw_3002).hexdigest(),
+            "body_bytes": len(raw_3002),
+            "body_path": "pages/ns3002/299.r1299.json",
+            "fetched_at": "2026-12-03T00:00:00+08:00",
+        }
+    )
+    m4["totals"]["pages"] = len(m4["pages"])
+    _write_manifest(r4, m4)
+    assert what_source_policy.ERR_WIKI_UNEXPECTED_NAMESPACE in {
+        i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r4))
+    }
+
+    # 5. scanned 计数不符 / 缺 scanned
+    r5 = _make_valid_two_ns_snapshot(tmp_path / "s5")
+    m5 = json.loads((r5 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    m5["namespaces"][0]["scanned"] = 99
+    _write_manifest(r5, m5)
+    assert what_source_policy.ERR_WIKI_NAMESPACE_COUNT_MISMATCH in {
+        i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r5))
+    }
+
+    # 6. totals.pages / totals.removed 不符
+    r6 = _make_valid_two_ns_snapshot(tmp_path / "s6")
+    m6 = json.loads((r6 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    m6["totals"]["pages"] = 99
+    m6["totals"]["removed"] = 3
+    _write_manifest(r6, m6)
+    page_count_issues = [
+        i for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r6))
+        if i.code == what_source_policy.ERR_WIKI_PAGE_COUNT_MISMATCH
+    ]
+    assert len(page_count_issues) == 2
+
+    # 7. 坏哈希（manifest 记录不变但文件内容篡改）
+    r7 = _make_valid_two_ns_snapshot(tmp_path / "s7")
+    m7 = json.loads((r7 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    (r7 / m7["pages"][0]["body_path"]).write_text('{"tampered": true}', encoding="utf-8")
+    assert what_source_policy.ERR_WIKI_PAGE_MISSING in {
+        i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r7))
+    }
+
+    # 8. 坏 JSON（正文与 manifest 哈希一致，但内容是坏 JSON）-> wiki_page_not_ok
+    r8 = _make_valid_two_ns_snapshot(tmp_path / "s8")
+    m8 = json.loads((r8 / collect.MANIFEST_NAME).read_text(encoding="utf-8"))
+    bad_bytes = b"{not-json"
+    (r8 / m8["pages"][0]["body_path"]).write_bytes(bad_bytes)
+    m8["pages"][0]["body_bytes"] = len(bad_bytes)
+    m8["pages"][0]["body_sha256"] = hashlib.sha256(bad_bytes).hexdigest()
+    _write_manifest(r8, m8)
+    assert what_source_policy.ERR_WIKI_PAGE_NOT_OK in {
+        i.code for i in what_source_policy.validate_wiki_snapshot(what_db.load_wiki_snapshot(r8))
+    }
+
+
+# ---------------------------------------------------------------- validate_staging 矩阵
+
+
+def _seed_staging_db(db_path: Path, *, source_mode: str = what_source_policy.SOURCE_MODE_DUAL) -> sqlite3.Connection:
+    conn = what_db.open_db(str(db_path))
+    what_db.create_schema(conn)
+    what_db.write_meta(
+        conn,
+        {
+            "source_policy": what_source_policy.SOURCE_POLICY,
+            "source_mode": source_mode,
+        },
+    )
+    # 1) GameKee 秘纹（合法）
+    conn.execute(
+        "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+        "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (713854, "gamekee", "", "gamekee:713854", "浮光", "ok", "https://gk/713854", "sigil", "浮光", "title", "a" * 64, "sigil"),
+    )
+    conn.execute(
+        "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(?,?,?,?,?,?)",
+        (1, "sigil:gk:713854", "sigil", "浮光", 713854, "/"),
+    )
+    conn.execute(
+        "INSERT INTO fact(fact_id,entity_id,field_key,qualifier,ordinal,content_id,source,source_path,value_text) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (1, 1, "sigil.main_effect", "effect:main;level:1", 1, 713854, "gamekee", "/0", "主位效果"),
+    )
+    conn.execute(
+        "INSERT INTO source_evidence(evidence_id,fact_id,source,content_id,source_path,ordinal,is_primary,revoked) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (1, 1, "gamekee", 713854, "/0", 0, 1, 0),
+    )
+    conn.execute(
+        "INSERT INTO chunk(chunk_id,content_id,source,source_path,scope,heading,block_kind,body,seg) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (1, 713854, "gamekee", "/0", "wiki", "浮光", "text", "浮光说明", what_db.seg("浮光说明")),
+    )
+    conn.execute(
+        "INSERT INTO rag_doc(doc_id,doc_key,doc_kind,entity_id,content_id,title,tree_path,source,source_url) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (1, "sigil:gk:713854", "sigil", 1, 713854, "浮光", "/秘纹", "gamekee", "https://gk/713854"),
+    )
+    conn.execute(
+        "INSERT INTO rag_chunk(chunk_id,doc_id,content_id,source,source_paths_json,heading_path,body,seg_tokens,chunk_hash,embed_text) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (1, 1, 713854, "gamekee", '["/0"]', "浮光", "浮光说明", "浮光", "h1", "浮光说明"),
+    )
+    conn.execute(
+        "INSERT INTO rag_fts(chunk_id,title_seg,aliases_seg,tree_seg,summary_seg,body_seg) VALUES(?,?,?,?,?,?)",
+        (1, "浮光", "", "秘纹", "", "浮光"),
+    )
+
+    if source_mode == what_source_policy.SOURCE_MODE_DUAL:
+        cid_traveler = what_db.wiki_content_id(3000, 101)
+        cid_item = what_db.wiki_content_id(3004, 301)
+        conn.execute(
+            "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+            "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (cid_traveler, "xtlrwiki", "3000", "3000:101", "旅人详情:艾蕾", "ok", "https://wiki/101", "traveler", "艾蕾", "wiki_page", "b" * 64, "traveler"),
+        )
+        conn.execute(
+            "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+            "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (cid_item, "xtlrwiki", "3004", "3004:301", "道具详情:糖果", "ok", "https://wiki/301", "item", "糖果", "wiki_page", "c" * 64, "item"),
+        )
+        conn.execute(
+            "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(?,?,?,?,?,?)",
+            (2, f"traveler:wiki:{cid_traveler}", "traveler", "艾蕾", cid_traveler, "/"),
+        )
+        conn.execute(
+            "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(?,?,?,?,?,?)",
+            (3, f"item:wiki:{cid_item}", "item", "糖果", cid_item, "/"),
+        )
+        conn.execute(
+            "INSERT INTO fact(fact_id,entity_id,field_key,qualifier,ordinal,content_id,source,source_path,value_text) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (2, 2, "traveler.element", "", 1, cid_traveler, "xtlrwiki", "/element", "水"),
+        )
+        conn.execute(
+            "INSERT INTO source_evidence(evidence_id,fact_id,source,content_id,source_path,ordinal,is_primary,revoked) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (2, 2, "xtlrwiki", cid_traveler, "/element", 0, 1, 0),
+        )
+        conn.execute(
+            "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+            "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (700001, "gamekee", "", "gamekee:700001", "艾蕾", "ok", "https://gk/700001", "traveler", "艾蕾", "title", "d" * 64, "traveler"),
+        )
+        conn.execute(
+            "INSERT INTO source_conflict(conflict_id,fact_id,entity_id,field_key,qualifier,winner_source,"
+            "winner_content_id,loser_source,loser_content_id,loser_source_path,loser_value_text,reason) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (1, 2, 2, "traveler.element", "", "xtlrwiki", cid_traveler, "gamekee", 700001, "/element", "火", "xtlrwiki_priority"),
+        )
+        conn.execute(
+            "INSERT INTO rag_doc(doc_id,doc_key,doc_kind,entity_id,content_id,title,tree_path,source,source_url) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (2, f"item:wiki:{cid_item}", "item", 3, cid_item, "糖果", "/xtlrwiki/item", "xtlrwiki", "https://wiki/301"),
+        )
+        conn.execute(
+            "INSERT INTO rag_chunk(chunk_id,doc_id,content_id,source,source_paths_json,heading_path,body,seg_tokens,chunk_hash,embed_text) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (2, 2, cid_item, "xtlrwiki", '["/desc"]', "糖果", "甜糖果", "糖果", "h2", "甜糖果"),
+        )
+        conn.execute(
+            "INSERT INTO rag_fts(chunk_id,title_seg,aliases_seg,tree_seg,summary_seg,body_seg) VALUES(?,?,?,?,?,?)",
+            (2, "糖果", "", "item", "", "糖果"),
+        )
+    conn.commit()
+    return conn
+
+
+def test_validate_staging_positive_dual_and_gamekee_only(tmp_path: Path) -> None:
+    conn_dual = _seed_staging_db(tmp_path / "dual.sqlite3", source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    try:
+        what_source_policy.validate_staging(conn_dual, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    finally:
+        conn_dual.close()
+
+    conn_gk = _seed_staging_db(tmp_path / "gk.sqlite3", source_mode=what_source_policy.SOURCE_MODE_GAMEKEE_ONLY)
+    try:
+        what_source_policy.validate_staging(conn_gk, source_mode=what_source_policy.SOURCE_MODE_GAMEKEE_ONLY)
+    finally:
+        conn_gk.close()
+
+
+def test_validate_staging_rejects_policy_and_mode_mismatches(tmp_path: Path) -> None:
+    # 1. source_policy 缺失
+    conn1 = _seed_staging_db(tmp_path / "m1.sqlite3")
+    conn1.execute("DELETE FROM meta WHERE key='source_policy'")
+    conn1.commit()
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc1:
+        what_source_policy.validate_staging(conn1, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    assert exc1.value.code == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+    conn1.close()
+
+    # 2. source_mode 不匹配
+    conn2 = _seed_staging_db(tmp_path / "m2.sqlite3", source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc2:
+        what_source_policy.validate_staging(conn2, source_mode=what_source_policy.SOURCE_MODE_GAMEKEE_ONLY)
+    assert exc2.value.code == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+    conn2.close()
+
+    # 3. gamekee_only 下偷塞 xtlrwiki 文章
+    conn3 = _seed_staging_db(tmp_path / "m3.sqlite3", source_mode=what_source_policy.SOURCE_MODE_GAMEKEE_ONLY)
+    cid_3000 = what_db.wiki_content_id(3000, 101)
+    conn3.execute(
+        "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+        "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (cid_3000, "xtlrwiki", "3000", "3000:101", "旅人详情:艾蕾", "ok", "https://wiki/101", "traveler", "艾蕾", "wiki_page", "b" * 64, "traveler"),
+    )
+    conn3.commit()
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc3:
+        what_source_policy.validate_staging(conn3, source_mode=what_source_policy.SOURCE_MODE_GAMEKEE_ONLY)
+    assert exc3.value.code == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+    conn3.close()
+
+    # 4. dual 缺 ns3004
+    conn4 = _seed_staging_db(tmp_path / "m4.sqlite3", source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    cid_item = what_db.wiki_content_id(3004, 301)
+    conn4.execute("DELETE FROM rag_fts WHERE chunk_id=2")
+    conn4.execute("DELETE FROM rag_chunk WHERE content_id=?", (cid_item,))
+    conn4.execute("DELETE FROM rag_doc WHERE content_id=?", (cid_item,))
+    conn4.execute("DELETE FROM entity WHERE content_id=?", (cid_item,))
+    conn4.execute("DELETE FROM article WHERE source='xtlrwiki' AND source_ns='3004'")
+    conn4.commit()
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc4:
+        what_source_policy.validate_staging(conn4, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    assert exc4.value.code == what_source_policy.ERR_WIKI_NAMESPACE_MISSING
+    conn4.close()
+
+
+@pytest.mark.parametrize("table", ["article", "entity", "fact", "source_evidence", "source_conflict", "rag_doc", "rag_chunk"])
+def test_validate_staging_rejects_wiki_sigil_contamination_per_table(tmp_path: Path, table: str) -> None:
+    conn = _seed_staging_db(tmp_path / f"sigil_{table}.sqlite3")
+    try:
+        cid_3002 = what_db.wiki_content_id(3002, 201)
+        if table == "article":
+            conn.execute(
+                "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+                "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (cid_3002, "xtlrwiki", "3002", "3002:201", "秘纹详情:毒", "ok", "https://wiki/201", "sigil", "毒", "wiki_page", "e" * 64, "sigil"),
+            )
+        elif table == "entity":
+            conn.execute(
+                "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(?,?,?,?,?,?)",
+                (99, f"sigil:wiki:{cid_3002}", "sigil", "毒", 713854, "/"),
+            )
+        elif table == "fact":
+            conn.execute(
+                "INSERT INTO fact(fact_id,entity_id,field_key,qualifier,ordinal,content_id,source,source_path,value_text) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (99, 1, "sigil.main_effect", "effect:x;level:1", 1, 713854, "xtlrwiki", "/0", "污染"),
+            )
+            conn.execute(
+                "INSERT INTO source_evidence(evidence_id,fact_id,source,content_id,source_path,ordinal,is_primary,revoked) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (99, 99, "xtlrwiki", 713854, "/0", 0, 1, 0),
+            )
+        elif table == "source_evidence":
+            conn.execute(
+                "INSERT INTO source_evidence(evidence_id,fact_id,source,content_id,source_path,ordinal,is_primary,revoked) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (99, 1, "xtlrwiki", 713854, "/0", 1, 0, 0),
+            )
+        elif table == "source_conflict":
+            conn.execute(
+                "INSERT INTO source_conflict(conflict_id,fact_id,entity_id,field_key,qualifier,winner_source,"
+                "winner_content_id,loser_source,loser_content_id,loser_source_path,loser_value_text,reason) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (99, 1, 1, "sigil.main_effect", "effect:main;level:1", "gamekee", 713854, "xtlrwiki", 713854, "/0", "毒", "leak"),
+            )
+        elif table == "rag_doc":
+            conn.execute(
+                "INSERT INTO rag_doc(doc_id,doc_key,doc_kind,entity_id,content_id,title,tree_path,source,source_url) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (99, "sigil:wiki:99", "sigil", 1, 713854, "秘纹污染", "/xtlrwiki/sigil", "xtlrwiki", "https://wiki/201"),
+            )
+        elif table == "rag_chunk":
+            conn.execute(
+                "INSERT INTO rag_chunk(chunk_id,doc_id,content_id,source,source_paths_json,heading_path,body,seg_tokens,chunk_hash,embed_text) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (99, 2, what_db.wiki_content_id(3004, 301), "xtlrwiki", '["/0"]', "秘纹详情:毒", "污染", "污染", "h99", "污染"),
+            )
+            conn.execute(
+                "INSERT INTO rag_fts(chunk_id,title_seg,aliases_seg,tree_seg,summary_seg,body_seg) VALUES(?,?,?,?,?,?)",
+                (99, "毒", "", "", "", "污染"),
+            )
+        conn.commit()
+        with pytest.raises(what_source_policy.SourcePolicyError) as exc:
+            what_source_policy.validate_staging(conn, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+        assert exc.value.code == what_source_policy.ERR_WIKI_SIGIL_CONTAMINATION
+    finally:
+        conn.close()
+
+
+def test_validate_staging_rejects_integrity_and_fts_failures(tmp_path: Path) -> None:
+    # 1. fact 缺 primary source_evidence
+    conn1 = _seed_staging_db(tmp_path / "int1.sqlite3")
+    conn1.execute("DELETE FROM source_evidence WHERE fact_id=2")
+    conn1.commit()
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc1:
+        what_source_policy.validate_staging(conn1, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    assert exc1.value.code == what_source_policy.ERR_STAGING_INTEGRITY_FAILED
+    conn1.close()
+
+    # 2. rag_fts 与 rag_chunk 脱节
+    conn2 = _seed_staging_db(tmp_path / "int2.sqlite3")
+    conn2.execute("DELETE FROM rag_fts WHERE chunk_id=2")
+    conn2.commit()
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc2:
+        what_source_policy.validate_staging(conn2, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    assert exc2.value.code == what_source_policy.ERR_STAGING_INTEGRITY_FAILED
+    conn2.close()
+
+    # 3. 外键破坏
+    conn3 = _seed_staging_db(tmp_path / "int3.sqlite3")
+    conn3.execute("PRAGMA foreign_keys = OFF")
+    conn3.execute(
+        "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(?,?,?,?,?,?)",
+        (88, "item:gk:999999", "item", "幽灵", 999999, "/"),
+    )
+    conn3.commit()
+    conn3.execute("PRAGMA foreign_keys = ON")
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc3:
+        what_source_policy.validate_staging(conn3, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    assert exc3.value.code == what_source_policy.ERR_STAGING_INTEGRITY_FAILED
+    conn3.close()
+
+    # 4. rag_fts 写入错误词项（与 rag_chunk.seg_tokens 不一致）必被拦截
+    conn4 = _seed_staging_db(tmp_path / "int4.sqlite3")
+    conn4.execute("UPDATE rag_fts SET body_seg = '错误词项' WHERE chunk_id = 1")
+    conn4.commit()
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc4:
+        what_source_policy.validate_staging(conn4, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    assert exc4.value.code == what_source_policy.ERR_STAGING_INTEGRITY_FAILED
+    assert "mismatch" in exc4.value.detail or "rag_fts" in exc4.value.detail
+    conn4.close()
+
+    # 5. chunk_fts 索引被破坏（删除虚表索引行）必被拦截
+    conn5 = _seed_staging_db(tmp_path / "int5.sqlite3")
+    conn5.execute("INSERT INTO chunk_fts(chunk_fts, rowid, seg) VALUES('delete', 1, ?)", (what_db.seg("浮光说明"),))
+    conn5.commit()
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc5:
+        what_source_policy.validate_staging(conn5, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    assert exc5.value.code == what_source_policy.ERR_STAGING_INTEGRITY_FAILED
+    conn5.close()
+
+
+# ---------------------------------------------------------------- 1.6.1 publish coverage
+
+
+# ---------------------------------------------------------------- 合成夹具辅助
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 3, 8, 0, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(seconds=1)
+        return self.now
+
+
+def _publish_para(text: str) -> Dict[str, Any]:
+    return {"type": "paragraph", "children": [{"text": text}]}
+
+
+def _publish_editor(lines: Sequence[str]) -> Dict[str, Any]:
+    return {"type": "simpleEditor", "data": [_publish_para(line) for line in lines]}
+
+
+def _traveler_nodes(name: str = "优叶") -> List[Dict[str, Any]]:
+    return [
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "character-profile",
+                    "data": {
+                        "name": _publish_editor([name]),
+                        "descTitle": _publish_editor(["水系先锋"]),
+                        "desc": _publish_editor([f"{name}的简介。"]),
+                        "attrList": [
+                            {"title": _publish_editor(["生日"]), "content": _publish_editor(["7月7日"])},
+                            {"title": _publish_editor(["所属"]), "content": _publish_editor(["自由旅人"])},
+                        ],
+                        "imageList": ["https://example.invalid/art/youye_1.png"],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "fight-info",
+                    "data": {
+                        "title": "属性",
+                        "levelList": [
+                            {
+                                "level": 90,
+                                "levelInfoList": [
+                                    {"title": _publish_editor(["攻击"]), "content": _publish_editor(["7484"])},
+                                    {"title": _publish_editor(["生命"]), "content": _publish_editor(["12000"])},
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+    ]
+
+
+def _full_sigil_nodes(name: str = "浮光") -> List[Dict[str, Any]]:
+    main_lines: List[str] = []
+    for lv in range(1, 7):
+        main_lines.extend([f"Lv{lv}", f"主位伤害提升{10 + lv * 5}%。"])
+    sec_lines: List[str] = []
+    for lv in range(1, 6):
+        sec_lines.extend(
+            [
+                f"Lv{lv}",
+                f"协奏爆发提升{5 * lv}%。",
+                "激活条件",
+                f"专注之音 ≥ Lv.{lv}",
+                f"技巧之音 ≥ Lv.{lv + 1}",
+            ]
+        )
+    sub_lines: List[str] = []
+    for lv in range(0, 9):
+        sub_lines.extend([f"Lv{lv}", f"进入星塔时，获得水之音{lv + 2}个，每个提升0.5%水系伤害。"])
+
+    return [
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "tab-info",
+                    "data": {
+                        "title": "",
+                        "tabList": [
+                            {"title": "秘纹立绘", "type": "image", "content": ["https://example.invalid/sigil_art.png"]}
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "skill-info",
+                    "data": {
+                        "title": "主位效果",
+                        "isShowTabs": False,
+                        "tabs": [],
+                        "skillList": [
+                            {
+                                "key": "k_main_1",
+                                "name": _publish_editor(["潮汐涌动"]),
+                                "desc": _publish_editor(["主位摘要"]),
+                                "moreInfo": _publish_editor(main_lines),
+                            },
+                            {
+                                "key": "k_sec_1",
+                                "name": _publish_editor(["三音共鸣"]),
+                                "desc": _publish_editor(["协奏摘要"]),
+                                "moreInfo": _publish_editor(sec_lines),
+                            },
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "skill-info",
+                    "data": {
+                        "title": "辅位效果",
+                        "isShowTabs": False,
+                        "tabs": [],
+                        "skillList": [
+                            {
+                                "key": "k_sub_1",
+                                "name": _publish_editor(["水之音"]),
+                                "desc": _publish_editor(["辅位摘要"]),
+                                "moreInfo": _publish_editor(sub_lines),
+                            }
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "fight-info",
+                    "data": {
+                        "title": "属性",
+                        "levelList": [
+                            {
+                                "level": 90,
+                                "levelInfoList": [
+                                    {"title": _publish_editor(["攻击"]), "content": _publish_editor(["981"])},
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "skill-info",
+                    "data": {
+                        "title": "秘纹故事",
+                        "isShowTabs": False,
+                        "tabs": [],
+                        "skillList": [
+                            {
+                                "name": _publish_editor(["故事"]),
+                                "desc": _publish_editor(["这是浮光的秘纹故事正文，保留在独立秘纹故事卡片块中。"]),
+                            }
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+    ]
+
+
+def _pool_table_nodes() -> List[Dict[str, Any]]:
+    return [
+        {"type": "header2", "children": [{"text": "限定招募"}]},
+        {
+            "type": "table",
+            "children": [
+                {
+                    "type": "table-row",
+                    "children": [
+                        {"type": "table-cell", "children": [_publish_para("卡池图")]},
+                        {"type": "table-cell", "children": [_publish_para("旅人 / 秘纹名")]},
+                        {"type": "table-cell", "children": [_publish_para("卡池时间")]},
+                    ],
+                },
+                {
+                    "type": "table-row",
+                    "children": [
+                        {"type": "table-cell", "children": [_publish_para("banner")]},
+                        {"type": "table-cell", "children": [_publish_para("优叶"), _publish_para("浮光")]},
+                        {"type": "table-cell", "children": [_publish_para("2026/10/01~2026/10/20")]},
+                    ],
+                },
+            ],
+        },
+    ]
+
+
+class _FakeGameKee:
+    def __init__(self) -> None:
+        self.articles: Dict[int, Dict[str, Any]] = {}
+
+    def add(
+        self,
+        cid: int,
+        name: str,
+        *,
+        nodes: List[Dict[str, Any]],
+        section: Optional[str] = "旅人图鉴",
+        updated_at: int = 1000,
+    ) -> None:
+        self.articles[cid] = {
+            "cid": cid,
+            "name": name,
+            "nodes": nodes,
+            "section": section,
+            "type": 2,
+            "updated_at": updated_at,
+        }
+
+    def fetch(self, url: str, *, max_bytes: int, timeout: float) -> what_library.FetchResponse:
+        path = urllib.parse.urlparse(url).path
+        if path == what_library.TREE_PATH:
+            groups: Dict[str, List[Tuple[int, str]]] = {}
+            for cid, art in self.articles.items():
+                if art["section"] is not None:
+                    groups.setdefault(art["section"], []).append((cid, art["name"]))
+            data = []
+            for idx, (sec, items) in enumerate(groups.items()):
+                pid = 2000 + idx
+                data.append(
+                    {
+                        "id": pid,
+                        "name": sec,
+                        "type": 1,
+                        "child": [
+                            {
+                                "id": 3000 + idx * 100 + off,
+                                "name": name,
+                                "pid": pid,
+                                "content_id": cid,
+                                "type": 1,
+                                "child": None,
+                            }
+                            for off, (cid, name) in enumerate(items)
+                        ],
+                    }
+                )
+            return _gk_json({"code": 0, "msg": "成功", "data": data})
+        if path == what_library.LIST_PATH:
+            rows = [
+                {
+                    "id": cid,
+                    "type": art["type"],
+                    "title": art["name"],
+                    "updated_at": art["updated_at"],
+                    "entry_id": 9000 + cid,
+                    "summary": "",
+                    "image_num": 0,
+                    "word_count": 10,
+                }
+                for cid, art in sorted(self.articles.items())
+            ]
+            return _gk_json(
+                {
+                    "code": 0,
+                    "msg": "",
+                    "data": rows,
+                    "meta": {"pagination": {"page_no": 1, "limit": 100, "page_total": 1, "total": len(rows)}},
+                }
+            )
+        if path == what_library.HOME_INDEX_PATH:
+            return _gk_json({"code": 0, "msg": "成功", "data": []})
+        if path == what_library.INDEX_V2_PATH:
+            return _gk_json(
+                {
+                    "code": 0,
+                    "msg": "成功",
+                    "data": [
+                        {"module": {"id": 0, "type": 19, "name": "区服"}, "list": [{"id": 132, "name": "国服"}]},
+                        {"module": {"id": 16575, "type": 6, "name": "公告"}, "list": {"132": []}},
+                    ],
+                }
+            )
+        if path == what_library.CDK_LIST_PATH:
+            return _gk_json({"code": 0, "msg": "", "data": [], "meta": {"pagination": {"page_total": 1}}})
+        if path.startswith("/v1/content/detail/"):
+            cid = int(path.rsplit("/", 1)[-1])
+            art = self.articles.get(cid)
+            if art is None:
+                return what_library.FetchResponse(status=404)
+            return _gk_json(
+                {
+                    "code": 0,
+                    "msg": "成功",
+                    "data": {
+                        "id": cid,
+                        "content_id": cid,
+                        "type": art["type"],
+                        "title": art["name"],
+                        "summary": "",
+                        "entry_id": 9000 + cid,
+                        "image_num": 0,
+                        "word_count": 10,
+                        "updated_at": art["updated_at"],
+                        "content_json": json.dumps(art["nodes"], ensure_ascii=False),
+                    },
+                }
+            )
+        return what_library.FetchResponse(status=404)
+
+
+def _gk_json(payload: Dict[str, Any]) -> what_library.FetchResponse:
+    return what_library.FetchResponse(status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _write_gamekee_snapshot(
+    root: Path,
+    entries: Sequence[Tuple[int, str, Optional[str], List[Dict[str, Any]]]],
+) -> Path:
+    detail_dir = root / "raw" / "detail"
+    detail_dir.mkdir(parents=True, exist_ok=True)
+    (root / "raw" / "list").mkdir(parents=True, exist_ok=True)
+    groups: Dict[str, List[Tuple[int, str]]] = {}
+    targets: List[int] = []
+    for cid, name, section, nodes in entries:
+        targets.append(cid)
+        if section is not None:
+            groups.setdefault(section, []).append((cid, name))
+        detail_payload = {
+            "code": 0,
+            "msg": "成功",
+            "data": {
+                "id": cid,
+                "content_id": cid,
+                "type": 2,
+                "title": name,
+                "summary": "",
+                "entry_id": 9000 + cid,
+                "image_num": 0,
+                "word_count": 10,
+                "updated_at": 1000,
+                "content_json": json.dumps(nodes, ensure_ascii=False),
+            },
+        }
+        (detail_dir / f"{cid}.json").write_text(json.dumps(detail_payload, ensure_ascii=False), encoding="utf-8")
+
+    tree_data = []
+    for idx, (sec, items) in enumerate(groups.items()):
+        pid = 2000 + idx
+        tree_data.append(
+            {
+                "id": pid,
+                "name": sec,
+                "type": 1,
+                "child": [
+                    {
+                        "id": 3000 + idx * 100 + off,
+                        "name": name,
+                        "pid": pid,
+                        "content_id": cid,
+                        "type": 1,
+                        "child": None,
+                    }
+                    for off, (cid, name) in enumerate(items)
+                ],
+            }
+        )
+    (root / "raw" / "tree.json").write_text(
+        json.dumps({"code": 0, "msg": "成功", "data": tree_data}, ensure_ascii=False), encoding="utf-8"
+    )
+    (root / "manifest.json").write_text(
+        json.dumps({"targets": targets, "generated_at": "2026-12-03T00:00:00+08:00"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return root
+
+
+def _wiki_traveler_doc(name: str = "优叶") -> Dict[str, Any]:
+    return {
+        "id": "139",
+        "name": name,
+        "star": "5",
+        "element": "水",
+        "faction": ["自由旅人"],
+        "position": ["先锋"],
+        "distance": "近战",
+        "archive": {"name": name, "birthday": "7月7日", "affiliation": "自由旅人"},
+        "talents": [{"name": "天赋一", "description": "水系伤害提升15%。"}],
+        "abilities": [{"name": "普攻", "effect": "普", "levels": [{"level": 1, "description": "造成100%水系伤害"}]}],
+        "potentials": [
+            {
+                "tag": "核心潜能",
+                "name": "潜能一",
+                "Build": f"{name}流派1",
+                "effect": "主控",
+                "levels": [{"level": 1, "description": "固定描述。"}],
+            }
+        ],
+        "gifts": {"hate": [], "prefer": []},
+        "dating": [],
+        "levelMap": {
+            "1": {"Hp": "100", "Atk": "100", "Def": "50", "CritRate": "5%", "CritPower": "150%"},
+            "90": {"Hp": "12000", "Atk": "7484", "Def": "300", "CritRate": "5%", "CritPower": "150%"},
+        },
+        "customAttrs": {},
+    }
+
+
+def _wiki_item_doc(name: str = "奢豪风枪") -> Dict[str, Any]:
+    return {
+        "id": "33033",
+        "name": name,
+        "desc": "用于赠礼，可提升旅人2000点默契。",
+        "icon": "https://example.invalid/item_33033.png",
+        "rarity": 2,
+        "literary": "装点门面的利器。",
+    }
+
+
+def _wiki_sigil_doc(name: str = "泡沫") -> Dict[str, Any]:
+    return {
+        "id": "212008",
+        "name": name,
+        "note": ["水之音"],
+        "noteId": ["90018"],
+        "star": "3",
+        "tags": ["801"],
+        "avatar": "avatar.png",
+        "poster": "poster.png",
+        "element": "水",
+        "elementId": "1",
+        "position": ["元素"],
+        "levelMap": {"1": {"main_attname": "攻击力", "main_attvalue": "5", "sub_attname": "生命", "sub_attvalue": "50"}},
+        "mainEffects": [{"name": "涌水泡沫", "levels": [{"level": "1", "description": "水伤提升6%。"}]}],
+        "secondaryEffects": [],
+        "subEffects": [],
+        "customAttrs": {},
+    }
+
+
+def _write_wiki_snapshot(
+    root: Path,
+    *,
+    namespaces: Sequence[int] = (3000, 3004),
+    source_policy: Optional[str] = what_source_policy.SOURCE_POLICY,
+    partial: bool = False,
+    scanned_override: Optional[Dict[int, int]] = None,
+    totals_pages_override: Optional[int] = None,
+    traveler_revid: int = 5101,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    specs = {
+        3000: (5001, "旅人详情:优叶", "旅人详情", _wiki_traveler_doc("优叶"), traveler_revid),
+        3002: (5003, "秘纹详情:泡沫", "秘纹详情", _wiki_sigil_doc("泡沫"), 5103),
+        3004: (5002, "道具详情:奢豪风枪", "道具详情", _wiki_item_doc("奢豪风枪"), 5102),
+    }
+    pages_meta: List[Dict[str, Any]] = []
+    ns_counts: Dict[int, int] = {}
+    for ns in namespaces:
+        pageid, title, _label, doc, revid = specs[ns]
+        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+        ns_counts[ns] = ns_counts.get(ns, 0) + 1
+        pages_meta.append(
+            {
+                "ns": ns,
+                "pageid": pageid,
+                "title": title,
+                "revid": revid,
+                "rev_timestamp": "2026-12-03T00:00:00Z",
+                "body_sha256": hashlib.sha256(raw).hexdigest(),
+                "body_bytes": len(raw),
+                "body_path": rel,
+                "fetched_at": "2026-12-03T00:00:00+08:00",
+            }
+        )
+
+    ns_rows = []
+    for ns in namespaces:
+        scanned = (scanned_override or {}).get(ns, ns_counts.get(ns, 0))
+        ns_rows.append(
+            {
+                "ns": ns,
+                "label": specs[ns][2],
+                "title_prefix": f"{specs[ns][2]}:",
+                "content_batch": 8 if ns == 3000 else 50,
+                "scanned": scanned,
+                "reused": 0,
+                "fetched": ns_counts.get(ns, 0),
+                "removed": [],
+            }
+        )
+
+    manifest: Dict[str, Any] = {
+        "schema": "what-wiki-snapshot/1",
+        "source": "xtlrwiki",
+        "api_base": "https://www.xtlrwiki.cc/api.php",
+        "generated_at": "2026-12-03T00:00:00+08:00",
+        "partial": partial,
+        "namespaces": ns_rows,
+        "totals": {
+            "pages": len(pages_meta) if totals_pages_override is None else totals_pages_override,
+            "reused": 0,
+            "fetched": len(pages_meta),
+            "removed": 0,
+        },
+        "anomalies": [],
+        "pages": pages_meta,
+    }
+    if source_policy is not None:
+        manifest["source_policy"] = source_policy
+    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    return root
+
+
+# ---------------------------------------------------------------- 1. 资产与正例：两族建库 & GameKee 秘纹卡
+
+
+def test_connections_asset_uses_two_active_wiki_namespaces() -> None:
+    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    ws = cfg["wiki_sources"]
+    assert ws["traveler_ns"] == 3000
+    assert ws["item_ns"] == 3004
+    assert "sigil_ns" not in ws
+    assert ws["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert "ns3002" in ws["note"] or "GameKee" in ws["note"]
+    assert cfg["wiki_entity_links"] == []
+    assert "42 旅人" in cfg["wiki_entity_links_note"]
+    assert "189 道具" in cfg["wiki_entity_links_note"]
+    assert "102 秘纹" not in cfg["wiki_entity_links_note"]
+
+
+def test_dual_source_online_and_offline_build_succeeds_and_projects_rep_sigil_card(tmp_path: Path) -> None:
+    gk_entries = [
+        (700001, "优叶", "旅人图鉴", _traveler_nodes("优叶")),
+        (713854, "浮光", "秘纹图鉴", _full_sigil_nodes("浮光")),
+        (712509, "角色卡池一览", "攻略区", _pool_table_nodes()),
+    ]
+    gk_snap = _write_gamekee_snapshot(tmp_path / "gk_snap", gk_entries)
+    wiki_snap = _write_wiki_snapshot(tmp_path / "wiki_snap")
+
+    # 1) 离线双源构建
+    off_dir = tmp_path / "off_build"
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gk_snap),
+            "--wiki-snapshot",
+            str(wiki_snap),
+            "--build-dir",
+            str(off_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_OK
+    off_db = off_dir / "what.sqlite3"
+    assert off_db.is_file()
+    off_report = json.loads((off_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert off_report["published"] is True
+    assert off_report["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert off_report["source_mode"] == what_source_policy.SOURCE_MODE_DUAL
+    assert off_report["wiki_report"]["pages"] == 2
+    assert set(off_report["wiki_report"]["namespaces"].keys()) == {"3000", "3004"}
+
+    conn = what_db.open_db(str(off_db))
+    try:
+        what_source_policy.validate_staging(conn, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+        meta = what_db.read_meta(conn)
+        assert meta["source_policy"] == what_source_policy.SOURCE_POLICY
+        assert meta["source_mode"] == what_source_policy.SOURCE_MODE_DUAL
+
+        # DB / FTS / source_evidence / rag_doc / rag_chunk 均无 wiki 秘纹
+        assert conn.execute(
+            "SELECT COUNT(*) FROM article WHERE source='xtlrwiki' AND source_ns='3002'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rag_doc WHERE doc_kind='wiki_sigil_card'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM article WHERE source='gamekee' AND entity_kind='sigil'"
+        ).fetchone()[0] == 1
+
+        # GameKee 秘纹卡仅投影代表档（主位/协奏 Lv1、辅位 Lv0），含协奏位置与音符门槛，保留故事与媒体、配套
+        sigil_chunks = conn.execute(
+            "SELECT rc.heading_path, rc.body FROM rag_chunk rc "
+            "JOIN rag_doc rd ON rd.doc_id = rc.doc_id "
+            "WHERE rd.doc_kind = 'sigil_card' ORDER BY rc.chunk_id"
+        ).fetchall()
+        assert [r["heading_path"] for r in sigil_chunks] == ["秘纹效果/特效", "秘纹故事"]
+        eff_body = sigil_chunks[0]["body"]
+        assert "潮汐涌动（Lv.1）：主位伤害提升15%。" in eff_body
+        assert "主位伤害提升40%" not in eff_body  # Lv6 不得膨胀进卡
+        assert "协奏效果" in eff_body and "协奏位置" in eff_body
+        assert "三音共鸣（Lv.1）：协奏爆发提升5%。" in eff_body
+        assert "专注之音" in eff_body and "技巧之音" in eff_body
+        assert "协奏爆发提升25%" not in eff_body  # Lv5 不得膨胀进卡
+        assert "水之音（Lv.0）：进入星塔时，获得水之音2个" in eff_body
+        assert "获得水之音10个" not in eff_body  # Lv8 不得膨胀进卡
+        assert "优叶" in eff_body  # pool_pair 配套角色保留
+        assert "浮光的秘纹故事正文" in sigil_chunks[1]["body"]
+
+        # 媒体记录保留
+        assert conn.execute(
+            "SELECT COUNT(*) FROM media_ref WHERE content_id=713854"
+        ).fetchone()[0] >= 1
+
+        # 协奏位置关键词可在 rag_fts 检索定位
+        fts_hits = conn.execute(
+            "SELECT COUNT(*) FROM rag_fts WHERE rag_fts MATCH '协奏'"
+        ).fetchone()[0]
+        assert fts_hits >= 1
+    finally:
+        conn.close()
+
+    # 2) 线上两源发布
+    upstream = _FakeGameKee()
+    for cid, name, section, nodes in gk_entries:
+        upstream.add(cid, name, section=section, nodes=nodes)
+    lib_root = tmp_path / "lib_dual"
+    library = what_library.WhatLibrary(
+        lib_root,
+        fetch=upstream.fetch,
+        clock=_Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki_snap,
+    )
+    res = library.refresh()
+    assert res.status == what_library.STATUS_PUBLISHED, res.error
+    assert res.source_policy == what_source_policy.SOURCE_POLICY
+    assert res.source_mode == what_source_policy.SOURCE_MODE_DUAL
+    assert res.wiki_pages == 2
+    pointer = json.loads((lib_root / what_library.POINTER_NAME).read_text(encoding="utf-8"))
+    assert pointer["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert pointer["source_mode"] == what_source_policy.SOURCE_MODE_DUAL
+
+    with library.open_current() as (rconn, gen):
+        assert gen.source_policy == what_source_policy.SOURCE_POLICY
+        assert gen.source_mode == what_source_policy.SOURCE_MODE_DUAL
+        assert rconn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    check_conn = what_db.open_db(str(gen.db_path))
+    try:
+        what_source_policy.validate_staging(check_conn, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+    finally:
+        check_conn.close()
+
+
+def test_offline_gamekee_only_explicit_mode_disclosed_and_clean(tmp_path: Path) -> None:
+    gk_snap = _write_gamekee_snapshot(
+        tmp_path / "gk",
+        [(713854, "浮光", "秘纹图鉴", _full_sigil_nodes("浮光"))],
+    )
+    build_dir = tmp_path / "gk_only_out"
+    rc = what_offline.main(["--snapshot", str(gk_snap), "--build-dir", str(build_dir), "build"])
+    assert rc == what_offline.EXIT_OK
+    report = json.loads((build_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert report["published"] is True
+    assert report["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert report["source_mode"] == what_source_policy.SOURCE_MODE_GAMEKEE_ONLY
+    assert report["wiki_report"] is None
+
+    conn = what_db.open_db(str(build_dir / "what.sqlite3"))
+    try:
+        what_source_policy.validate_staging(conn, source_mode=what_source_policy.SOURCE_MODE_GAMEKEE_ONLY)
+        assert conn.execute("SELECT COUNT(*) FROM article WHERE source='xtlrwiki'").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_sigil_card_legacy_no_level_boundary_preserved(tmp_path: Path) -> None:
+    """无 moreInfo 的秘纹在生产解析必须阻断；直接插入旧 SQLite 的无档历史行仍可投影至秘纹卡而不丢失。"""
+    legacy_nodes = [
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "skill-info",
+                    "data": {
+                        "title": "主位效果",
+                        "isShowTabs": False,
+                        "tabs": [],
+                        "skillList": [
+                            {"name": _publish_editor(["旧版无档特效"]), "desc": _publish_editor(["水系伤害提升8%。"])}
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        }
+    ]
+    blocked_art = what_parse.parse_raw_dir_entry(
+        {
+            "code": 0,
+            "msg": "",
+            "data": {
+                "id": 799999,
+                "content_id": 799999,
+                "type": 2,
+                "title": "旧测试秘纹",
+                "content_json": json.dumps(legacy_nodes, ensure_ascii=False),
+            },
+        },
+        tree_path="/秘纹图鉴/旧测试秘纹",
+    )
+    assert blocked_art.status == what_parse.STATUS_SIGIL_ERROR
+    assert any(n.code == what_sigil_contract.SIGIL_ERR_MISSING_LEVEL for n in blocked_art.notes)
+
+    db_path = tmp_path / "legacy_sigil.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        what_db.create_schema(conn)
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute(
+            "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256,doc_role,tree_path) "
+            "VALUES(799999,'gamekee','','799999','旧测试秘纹','ok','https://www.gamekee.com/stellasora/799999.html','sigil','旧测试秘纹','tree','h799','entity_doc','/秘纹图鉴/旧测试秘纹')"
+        )
+        conn.execute(
+            "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) "
+            "VALUES(1,'sigil:799999','sigil','旧测试秘纹',799999,'/')"
+        )
+        conn.execute(
+            "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES('旧测试秘纹','旧测试秘纹',1,'canonical','global')"
+        )
+        conn.execute(
+            "INSERT INTO fact(entity_id,content_id,source,field_key,qualifier,ordinal,source_path,value_text,extra_json) "
+            "VALUES(1,799999,'gamekee','sigil.main_effect','',1,'/0/data/0/data/skillList/0/desc','水系伤害提升8%。','{\"effect_name\":\"旧版无档特效\"}')"
+        )
+        conns = what_cards.load_connections()
+        tok = what_cards.create_jieba_tokenizer(what_cards.build_jieba_vocab(conn, conns))
+        what_cards.project_rag_documents(conn, conns, tok)
+        conn.commit()
+        body = conn.execute(
+            "SELECT rc.body FROM rag_chunk rc JOIN rag_doc rd ON rd.doc_id=rc.doc_id "
+            "WHERE rd.doc_kind='sigil_card'"
+        ).fetchone()["body"]
+        assert "旧版无档特效：水系伤害提升8%。" in body
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 2. 写库边界 & 负例矩阵
+
+
+def test_db_write_boundary_rejects_wiki_sigil_and_allows_gamekee_sigil(tmp_path: Path) -> None:
+    wiki_sigil = what_parse.parse_wiki_page(
+        _wiki_sigil_doc("泡沫"),
+        namespace=3002,
+        pageid=5003,
+        title="秘纹详情:泡沫",
+        revid=5103,
+        rev_timestamp="2026-12-03T00:00:00Z",
+        raw_json=json.dumps(_wiki_sigil_doc("泡沫"), ensure_ascii=False),
+    )
+
+    bad_db = tmp_path / "rejected.sqlite3"
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc1:
+        what_db.build_from_articles(bad_db, [], wiki_pages=[wiki_sigil])
+    assert exc1.value.code == what_source_policy.ERR_WIKI_SIGIL_CONTAMINATION
+    assert not bad_db.exists()
+
+    # 直接调用 insert_articles / _ingest_wiki_pages 同样拦下
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    what_db.create_schema(conn)
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc2:
+        what_db.insert_articles(conn, [], wiki_pages=[wiki_sigil])
+    assert exc2.value.code == what_source_policy.ERR_WIKI_SIGIL_CONTAMINATION
+    assert conn.execute("SELECT COUNT(*) FROM article").fetchone()[0] == 0
+
+    # GameKee article 若落入 3002 保留区间也同样拦下
+    forged_gk = what_parse.ParsedArticle(
+        content_id=what_db.wiki_content_id(3002, 99),
+        title="伪装秘纹",
+        title_alt=None,
+        title_alt_source=None,
+        summary="",
+        list_entry_id=None,
+        type=2,
+        category="秘纹",
+        tree_path="/秘纹/伪装",
+        list_updated_at=None,
+        detail_updated_at=None,
+        word_count=0,
+        image_num=0,
+        status=what_parse.STATUS_OK,
+        schema="block",
+        source_url="https://gk/bad",
+        entity_kind="sigil",
+        entity_name="伪装秘纹",
+        entity_name_source="title",
+        raw_sha256="a" * 64,
+        raw_gzip=b"",
+    )
+    with pytest.raises(what_source_policy.SourcePolicyError) as exc3:
+        what_db.insert_articles(conn, [forged_gk])
+    assert exc3.value.code == what_source_policy.ERR_WIKI_SIGIL_CONTAMINATION
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_code"),
+    [
+        ("missing_3000", what_source_policy.ERR_WIKI_NAMESPACE_MISSING),
+        ("missing_3004", what_source_policy.ERR_WIKI_NAMESPACE_MISSING),
+        ("legacy_three_ns", what_source_policy.ERR_WIKI_UNEXPECTED_NAMESPACE),
+        ("bad_scanned_count", what_source_policy.ERR_WIKI_NAMESPACE_COUNT_MISMATCH),
+        ("bad_totals_pages", what_source_policy.ERR_WIKI_PAGE_COUNT_MISMATCH),
+        ("partial_true", what_source_policy.ERR_WIKI_PARTIAL_SNAPSHOT),
+        ("missing_source_policy", what_source_policy.ERR_SOURCE_POLICY_MISMATCH),
+        ("bad_hash", what_source_policy.ERR_WIKI_PAGE_MISSING),
+        ("bad_json", what_source_policy.ERR_WIKI_PAGE_NOT_OK),
+    ],
+)
+def test_negative_wiki_snapshot_blocks_both_online_and_offline_and_preserves_pointer(
+    tmp_path: Path, scenario: str, expected_code: str
+) -> None:
+    gk_entries = [(700001, "优叶", "旅人图鉴", _traveler_nodes("优叶"))]
+    gk_snap = _write_gamekee_snapshot(tmp_path / "gk", gk_entries)
+    upstream = _FakeGameKee()
+    upstream.add(700001, "优叶", section="旅人图鉴", nodes=_traveler_nodes("优叶"))
+
+    # 先在线建立一个合法初始代
+    good_wiki = _write_wiki_snapshot(tmp_path / "good_wiki")
+    lib_root = tmp_path / "lib"
+    lib_good = what_library.WhatLibrary(
+        lib_root,
+        fetch=upstream.fetch,
+        clock=_Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=good_wiki,
+    )
+    first = lib_good.refresh()
+    assert first.status == what_library.STATUS_PUBLISHED
+    ptr_before = (lib_root / what_library.POINTER_NAME).read_bytes()
+
+    # 构造负例快照
+    bad_wiki = tmp_path / f"bad_{scenario}"
+    if scenario == "missing_3000":
+        _write_wiki_snapshot(bad_wiki, namespaces=(3004,))
+    elif scenario == "missing_3004":
+        _write_wiki_snapshot(bad_wiki, namespaces=(3000,))
+    elif scenario == "legacy_three_ns":
+        _write_wiki_snapshot(bad_wiki, namespaces=(3000, 3002, 3004), source_policy=None)
+    elif scenario == "bad_scanned_count":
+        _write_wiki_snapshot(bad_wiki, scanned_override={3000: 99})
+    elif scenario == "bad_totals_pages":
+        _write_wiki_snapshot(bad_wiki, totals_pages_override=99)
+    elif scenario == "partial_true":
+        _write_wiki_snapshot(bad_wiki, partial=True)
+    elif scenario == "missing_source_policy":
+        _write_wiki_snapshot(bad_wiki, source_policy=None)
+    elif scenario == "bad_hash":
+        _write_wiki_snapshot(bad_wiki)
+        m = json.loads((bad_wiki / "manifest.json").read_text(encoding="utf-8"))
+        (bad_wiki / m["pages"][0]["body_path"]).write_text('{"tampered": true}', encoding="utf-8")
+    elif scenario == "bad_json":
+        _write_wiki_snapshot(bad_wiki)
+        m = json.loads((bad_wiki / "manifest.json").read_text(encoding="utf-8"))
+        bad_bytes = b"{not-json"
+        (bad_wiki / m["pages"][0]["body_path"]).write_bytes(bad_bytes)
+        m["pages"][0]["body_bytes"] = len(bad_bytes)
+        m["pages"][0]["body_sha256"] = hashlib.sha256(bad_bytes).hexdigest()
+        (bad_wiki / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    # 在线：阻断、不回退 GameKee-only、旧指针字节完全不变
+    lib_bad = what_library.WhatLibrary(
+        lib_root,
+        fetch=upstream.fetch,
+        clock=_Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=bad_wiki,
+    )
+    failed = lib_bad.refresh()
+    assert failed.status == what_library.STATUS_FAILED
+    assert failed.error_code == expected_code or (
+        scenario == "legacy_three_ns"
+        and failed.error_code in (what_source_policy.ERR_SOURCE_POLICY_MISMATCH, expected_code)
+    )
+    assert (lib_root / what_library.POINTER_NAME).read_bytes() == ptr_before
+
+    # 离线：阻断、无 final 库
+    off_dir = tmp_path / f"off_{scenario}"
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gk_snap),
+            "--wiki-snapshot",
+            str(bad_wiki),
+            "--build-dir",
+            str(off_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_MANIFEST
+    assert not (off_dir / "what.sqlite3").exists()
+    off_report = json.loads((off_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert off_report["published"] is False
+    codes = {err["code"] for err in off_report["wiki_report"]["manifest_errors"]}
+    assert expected_code in codes
+
+
+def test_bad_revid_identity_mismatch_blocks_online_and_offline(tmp_path: Path) -> None:
+    gk_snap = _write_gamekee_snapshot(tmp_path / "gk", [(700001, "优叶", "旅人图鉴", _traveler_nodes("优叶"))])
+    wiki_snap = _write_wiki_snapshot(tmp_path / "wiki")
+    manifest = json.loads((wiki_snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["pages"][0]["revid"] = 999999  # 文件实际在 r5101，这里制造 revid 不一致但内容路径仍指向文件
+    # 读入时 load_wiki_snapshot 将 manifest revid 传给 parse_wiki_page，再由 validate_wiki_snapshot 检出或与正文冲突；
+    # 同时修改 title 制造 manifest/parsed 身份不一致（manifest title != parsed prefix/name）
+    manifest["pages"][0]["title"] = ""
+    (wiki_snap / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    off_dir = tmp_path / "off_rev"
+    rc = what_offline.main(
+        ["--snapshot", str(gk_snap), "--wiki-snapshot", str(wiki_snap), "--build-dir", str(off_dir), "build"]
+    )
+    assert rc == what_offline.EXIT_MANIFEST
+    assert not (off_dir / "what.sqlite3").exists()
+    off_report = json.loads((off_dir / "build-report.json").read_text(encoding="utf-8"))
+    assert what_source_policy.ERR_WIKI_PAGE_NOT_OK in {
+        e["code"] for e in off_report["wiki_report"]["manifest_errors"]
+    }
+
+
+def test_verify_staging_rejects_fts_and_source_evidence_contamination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """staging 若被注入 source_evidence 缺失或 ns3002 污染，在线与离线闸门均阻断并保旧指针。"""
+    gk_entries = [(700001, "优叶", "旅人图鉴", _traveler_nodes("优叶"))]
+    gk_snap = _write_gamekee_snapshot(tmp_path / "gk", gk_entries)
+    wiki_snap = _write_wiki_snapshot(tmp_path / "wiki")
+    upstream = _FakeGameKee()
+    upstream.add(700001, "优叶", section="旅人图鉴", nodes=_traveler_nodes("优叶"))
+
+    lib_root = tmp_path / "lib"
+    library = what_library.WhatLibrary(
+        lib_root,
+        fetch=upstream.fetch,
+        clock=_Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki_snap,
+    )
+    good = library.refresh()
+    assert good.status == what_library.STATUS_PUBLISHED
+    ptr_before = (lib_root / what_library.POINTER_NAME).read_bytes()
+
+    real_build_staging = what_library.WhatLibrary.build_staging
+
+    def polluted_build_staging(self: Any, *args: Any, **kwargs: Any) -> Any:
+        staging_path, chunks_n, rag_n, rag_items = real_build_staging(self, *args, **kwargs)
+        conn = sqlite3.connect(str(staging_path))
+        try:
+            conn.execute("DELETE FROM source_evidence WHERE is_primary=1")
+            conn.commit()
+        finally:
+            conn.close()
+        return staging_path, chunks_n, rag_n, rag_items
+
+    monkeypatch.setattr(what_library.WhatLibrary, "build_staging", polluted_build_staging)
+    bad = library.refresh()
+    assert bad.status == what_library.STATUS_FAILED
+    assert bad.error_code == "verify_failed"
+    assert what_source_policy.ERR_STAGING_INTEGRITY_FAILED in (bad.error or "")
+    assert (lib_root / what_library.POINTER_NAME).read_bytes() == ptr_before
+
+    # 离线路径注入 FTS 脱节同样阻断且无 final 库
+    off_dir = tmp_path / "off_corrupt_staging"
+    real_build = what_offline.what_db.build_from_articles
+
+    def corrupt_offline_build(path: Any, *args: Any, **kwargs: Any) -> Any:
+        stats = real_build(path, *args, **kwargs)
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute("DELETE FROM rag_fts")
+            conn.commit()
+        finally:
+            conn.close()
+        return stats
+
+    monkeypatch.setattr(what_offline.what_db, "build_from_articles", corrupt_offline_build)
+    rc = what_offline.main(
+        ["--snapshot", str(gk_snap), "--wiki-snapshot", str(wiki_snap), "--build-dir", str(off_dir), "build"]
+    )
+    assert rc == what_offline.EXIT_MANIFEST
+    assert not (off_dir / "what.sqlite3").exists()
+
+
+# ---------------------------------------------------------------- 3. A5 开库策略校验 & 正式 v2 只读兼容
+
+
+def _write_v2_generation(root: Path) -> Tuple[str, bytes]:
+    root.mkdir(parents=True, exist_ok=True)
+    name = "kb-20261126T000000Z"
+    db_path = root / f"{name}.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA journal_mode = DELETE;
+        PRAGMA user_version = 2;
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE article(
+          content_id INTEGER PRIMARY KEY,
+          title TEXT NOT NULL,
+          title_alt TEXT,
+          title_alt_source TEXT,
+          summary TEXT,
+          list_entry_id INTEGER,
+          type INTEGER,
+          category TEXT,
+          tree_path TEXT,
+          list_updated_at INTEGER,
+          detail_updated_at INTEGER,
+          word_count INTEGER,
+          image_num INTEGER,
+          availability TEXT NOT NULL,
+          schema TEXT,
+          source_url TEXT NOT NULL,
+          entity_kind TEXT NOT NULL,
+          entity_name TEXT NOT NULL,
+          entity_name_src TEXT NOT NULL,
+          stat_labels_json TEXT,
+          notes_json TEXT,
+          blocks_json TEXT,
+          raw_sha256 TEXT NOT NULL,
+          raw_gzip BLOB,
+          doc_role TEXT NOT NULL DEFAULT 'article',
+          discovery_source TEXT NOT NULL DEFAULT 'manifest',
+          last_checked_at TEXT,
+          server_id TEXT
+        );
+        CREATE TABLE entity(
+          entity_id INTEGER PRIMARY KEY,
+          source_key TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          canonical_name TEXT NOT NULL,
+          content_id INTEGER,
+          entry_id INTEGER,
+          source_path TEXT NOT NULL
+        );
+        CREATE TABLE fact(
+          entity_id INTEGER NOT NULL,
+          field_key TEXT NOT NULL,
+          qualifier TEXT NOT NULL DEFAULT '',
+          ordinal INTEGER NOT NULL,
+          source_path TEXT NOT NULL,
+          value_text TEXT NOT NULL,
+          extra_json TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO article(content_id,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (700001, "优叶", "ok", "https://www.gamekee.com/stellasora/700001.html", "traveler", "优叶", "title", "a" * 64),
+    )
+    conn.execute(
+        "INSERT INTO entity VALUES(1, 'traveler:700001', 'traveler', '优叶', 700001, NULL, '/')"
+    )
+    conn.execute(
+        "INSERT INTO fact VALUES(1, 'birthday', '', 1, '/', '7月7日', NULL)"
+    )
+    conn.commit()
+    conn.close()
+
+    ptr = {
+        "schema": what_library.POINTER_SCHEMA,
+        "generation": name,
+        "db_file": f"{name}.sqlite3",
+        "built_at": "2026-11-26T00:00:00+00:00",
+        "last_verified": "2026-11-26T00:00:00+00:00",
+        "articles": 1,
+        "listed": 1,
+        "coverage": {},
+        "mode": "lexical_only",
+        "schema_version": 2,
+    }
+    raw = json.dumps(ptr, ensure_ascii=False, indent=1).encode("utf-8")
+    (root / what_library.POINTER_NAME).write_bytes(raw)
+    return name, raw
+
+
+def test_a5_legacy_dev_v3_without_or_wrong_policy_rejected_and_formal_v2_readable(tmp_path: Path) -> None:
+    # 1) 旧 dev v3（指针与库缺少 source_policy，或含不匹配策略）必须被拒开
+    dev_root = tmp_path / "dev_v3"
+    dev_root.mkdir(parents=True)
+    dev_db = dev_root / "kb-dev-v3.sqlite3"
+    conn = what_db.open_db(str(dev_db))
+    what_db.create_schema(conn)
+    conn.execute(
+        "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+        "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (what_db.wiki_content_id(3002, 5003), "xtlrwiki", "3002", "3002:5003", "秘纹详情:泡沫", "ok", "https://wiki/5003", "sigil", "泡沫", "wiki_page", "a" * 64, "sigil"),
+    )
+    conn.commit()
+    conn.close()
+
+    ptr = {
+        "schema": what_library.POINTER_SCHEMA,
+        "generation": "kb-dev-v3",
+        "db_file": "kb-dev-v3.sqlite3",
+        "built_at": "2026-12-01T00:00:00+00:00",
+        "last_verified": "2026-12-01T00:00:00+00:00",
+        "articles": 1,
+        "listed": 1,
+        "schema_version": 3,
+    }
+    (dev_root / what_library.POINTER_NAME).write_text(json.dumps(ptr, ensure_ascii=False), encoding="utf-8")
+
+    dev_lib = what_library.WhatLibrary(dev_root, clock=_Clock(), sleep=lambda _s: None)
+    with pytest.raises(what_library.WhatLibraryUnavailable) as exc1:
+        with dev_lib.open_current():
+            pass
+    assert exc1.value.kind == "schema_upgrade"
+    assert exc1.value.reason == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+    assert "/st_update" in exc1.value.detail
+    assert "/st_update" in exc1.value.user_text
+
+    # 指针伪造了新策略，但 DB meta 仍缺策略/为旧策略 -> 照旧拒开
+    ptr["source_policy"] = what_source_policy.SOURCE_POLICY
+    (dev_root / what_library.POINTER_NAME).write_text(json.dumps(ptr, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(what_library.WhatLibraryUnavailable) as exc2:
+        dev_lib.current_generation_info()
+    assert exc2.value.kind == "schema_upgrade"
+    assert exc2.value.reason == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+
+    # 指针降标为 schema_version=2 但 DB 实际 user_version=3 且无策略 -> 照旧拒开
+    ptr_downgrade = dict(ptr)
+    ptr_downgrade["schema_version"] = 2
+    del ptr_downgrade["source_policy"]
+    (dev_root / what_library.POINTER_NAME).write_text(json.dumps(ptr_downgrade, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(what_library.WhatLibraryUnavailable) as exc3:
+        with dev_lib.open_current():
+            pass
+    assert exc3.value.kind == "schema_upgrade"
+    assert exc3.value.reason == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+
+    # 2) 正式 v2 仍可只读兼容打开，且后续双源发布失败时原 v2 指针字节不变
+    v2_root = tmp_path / "v2"
+    v2_name, v2_ptr_bytes = _write_v2_generation(v2_root)
+    v2_lib = what_library.WhatLibrary(v2_root, clock=_Clock(), sleep=lambda _s: None)
+    with v2_lib.open_current() as (v2_conn, v2_gen):
+        assert v2_gen.name == v2_name
+        assert v2_gen.schema_version == 2
+        row = v2_conn.execute("SELECT value_text FROM fact WHERE field_key='birthday'").fetchone()
+        assert row["value_text"] == "7月7日"
+
+    bad_wiki = _write_wiki_snapshot(tmp_path / "v2_bad_wiki", namespaces=(3000,))
+    upstream = _FakeGameKee()
+    upstream.add(700001, "优叶", section="旅人图鉴", nodes=_traveler_nodes("优叶"))
+    v2_fail = what_library.WhatLibrary(
+        v2_root, fetch=upstream.fetch, clock=_Clock(), sleep=lambda _s: None, verify_ratio=0.0, wiki_snapshot=bad_wiki
+    )
+    res = v2_fail.refresh()
+    assert res.status == what_library.STATUS_FAILED
+    assert res.error_code == what_source_policy.ERR_WIKI_NAMESPACE_MISSING
+    assert (v2_root / what_library.POINTER_NAME).read_bytes() == v2_ptr_bytes
+
+
+# ---------------------------------------------------------------- 4. 离线 no-clobber
+
+
+def test_offline_no_clobber_preserves_existing_db_on_precondition_and_concurrent_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gk_snap = _write_gamekee_snapshot(tmp_path / "gk", [(700001, "优叶", "旅人图鉴", _traveler_nodes("优叶"))])
+    wiki_snap = _write_wiki_snapshot(tmp_path / "wiki")
+    build_dir = tmp_path / "race_out"
+    build_dir.mkdir(parents=True)
+    final_path = build_dir / "what.sqlite3"
+
+    # 1) 已有正式库 -> EXIT_PRECONDITION，字节不动
+    sentinel = b"EXISTING-OFFICIAL-DB-SENTINEL"
+    final_path.write_bytes(sentinel)
+    rc1 = what_offline.main(
+        ["--snapshot", str(gk_snap), "--wiki-snapshot", str(wiki_snap), "--build-dir", str(build_dir), "build"]
+    )
+    assert rc1 == what_offline.EXIT_PRECONDITION
+    assert final_path.read_bytes() == sentinel
+
+    # 2) 并发竞争：校验之后、os.link 之前对方先落了 what.sqlite3 -> EXIT_PUBLISH，不覆盖
+    build_dir2 = tmp_path / "race_out2"
+    final_path2 = build_dir2 / "what.sqlite3"
+    real_verify = what_offline._verify_staging_db
+
+    def create_rival_after_verify(path: Path, *, source_mode: Optional[str] = None) -> Optional[str]:
+        err = real_verify(path, source_mode=source_mode)
+        final_path2.write_bytes(b"RIVAL-PUBLISHED-FIRST")
+        return err
+
+    monkeypatch.setattr(what_offline, "_verify_staging_db", create_rival_after_verify)
+    rc2 = what_offline.main(
+        ["--snapshot", str(gk_snap), "--wiki-snapshot", str(wiki_snap), "--build-dir", str(build_dir2), "build"]
+    )
+    assert rc2 == what_offline.EXIT_PUBLISH
+    assert final_path2.read_bytes() == b"RIVAL-PUBLISHED-FIRST"
+    assert list(build_dir2.glob("staging-*/build.sqlite3"))  # 保留 staging 供复查
+
+
+# ---------------------------------------------------------------- 5. hybrid FAISS 提交门禁（C4 接线）
+
+
+def test_commit_hybrid_faiss_gate_blocks_missing_dim_and_validation_failure_and_allows_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = _FakeGameKee()
+    upstream.add(700001, "优叶", section="旅人图鉴", nodes=_traveler_nodes("优叶"))
+    wiki_snap = _write_wiki_snapshot(tmp_path / "wiki")
+    lib_root = tmp_path / "lib_hybrid"
+    library = what_library.WhatLibrary(
+        lib_root,
+        fetch=upstream.fetch,
+        clock=_Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki_snap,
+    )
+
+    # 先发布一个 lexical_only 代，用于验证失败时旧指针字节完全不变
+    base_res = library.refresh()
+    assert base_res.status == what_library.STATUS_PUBLISHED
+    ptr_before = (lib_root / what_library.POINTER_NAME).read_bytes()
+    gens_before = sorted(p.name for p in lib_root.glob("kb-*.sqlite3"))
+
+    def prepare_once() -> what_library.PreparedStaging:
+        assert library.acquire_write_lease()
+        prep, early = library.prepare_staging_with_lease()
+        assert prep is not None, early.error
+        return prep
+
+    # 1) mode=hybrid 但缺少 faiss_staging_path -> faiss_invalid，不交付、不动指针
+    prep1 = prepare_once()
+    try:
+        res1 = library.commit_prepared_with_lease(
+            prep1,
+            faiss_staging_path=None,
+            mode="hybrid",
+            embed_fingerprint={"dim": 4},
+        )
+    finally:
+        library.release_write_lease()
+    assert res1.status == what_library.STATUS_FAILED
+    assert res1.error_code == "faiss_invalid"
+    assert (lib_root / what_library.POINTER_NAME).read_bytes() == ptr_before
+    assert sorted(p.name for p in lib_root.glob("kb-*.sqlite3")) == gens_before
+
+    # 2) mode=hybrid 但 dim 无效 -> faiss_invalid
+    prep2 = prepare_once()
+    fake_faiss2 = prep2.staging_db.with_suffix(".faiss")
+    fake_faiss2.write_bytes(b"FAKEFAISS")
+    try:
+        res2 = library.commit_prepared_with_lease(
+            prep2,
+            faiss_staging_path=fake_faiss2,
+            mode="hybrid",
+            embed_fingerprint={"model_name": "m"},
+        )
+    finally:
+        library.release_write_lease()
+    assert res2.status == what_library.STATUS_FAILED
+    assert res2.error_code == "faiss_invalid"
+    assert (lib_root / what_library.POINTER_NAME).read_bytes() == ptr_before
+    assert sorted(p.name for p in lib_root.glob("kb-*.sqlite3")) == gens_before
+
+    # 3) mode=hybrid 且 validate_staging_faiss 抛异常 -> faiss_invalid，不交付新代
+    def rejecting_validator(path: Path, *, expected_ids: Set[int], expected_dim: int) -> None:
+        raise ValueError(f"id_map mismatch for {path.name} dim={expected_dim} count={len(expected_ids)}")
+
+    monkeypatch.setattr(what_embed, "validate_staging_faiss", rejecting_validator, raising=False)
+    prep3 = prepare_once()
+    fake_faiss3 = prep3.staging_db.with_suffix(".faiss")
+    fake_faiss3.write_bytes(b"FAKEFAISS")
+    try:
+        res3 = library.commit_prepared_with_lease(
+            prep3,
+            faiss_staging_path=fake_faiss3,
+            mode="hybrid",
+            embed_fingerprint={"dim": 8, "model_name": "bge-m3"},
+        )
+    finally:
+        library.release_write_lease()
+    assert res3.status == what_library.STATUS_FAILED
+    assert res3.error_code == "faiss_invalid"
+    assert (lib_root / what_library.POINTER_NAME).read_bytes() == ptr_before
+    assert sorted(p.name for p in lib_root.glob("kb-*.sqlite3")) == gens_before
+
+    # 4) mode=hybrid 且 validate_staging_faiss 通过 -> 验证传参精确为 rag_items ID 集，成功切代
+    seen_calls: List[Tuple[Path, Set[int], int]] = []
+
+    def accepting_validator(path: Path, *, expected_ids: Set[int], expected_dim: int) -> None:
+        seen_calls.append((path, set(expected_ids), expected_dim))
+
+    monkeypatch.setattr(what_embed, "validate_staging_faiss", accepting_validator, raising=False)
+    prep4 = prepare_once()
+    fake_faiss4 = prep4.staging_db.with_suffix(".faiss")
+    fake_faiss4.write_bytes(b"VALIDFAISS")
+    expected_rag_ids = {int(item[0]) for item in prep4.rag_items}
+    try:
+        res4 = library.commit_prepared_with_lease(
+            prep4,
+            faiss_staging_path=fake_faiss4,
+            mode="hybrid",
+            embed_fingerprint={"dim": 8, "model_name": "bge-m3"},
+        )
+    finally:
+        library.release_write_lease()
+    assert res4.status == what_library.STATUS_PUBLISHED, res4.error
+    assert len(seen_calls) == 1
+    assert seen_calls[0][1] == expected_rag_ids
+    assert seen_calls[0][2] == 8
+    ptr_after = json.loads((lib_root / what_library.POINTER_NAME).read_text(encoding="utf-8"))
+    assert ptr_after["mode"] == "hybrid"
+    assert ptr_after["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert ptr_after["source_mode"] == what_source_policy.SOURCE_MODE_DUAL
+    assert (lib_root / str(ptr_after["faiss_file"])).is_file()
+
+
+def test_audit_wiki_snapshot_and_no_fallback_to_gamekee_only_on_failure(tmp_path: Path) -> None:
+    """audit_wiki_snapshot 从 manifest 真实核验；运行时 wiki 采集/快照失败绝不退回 gamekee_only。"""
+    wiki_snap = _write_wiki_snapshot(tmp_path / "wiki_ok")
+    loaded = what_db.load_wiki_snapshot(wiki_snap)
+    facts = what_db.audit_wiki_snapshot(loaded)
+    assert facts.source_policy == what_source_policy.SOURCE_POLICY
+    assert facts.partial is False
+    assert facts.declared_namespaces == (3000, 3004)
+    assert facts.issues == []
+
+    # 显式 --wiki-snapshot 不存在：不得退回 gamekee_only
+    gk_snap = _write_gamekee_snapshot(tmp_path / "gk", [(700001, "优叶", "旅人图鉴", _traveler_nodes("优叶"))])
+    off_dir = tmp_path / "off_missing_wiki"
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gk_snap),
+            "--wiki-snapshot",
+            str(tmp_path / "missing_wiki"),
+            "--build-dir",
+            str(off_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_PRECONDITION
+    assert not (off_dir / "what.sqlite3").exists()
+
+    # 运行时托管目录存在旧三族快照 -> prepare_staging_with_lease 必须报错，绝不退回 gamekee_only
+    lib_root = tmp_path / "lib_managed"
+    _write_wiki_snapshot(
+        lib_root / what_library.WIKI_SNAPSHOT_DIRNAME,
+        namespaces=(3000, 3002, 3004),
+        source_policy=None,
+    )
+    upstream = _FakeGameKee()
+    upstream.add(700001, "优叶", section="旅人图鉴", nodes=_traveler_nodes("优叶"))
+    library = what_library.WhatLibrary(
+        lib_root,
+        fetch=upstream.fetch,
+        clock=_Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+    )
+    assert library.acquire_write_lease()
+    try:
+        prep, early = library.prepare_staging_with_lease()
+    finally:
+        library.release_write_lease()
+    assert prep is None
+    assert early.status == what_library.STATUS_FAILED
+    assert early.error_code == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+    assert not (lib_root / what_library.POINTER_NAME).exists()
+
+
+def test_713854_empty_more_info_blocks_offline_and_staging_with_sigil_missing_level(tmp_path: Path) -> None:
+    """将 713854 主位 moreInfo.data 置空后，离线 parse_snapshot 与 validate_staging 均阻断并暴露 sigil_missing_level。"""
+    bad_nodes = _full_sigil_nodes("浮光掠影")
+    bad_nodes[1]["data"][0]["data"]["skillList"][0]["moreInfo"]["data"] = []
+    gk_snap = _write_gamekee_snapshot(
+        tmp_path / "gk_bad_713854",
+        [(713854, "浮光掠影", "秘纹图鉴", bad_nodes)],
+    )
+    articles, entries, report = what_offline.parse_snapshot(gk_snap)
+    assert report["blocking"] is True
+    assert len(report["bad_articles"]) == 1
+    assert report["bad_articles"][0]["status"] == what_parse.STATUS_SIGIL_ERROR
+    assert any(
+        n["code"] == what_sigil_contract.SIGIL_ERR_MISSING_LEVEL
+        for n in report["bad_articles"][0]["notes"]
+    )
+    assert any(
+        err["code"] == "bad_article_status"
+        for err in report["manifest_errors"]
+    )
+
+    # build 命令行也必须非零拒绝且不生成 what.sqlite3
+    build_dir = tmp_path / "off_bad_713854"
+    rc = what_offline.main(
+        ["--snapshot", str(gk_snap), "--build-dir", str(build_dir), "build"]
+    )
+    assert rc == what_offline.EXIT_MANIFEST
+    assert not (build_dir / "what.sqlite3").exists()
+
+    # 即使绕过 parse_snapshot 直接把该文章写入 staging 库，validate_staging 也必须拦截并暴露 sigil_missing_level
+    bad_db = tmp_path / "bypass_staging.sqlite3"
+    what_db.build_from_articles(bad_db, articles, entries=entries)
+    conn = what_db.open_db(str(bad_db))
+    try:
+        with pytest.raises(what_source_policy.SourcePolicyError) as exc_info:
+            what_source_policy.validate_staging(
+                conn, source_mode=what_source_policy.SOURCE_MODE_GAMEKEE_ONLY
+            )
+        assert exc_info.value.code == what_source_policy.ERR_STAGING_INTEGRITY_FAILED
+        assert what_sigil_contract.SIGIL_ERR_MISSING_LEVEL in exc_info.value.detail
+    finally:
+        conn.close()
+
+    # 在线 _guard_article 拦截时同样透传原始 sigil_missing_level 详情
+    upstream = _FakeGameKee()
+    upstream.add(713854, "浮光掠影", section="秘纹图鉴", nodes=bad_nodes)
+    lib = what_library.WhatLibrary(
+        tmp_path / "online_bad_713854",
+        fetch=upstream.fetch,
+        clock=_Clock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+    )
+    rep = lib.refresh()
+    assert rep.status == what_library.STATUS_FAILED
+    assert rep.error_code == "bad_article"
+    assert what_sigil_contract.SIGIL_ERR_MISSING_LEVEL in (rep.error or "")
+
+
+def test_external_fts_content_drift_at_row_eleven_blocks_both_staging_checks(tmp_path: Path) -> None:
+    path = tmp_path / "staging.sqlite3"
+    mode = what_source_policy.SOURCE_MODE_GAMEKEE_ONLY
+    conn = what_db.open_db(str(path))
+    try:
+        what_db.create_schema(conn)
+        conn.execute(
+            "INSERT INTO article(content_id,title,availability,source_url,entity_kind,entity_name,"
+            "entity_name_src,raw_sha256) VALUES (1,'test','ok','https://example.invalid','other','test','title','0')"
+        )
+        conn.executemany(
+            "INSERT INTO chunk(chunk_id,content_id,source_path,scope,heading,block_kind,body,seg) "
+            "VALUES (?,1,'/','article','','p',?,?)",
+            [(idx, "body", f"original item{idx}") for idx in range(1, 12)],
+        )
+        what_db.write_meta(conn, {"source_policy": what_source_policy.SOURCE_POLICY, "source_mode": mode})
+        conn.commit()
+    finally:
+        conn.close()
+    library = what_library.WhatLibrary(tmp_path / "runtime")
+    def check() -> None:
+        library.verify_staging(path, expected_articles=1, expected_chunks=11, source_mode=mode)
+    check()
+    assert what_offline._verify_staging_db(path, source_mode=mode) is None
+
+    readonly = what_db.open_db(str(path), readonly=True)
+    try:
+        with pytest.raises(what_source_policy.SourcePolicyError, match="writable staging connection"):
+            what_source_policy.validate_staging(readonly, source_mode=mode)
+    finally:
+        readonly.close()
+
+    conn = what_db.open_db(str(path))
+    try:
+        conn.execute("UPDATE chunk SET seg='replacement' WHERE chunk_id=11")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(what_library._VerifyFailed, match="chunk_fts full integrity-check"):
+        check()
+    assert "chunk_fts full integrity-check" in (what_offline._verify_staging_db(path, source_mode=mode) or "")
+
+
+# ---------------------------------------------------------------- 1.6.1 batch coverage
+
+
+# ---------------------------------------------------------------- 辅助夹具
+
+
+def _make_items(count: int, *, prefix: str = "chunk") -> List[Tuple[int, str, str]]:
+    items: List[Tuple[int, str, str]] = []
+    for idx in range(1, count + 1):
+        text = f"{prefix}-{idx:03d}"
+        items.append((idx, what_cards.chunk_hash_of(text), text))
+    return items
+
+
+def _unit_vec(seed_idx: int, dim: int = 4) -> List[float]:
+    vec = [0.0] * dim
+    vec[seed_idx % dim] = 1.0
+    vec[(seed_idx + 1) % dim] = 0.5
+    return vec
+
+
+def _read_cached_hashes(cache_path: Path) -> set[str]:
+    if not cache_path.is_file():
+        return set()
+    conn = sqlite3.connect(str(cache_path))
+    try:
+        rows = conn.execute("SELECT chunk_hash FROM chunk_vec").fetchall()
+        return {str(r[0]) for r in rows}
+    finally:
+        conn.close()
+
+
+def _good_batch_embed_fn(
+    *,
+    dim: int = 4,
+    model_name: str = "qwen3-emb",
+    recorded_batches: Optional[List[Tuple[List[str], int]]] = None,
+    probe_calls: Optional[List[str]] = None,
+) -> Callable[..., Any]:
+    async def _embed(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        del task_name
+        if text is not None:
+            if probe_calls is not None:
+                probe_calls.append(text)
+            return {"success": True, "embedding": _unit_vec(0, dim), "model_name": model_name}
+        batch = list(texts or [])
+        if recorded_batches is not None:
+            recorded_batches.append((batch, max_concurrent))
+        results = [
+            {"embedding": _unit_vec(sum(ord(ch) for ch in t), dim), "model_name": model_name}
+            for t in batch
+        ]
+        return {"success": True, "results": results}
+
+    return _embed
+
+
+# ---------------------------------------------------------------- 1. 参数默认与边界校验
+
+
+@pytest.mark.asyncio
+async def test_batch_size_and_max_concurrent_defaults_and_validation(tmp_path: Path) -> None:
+    sig = inspect.signature(what_embed.build_faiss_for_staging)
+    assert sig.parameters["batch_size"].default == what_embed.DEFAULT_BATCH_SIZE
+    assert sig.parameters["max_concurrent"].default == 1
+
+    items = _make_items(2)
+    staging = tmp_path / "staging"
+    embed_fn = _good_batch_embed_fn()
+
+    for bad_bs in (0, -1, True, False, "4", 1.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            await what_embed.build_faiss_for_staging(
+                root=tmp_path / "bad_bs",
+                staging_dir=staging,
+                rag_items=items,
+                embed_fn=embed_fn,
+                batch_size=bad_bs,  # type: ignore[arg-type]
+            )
+
+    for bad_mc in (0, -3, True, False, "2", 2.5):
+        with pytest.raises(ValueError, match="max_concurrent"):
+            await what_embed.build_faiss_for_staging(
+                root=tmp_path / "bad_mc",
+                staging_dir=staging,
+                rag_items=items,
+                embed_fn=embed_fn,
+                max_concurrent=bad_mc,  # type: ignore[arg-type]
+            )
+
+
+# ---------------------------------------------------------------- 2. 限并发传参、串行外层与 TypeError 显式暴露
+
+
+@pytest.mark.asyncio
+async def test_max_concurrent_passed_and_no_typeerror_fallback(tmp_path: Path) -> None:
+    # 5 条独立文本：第 1 条探针单发并独立落盘，余下 4 条按 batch_size=3 分为 [3, 1]
+    items = _make_items(5, prefix="conc")
+    recorded_batches: List[Tuple[List[str], int]] = []
+    probe_calls: List[str] = []
+    outer_inflight = 0
+    outer_peak = 0
+
+    base_fn = _good_batch_embed_fn(recorded_batches=recorded_batches, probe_calls=probe_calls)
+
+    async def tracked_fn(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        nonlocal outer_inflight, outer_peak
+        if texts is not None:
+            outer_inflight += 1
+            outer_peak = max(outer_peak, outer_inflight)
+            try:
+                await asyncio.sleep(0.005)
+                return await base_fn(text=text, texts=texts, task_name=task_name, max_concurrent=max_concurrent)
+            finally:
+                outer_inflight -= 1
+        return await base_fn(text=text, texts=texts, task_name=task_name)
+
+    out = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r_ok",
+        staging_dir=tmp_path / "s_ok",
+        rag_items=items,
+        embed_fn=tracked_fn,
+        batch_size=3,
+        max_concurrent=2,
+    )
+    assert out.mode == "hybrid"
+    assert out.failure_code is None
+    assert probe_calls == [items[0][2]]
+    # 外层批次严格串行
+    assert outer_peak == 1
+    # eff_concurrent = min(max_concurrent, len(batch_texts))
+    assert [(len(b), mc) for b, mc in recorded_batches] == [(3, 2), (1, 1)]
+    assert out.reused == 0
+    assert out.computed == 5
+    assert out.reused_unique_hashes == 0
+    assert out.computed_unique_hashes == 5
+    assert out.indexed_chunks == 5
+
+    # SDK 不接收 max_concurrent：必须显式报错 embed_failed，绝不捕获 TypeError 静默降级重试
+    legacy_batch_attempts = 0
+
+    async def legacy_embed_no_max_concurrent(
+        *, text: Optional[str] = None, texts: Optional[Sequence[str]] = None, task_name: str = "embedding"
+    ) -> Dict[str, Any]:
+        nonlocal legacy_batch_attempts
+        del task_name
+        if text is not None:
+            return {"success": True, "embedding": _unit_vec(0), "model_name": "qwen3-emb"}
+        legacy_batch_attempts += 1
+        return {"success": True, "results": [{"embedding": _unit_vec(1), "model_name": "qwen3-emb"} for _ in (texts or [])]}
+
+    out_legacy = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r_legacy",
+        staging_dir=tmp_path / "s_legacy",
+        rag_items=items,
+        embed_fn=legacy_embed_no_max_concurrent,
+        batch_size=3,
+        max_concurrent=1,
+    )
+    assert out_legacy.mode == "lexical_only"
+    assert out_legacy.failure_code == "embed_failed"
+    assert "embed_sdk_contract_mismatch" in (out_legacy.degraded_reason or "")
+    assert out_legacy.faiss_staging_path is None
+    assert legacy_batch_attempts == 0
+
+
+# ---------------------------------------------------------------- 3. 两健康批后第 3 批失败 + 断点重跑增量复用
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_kind", ["429", "timeout", "drift", "partial_nan", "write_failed"])
+async def test_two_healthy_batches_then_third_fails_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_kind: str
+) -> None:
+    # 7 条独立文本：探针 1 条 + 3 批（batch_size=2 -> [2, 2, 2]）
+    items = _make_items(7, prefix=f"resume-{fail_kind}")
+    root = tmp_path / f"root_{fail_kind}"
+    staging = tmp_path / f"staging_{fail_kind}"
+    cache_path = root / "embed_cache.sqlite3"
+
+    batch_call_idx = 0
+    orig_upsert = what_embed._upsert_chunk_vecs
+
+    async def failing_batch3_embed(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        nonlocal batch_call_idx
+        del task_name, max_concurrent
+        if text is not None:
+            return {"success": True, "embedding": _unit_vec(0), "model_name": "qwen3-emb"}
+        batch_call_idx += 1
+        batch = list(texts or [])
+        if batch_call_idx <= 2:
+            return {
+                "success": True,
+                "results": [
+                    {"embedding": _unit_vec(batch_call_idx * 10 + i), "model_name": "qwen3-emb"}
+                    for i, _t in enumerate(batch)
+                ],
+            }
+        # 第 3 批注入故障
+        if fail_kind == "429":
+            return {"success": False, "error": "HTTP 429 rate_limit_exceeded"}
+        if fail_kind == "timeout":
+            raise asyncio.TimeoutError("batch 3 rpc timeout")
+        if fail_kind == "drift":
+            return {
+                "success": True,
+                "results": [
+                    {"embedding": _unit_vec(1), "model_name": "qwen3-emb"},
+                    {"embedding": _unit_vec(2), "model_name": "other-same-dim-emb"},
+                ],
+            }
+        if fail_kind == "partial_nan":
+            # 第 0 项合法、第 1 项 NaN：整批拒收，连第 0 项也不得写入缓存
+            return {
+                "success": True,
+                "results": [
+                    {"embedding": _unit_vec(1), "model_name": "qwen3-emb"},
+                    {"embedding": [float("nan"), 0.0, 0.0, 0.0], "model_name": "qwen3-emb"},
+                ],
+            }
+        return {
+            "success": True,
+            "results": [{"embedding": _unit_vec(30 + i), "model_name": "qwen3-emb"} for i, _ in enumerate(batch)],
+        }
+
+    upsert_calls = 0
+
+    def fail_on_batch3_upsert(path: Path, rows: Sequence[Tuple[Any, ...]]) -> None:
+        nonlocal upsert_calls
+        upsert_calls += 1
+        # 第 1 次=探针，第 2 次=批 1，第 3 次=批 2，第 4 次=批 3
+        if fail_kind == "write_failed" and upsert_calls == 4:
+            raise sqlite3.OperationalError("disk I/O error on batch 3")
+        orig_upsert(path, rows)
+
+    with monkeypatch.context() as mp:
+        if fail_kind == "write_failed":
+            mp.setattr(what_embed, "_upsert_chunk_vecs", fail_on_batch3_upsert)
+        out1 = await what_embed.build_faiss_for_staging(
+            root=root,
+            staging_dir=staging,
+            rag_items=items,
+            embed_fn=failing_batch3_embed,
+            batch_size=2,
+            max_concurrent=1,
+        )
+
+    expected_code = {
+        "429": "embed_rate_limited",
+        "timeout": "embed_timeout",
+        "drift": "embed_model_drift",
+        "partial_nan": "embed_invalid",
+        "write_failed": "embed_cache_write_failed",
+    }[fail_kind]
+    assert out1.mode == "lexical_only"
+    assert out1.failure_code == expected_code
+    assert out1.faiss_staging_path is None
+    assert list(staging.glob("*.faiss")) == []
+    # 探针 + 前两健康批 = 5 条已提交；第 3 批 2 条全部未落盘
+    assert out1.reused == 0
+    assert out1.computed == 5
+    assert out1.reused_unique_hashes == 0
+    assert out1.computed_unique_hashes == 5
+    assert out1.indexed_chunks == 0
+    assert out1.failed > 0
+
+    persisted_hashes = _read_cached_hashes(cache_path)
+    expected_persisted = {item[1] for item in items[:5]}
+    uncommitted = {item[1] for item in items[5:]}
+    assert persisted_hashes == expected_persisted
+    assert persisted_hashes.isdisjoint(uncommitted)
+
+    # 二次重跑：允许 1 次探针，batch 只请求第 3 批未提交的 2 个 unique hash
+    rerun_probes: List[str] = []
+    rerun_batches: List[Tuple[List[str], int]] = []
+    out2 = await what_embed.build_faiss_for_staging(
+        root=root,
+        staging_dir=staging,
+        rag_items=items,
+        embed_fn=_good_batch_embed_fn(recorded_batches=rerun_batches, probe_calls=rerun_probes),
+        batch_size=2,
+        max_concurrent=2,
+    )
+    assert out2.mode == "hybrid"
+    assert out2.failure_code is None
+    assert out2.faiss_staging_path is not None
+    assert out2.faiss_staging_path.is_file()
+    assert len(rerun_probes) == 1
+    assert rerun_batches == [([items[5][2], items[6][2]], 2)]
+    assert out2.reused == 5
+    assert out2.computed == 2
+    assert out2.reused_unique_hashes == 5
+    assert out2.computed_unique_hashes == 2
+    assert out2.indexed_chunks == 7
+    assert out2.failed == 0
+    what_embed.validate_staging_faiss(out2.faiss_staging_path, expected_ids={it[0] for it in items}, expected_dim=4)
+
+
+# ---------------------------------------------------------------- 4. 同 hash 去重、顺序契约与异常批边界
+
+
+@pytest.mark.asyncio
+async def test_dedup_unique_hashes_and_order_preservation(tmp_path: Path) -> None:
+    # 6 个 chunk_id，但只包含 4 个 unique hash（probe h1 被复用两次，batch h2 被复用两次）
+    h1 = what_cards.chunk_hash_of("文本1")
+    h2 = what_cards.chunk_hash_of("文本2")
+    h3 = what_cards.chunk_hash_of("文本3")
+    h4 = what_cards.chunk_hash_of("文本4")
+    items = [
+        (10, h1, "文本1"),
+        (11, h1, "文本1"),
+        (12, h2, "文本2"),
+        (13, h2, "文本2"),
+        (14, h3, "文本3"),
+        (15, h4, "文本4"),
+    ]
+    batches: List[Tuple[List[str], int]] = []
+
+    async def ordered_embed(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        del task_name
+        basis = {
+            "文本1": [1.0, 0.0, 0.0, 0.0],
+            "文本2": [0.0, 1.0, 0.0, 0.0],
+            "文本3": [0.0, 0.0, 1.0, 0.0],
+            "文本4": [0.0, 0.0, 0.0, 1.0],
+        }
+        if text is not None:
+            return {"success": True, "embedding": basis[text], "model_name": "qwen3-emb"}
+        batch = list(texts or [])
+        batches.append((batch, max_concurrent))
+        return {"success": True, "results": [{"embedding": basis[t], "model_name": "qwen3-emb"} for t in batch]}
+
+    out = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r_dedup",
+        staging_dir=tmp_path / "s_dedup",
+        rag_items=items,
+        embed_fn=ordered_embed,
+        batch_size=2,
+        max_concurrent=2,
+    )
+    assert out.mode == "hybrid"
+    assert batches == [(["文本2", "文本3"], 2), (["文本4"], 1)]
+    assert out.reused == 0
+    assert out.computed == 6
+    assert out.reused_unique_hashes == 0
+    assert out.computed_unique_hashes == 4
+    assert out.indexed_chunks == 6
+    assert out.faiss_staging_path is not None
+
+    idx = faiss.read_index(str(out.faiss_staging_path))
+    assert np.allclose(idx.reconstruct(10), [1.0, 0.0, 0.0, 0.0], atol=1e-5)
+    assert np.allclose(idx.reconstruct(11), [1.0, 0.0, 0.0, 0.0], atol=1e-5)
+    assert np.allclose(idx.reconstruct(12), [0.0, 1.0, 0.0, 0.0], atol=1e-5)
+    assert np.allclose(idx.reconstruct(13), [0.0, 1.0, 0.0, 0.0], atol=1e-5)
+    assert np.allclose(idx.reconstruct(14), [0.0, 0.0, 1.0, 0.0], atol=1e-5)
+    assert np.allclose(idx.reconstruct(15), [0.0, 0.0, 0.0, 1.0], atol=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_batch_validation_order_mismatch_and_missing_model(tmp_path: Path) -> None:
+    items = _make_items(3, prefix="bad")
+
+    async def order_mismatch_embed(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        del task_name, max_concurrent, texts
+        if text is not None:
+            return {"success": True, "embedding": _unit_vec(0), "model_name": "qwen3-emb"}
+        return {
+            "success": True,
+            "results": [
+                {"index": 1, "embedding": _unit_vec(1), "model_name": "qwen3-emb"},
+                {"index": 0, "embedding": _unit_vec(2), "model_name": "qwen3-emb"},
+            ],
+        }
+
+    root_ord = tmp_path / "r_ord"
+    out_ord = await what_embed.build_faiss_for_staging(
+        root=root_ord,
+        staging_dir=tmp_path / "s_ord",
+        rag_items=items,
+        embed_fn=order_mismatch_embed,
+        batch_size=2,
+        max_concurrent=2,
+    )
+    assert out_ord.failure_code == "embed_invalid"
+    assert "order_mismatch" in (out_ord.degraded_reason or "")
+    # 批 1 被拒收：只存了探针，批 1 两条未入缓存
+    assert _read_cached_hashes(root_ord / "embed_cache.sqlite3") == {items[0][1]}
+
+    async def count_mismatch_embed(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        del task_name, max_concurrent, texts
+        if text is not None:
+            return {"success": True, "embedding": _unit_vec(0), "model_name": "qwen3-emb"}
+        return {"success": True, "results": [{"embedding": _unit_vec(1), "model_name": "qwen3-emb"}]}
+
+    out_cnt = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r_cnt",
+        staging_dir=tmp_path / "s_cnt",
+        rag_items=items,
+        embed_fn=count_mismatch_embed,
+        batch_size=2,
+        max_concurrent=1,
+    )
+    assert out_cnt.failure_code == "embed_invalid"
+    assert "batch_size_mismatch" in (out_cnt.degraded_reason or "")
+
+    async def missing_model_embed(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        del task_name, max_concurrent, texts
+        if text is not None:
+            return {"success": True, "embedding": _unit_vec(0), "model_name": "qwen3-emb"}
+        return {
+            "success": True,
+            "results": [
+                {"embedding": _unit_vec(1), "model_name": "qwen3-emb"},
+                {"embedding": _unit_vec(2)},
+            ],
+        }
+
+    root_mm = tmp_path / "r_mm"
+    out_mm = await what_embed.build_faiss_for_staging(
+        root=root_mm,
+        staging_dir=tmp_path / "s_mm",
+        rag_items=items,
+        embed_fn=missing_model_embed,
+        batch_size=2,
+        max_concurrent=2,
+    )
+    assert out_mm.failure_code == "embed_model_drift"
+    assert _read_cached_hashes(root_mm / "embed_cache.sqlite3") == {items[0][1]}
+
+
+# ---------------------------------------------------------------- 5. 并发度 1/2/3 各三轮固定延时 stub 实测与 30s 预算核验
+
+
+@pytest.mark.asyncio
+async def test_fixed_delay_concurrency_benchmark_levels_1_2_3(tmp_path: Path) -> None:
+    # 7 条文本：1 条探针 + 1 批 6 条（模拟宿主 EmbeddingServiceClient.embed_texts 按 max_concurrent 信号量并发）
+    items = _make_items(7, prefix="bench")
+    per_item_delay = 0.04
+    summary: Dict[int, Dict[str, Any]] = {}
+
+    for level in (1, 2, 3):
+        round_elapsed: List[float] = []
+        round_peaks: List[int] = []
+        round_requests: List[int] = []
+
+        for round_idx in range(3):
+            active = 0
+            peak = 0
+            requests_count = 0
+
+            async def delayed_stub(
+                *,
+                text: Optional[str] = None,
+                texts: Optional[Sequence[str]] = None,
+                task_name: str = "embedding",
+                max_concurrent: int = 1,
+            ) -> Dict[str, Any]:
+                nonlocal active, peak, requests_count
+                del task_name
+                requests_count += 1
+                if text is not None:
+                    await asyncio.sleep(per_item_delay)
+                    return {"success": True, "embedding": _unit_vec(0), "model_name": "qwen3-emb"}
+
+                batch = list(texts or [])
+                sem = asyncio.Semaphore(max(1, max_concurrent))
+
+                async def _one(idx: int, _item_text: str) -> Dict[str, Any]:
+                    nonlocal active, peak
+                    async with sem:
+                        active += 1
+                        peak = max(peak, active)
+                        try:
+                            await asyncio.sleep(per_item_delay)
+                            return {"embedding": _unit_vec(idx + 1), "model_name": "qwen3-emb"}
+                        finally:
+                            active -= 1
+
+                results = await asyncio.gather(*(_one(i, t) for i, t in enumerate(batch)))
+                return {"success": True, "results": list(results)}
+
+            t0 = time.perf_counter()
+            out = await what_embed.build_faiss_for_staging(
+                root=tmp_path / f"bench_r_{level}_{round_idx}",
+                staging_dir=tmp_path / f"bench_s_{level}_{round_idx}",
+                rag_items=items,
+                embed_fn=delayed_stub,
+                batch_size=6,
+                max_concurrent=level,
+            )
+            dt = time.perf_counter() - t0
+            assert out.mode == "hybrid"
+            assert peak <= level
+            assert peak == level
+            assert dt < 30.0
+            round_elapsed.append(dt)
+            round_peaks.append(peak)
+            round_requests.append(requests_count)
+
+        summary[level] = {
+            "peaks": round_peaks,
+            "requests": round_requests,
+            "median_s": statistics.median(round_elapsed),
+        }
+
+    assert summary[1]["peaks"] == [1, 1, 1]
+    assert summary[2]["peaks"] == [2, 2, 2]
+    assert summary[3]["peaks"] == [3, 3, 3]
+    assert summary[1]["requests"] == [2, 2, 2]
+    assert summary[2]["requests"] == [2, 2, 2]
+    assert summary[3]["requests"] == [2, 2, 2]
+    # 并发 2 与 3 均明显快于并发 1，且 3 不慢于 2
+    assert summary[2]["median_s"] < summary[1]["median_s"] * 0.8
+    assert summary[3]["median_s"] < summary[2]["median_s"] * 0.85
+
+
+# ---------------------------------------------------------------- 6. 批间取消 & commit 事务期间 cancel shield 保护
+
+
+@pytest.mark.asyncio
+async def test_cancel_between_batches_and_during_commit_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 6a) 批间取消：第 1 批提交后置 stop_event，第 2 批绝不执行、无 FAISS
+    items_between = _make_items(5, prefix="cancel_between")
+    root_a = tmp_path / "root_a"
+    staging_a = tmp_path / "staging_a"
+    stop_between = threading.Event()
+    batches_seen: List[List[str]] = []
+    orig_upsert = what_embed._upsert_chunk_vecs
+
+    async def batch1_embed(
+        *,
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "embedding",
+        max_concurrent: int = 1,
+    ) -> Dict[str, Any]:
+        del task_name, max_concurrent
+        if text is not None:
+            return {"success": True, "embedding": _unit_vec(0), "model_name": "qwen3-emb"}
+        batch = list(texts or [])
+        batches_seen.append(batch)
+        return {"success": True, "results": [{"embedding": _unit_vec(i + 1), "model_name": "qwen3-emb"} for i, _ in enumerate(batch)]}
+
+    upsert_step = 0
+
+    def cancel_after_batch1_commit(path: Path, rows: Sequence[Tuple[Any, ...]]) -> None:
+        nonlocal upsert_step
+        orig_upsert(path, rows)
+        upsert_step += 1
+        # 第 1 次=探针，第 2 次=批 1 事务提交完后立刻置取消标记
+        if upsert_step == 2:
+            stop_between.set()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(what_embed, "_upsert_chunk_vecs", cancel_after_batch1_commit)
+        out_a = await what_embed.build_faiss_for_staging(
+            root=root_a,
+            staging_dir=staging_a,
+            rag_items=items_between,
+            embed_fn=batch1_embed,
+            batch_size=2,
+            max_concurrent=1,
+            stop_event=stop_between,
+        )
+
+    assert out_a.mode == "lexical_only"
+    assert out_a.failure_code == "cancelled"
+    assert out_a.faiss_staging_path is None
+    assert list(staging_a.glob("*.faiss")) == []
+    # 批 1 已请求并持久入缓存；批 2 从未发起
+    assert len(batches_seen) == 1
+    assert _read_cached_hashes(root_a / "embed_cache.sqlite3") == {item[1] for item in items_between[:3]}
+    assert out_a.computed == 3
+    assert out_a.computed_unique_hashes == 3
+
+    # 6b) 正在 commit SQLite 事务期间 task.cancel()：shield 等待事务写完才结束、不提交新代 FAISS
+    items_tx = _make_items(3, prefix="cancel_tx")
+    root_b = tmp_path / "root_b"
+    staging_b = tmp_path / "staging_b"
+    stop_tx = threading.Event()
+    tx_entered = threading.Event()
+    tx_release = threading.Event()
+    tx_finished = threading.Event()
+    tx_count = 0
+
+    def blocking_upsert(path: Path, rows: Sequence[Tuple[Any, ...]]) -> None:
+        nonlocal tx_count
+        tx_count += 1
+        # 第 1 次=探针，第 2 次=批 1 commit 事务
+        if tx_count == 2:
+            tx_entered.set()
+            tx_release.wait(5)
+        orig_upsert(path, rows)
+        if tx_count == 2:
+            tx_finished.set()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(what_embed, "_upsert_chunk_vecs", blocking_upsert)
+        task = asyncio.create_task(
+            what_embed.build_faiss_for_staging(
+                root=root_b,
+                staging_dir=staging_b,
+                rag_items=items_tx,
+                embed_fn=_good_batch_embed_fn(),
+                batch_size=2,
+                max_concurrent=2,
+                stop_event=stop_tx,
+            )
+        )
+        assert await asyncio.to_thread(tx_entered.wait, 5)
+        stop_tx.set()
+        task.cancel()
+        await asyncio.sleep(0.05)
+
+        # 工作线程仍在 commit 事务中：shield 保证 task 尚未结束
+        assert not task.done()
+        assert not tx_finished.is_set()
+
+        tx_release.set()
+        out_b = await asyncio.wait_for(task, 5)
+
+    assert tx_finished.is_set()
+    assert out_b.mode == "lexical_only"
+    assert out_b.failure_code == "cancelled"
+    assert out_b.faiss_staging_path is None
+    assert list(staging_b.glob("*.faiss")) == []
+    # shield 确保正在 commit 的批 1 事务完整落盘，未出现半截事务
+    assert _read_cached_hashes(root_b / "embed_cache.sqlite3") == {item[1] for item in items_tx}
+
+    # 6c) 正在构建 FAISS 期间 task.cancel()：shield 等待收尾，不留半成品 .faiss
+    items_faiss = _make_items(2, prefix="cancel_faiss")
+    root_c = tmp_path / "root_c"
+    staging_c = tmp_path / "staging_c"
+    stop_faiss = threading.Event()
+    faiss_entered = threading.Event()
+    faiss_release = threading.Event()
+    orig_build_sync = what_embed._persist_and_build_faiss_sync
+
+    def blocking_faiss_sync(**kwargs: Any) -> Path:
+        faiss_entered.set()
+        faiss_release.wait(5)
+        return orig_build_sync(**kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(what_embed, "_persist_and_build_faiss_sync", blocking_faiss_sync)
+        task_f = asyncio.create_task(
+            what_embed.build_faiss_for_staging(
+                root=root_c,
+                staging_dir=staging_c,
+                rag_items=items_faiss,
+                embed_fn=_good_batch_embed_fn(),
+                batch_size=2,
+                max_concurrent=1,
+                stop_event=stop_faiss,
+            )
+        )
+        assert await asyncio.to_thread(faiss_entered.wait, 5)
+        stop_faiss.set()
+        task_f.cancel()
+        await asyncio.sleep(0.05)
+        assert not task_f.done()
+        faiss_release.set()
+        out_c = await asyncio.wait_for(task_f, 5)
+
+    assert out_c.mode == "lexical_only"
+    assert out_c.failure_code == "cancelled"
+    assert out_c.faiss_staging_path is None
+    assert list(staging_c.glob("*.faiss")) == []
+
+
+# ---------------------------------------------------------------- 1.6.1 replay coverage
+
+
+def _replay_para(text: str = "") -> Dict[str, Any]:
+    return {"type": "paragraph", "children": [{"text": text}]}
+
+
+def _replay_build_leveled_paras(
+    tiers: Sequence[Tuple[int, Sequence[str], Sequence[str]]],
+) -> List[Dict[str, Any]]:
+    paras: List[Dict[str, Any]] = []
+    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
+        if idx > 0:
+            paras.append(_replay_para(""))
+        paras.append(_replay_para(f"Lv{lv}"))
+        for line in body_lines:
+            paras.append(_replay_para(line))
+        if cond_lines:
+            paras.append(_replay_para("激活条件："))
+            for cline in cond_lines:
+                paras.append(_replay_para(cline))
+    return paras
+
+
+def _replay_skill_entry(
+    *,
+    name: str,
+    key: str,
+    more_paras: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "key": key,
+        "name": _editor([_replay_para(name)]),
+        "desc": _editor([_replay_para(f"{name}简述")]),
+        "moreInfo": _editor(more_paras),
+    }
+
+
+def _replay_fight_block(levels: Sequence[Tuple[int, int, int]]) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "fight-info",
+                "data": {
+                    "title": "属性",
+                    "levelList": [
+                        {
+                            "level": lv,
+                            "levelInfoList": [
+                                {"title": _editor([_replay_para("攻击")]), "content": _editor([_replay_para(str(atk))])},
+                                {"title": _editor([_replay_para("生命")]), "content": _editor([_replay_para(str(hp))])},
+                            ],
+                        }
+                        for lv, atk, hp in levels
+                    ],
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _build_temp_dual_db(tmp_path: Path) -> Path:
+    """用 GameKee (C1 秘纹) + 两族 xtlrwiki (3000/3004) 离线构建临时正式库。"""
+    gk_root = tmp_path / "gk"
+    (gk_root / "raw" / "list").mkdir(parents=True)
+    (gk_root / "raw" / "detail").mkdir(parents=True)
+
+    fuguang_blocks = [
+        _replay_fight_block([(1, 100, 500), (90, 981, 12000)]),
+        _skill_block(
+            "主位效果",
+            [
+                _replay_skill_entry(
+                    name="浮光掠影",
+                    key="fg_main",
+                    more_paras=_replay_build_leveled_paras(
+                        [
+                            (lv, [f"全队水系伤害提升{15 + lv * 5}%，暴伤提升{10 + lv * 3}%。"], [])
+                            if lv != 6
+                            else (6, ["全队水系伤害提升40%，暴伤提升30%。"], [])
+                            for lv in range(1, 7)
+                        ]
+                    ),
+                ),
+                _replay_skill_entry(
+                    name="白沙映日",
+                    key="fg_sec_1",
+                    more_paras=_replay_build_leveled_paras(
+                        [
+                            (
+                                lv,
+                                [f"水系角色技能伤害提升{lv * 5}%。"],
+                                [
+                                    f"强攻之音≥Lv.{lv * 10}",
+                                    f"水之音≥Lv.{lv * 10}",
+                                    f"幸运之音≥Lv.{lv * 10}",
+                                ],
+                            )
+                            for lv in range(1, 6)
+                        ]
+                    ),
+                ),
+            ],
+        ),
+        _skill_block(
+            "辅位效果",
+            [
+                _replay_skill_entry(
+                    name="水之音",
+                    key="fg_sub_1",
+                    more_paras=_replay_build_leveled_paras(
+                        [
+                            (lv, [f"进入星塔时，获得水之音{2 + lv // 2}个，每个提升0.3%水系伤害。"], [])
+                            if lv not in (0, 8)
+                            else (
+                                lv,
+                                [
+                                    f"进入星塔时，获得水之音{2 if lv == 0 else 4}个，每个提升"
+                                    f"{'0.3%' if lv == 0 else '1.0%'}水系伤害。"
+                                ],
+                                [],
+                            )
+                            for lv in range(0, 9)
+                        ]
+                    ),
+                )
+            ],
+        ),
+    ]
+
+    zuzhou_blocks = [
+        _skill_block(
+            "主位效果",
+            [
+                _replay_skill_entry(
+                    name="诅咒爱河",
+                    key="zz_main",
+                    more_paras=_replay_build_leveled_paras(
+                        [(lv, [f"诅咒爱河主位 Lv.{lv} 伤害提升{lv * 5}%。"], []) for lv in range(1, 7)]
+                    ),
+                )
+            ],
+        ),
+        _skill_block(
+            "辅位效果",
+            [
+                _replay_skill_entry(
+                    name="暗之音",
+                    key="zz_sub",
+                    more_paras=_replay_build_leveled_paras(
+                        [(lv, [f"进入星塔时，获得暗之音{2 + lv}个，每个提升0.3%暗系伤害。"], []) for lv in range(0, 9)]
+                    ),
+                )
+            ],
+        ),
+    ]
+
+    gk_targets = [
+        (713854, "浮光掠影", fuguang_blocks),
+        (710004, "诅咒爱河", zuzhou_blocks),
+    ]
+    tree_children = []
+    list_rows = []
+    for idx, (cid, title, blocks) in enumerate(gk_targets):
+        tree_children.append(
+            {"id": 2000 + idx, "name": title, "pid": 1000, "content_id": cid, "type": 1, "child": None}
+        )
+        list_rows.append({"id": cid, "title": title, "type": 4, "entry_id": 2000 + idx, "updated_at": 1795000000})
+        detail = {
+            "code": 0,
+            "msg": "成功",
+            "data": {
+                "id": cid,
+                "content_id": cid,
+                "type": 4,
+                "title": title,
+                "image_num": 0,
+                "word_count": 300,
+                "updated_at": 1795000000,
+                "content_json": json.dumps(blocks, ensure_ascii=False),
+            },
+        }
+        (gk_root / "raw" / "detail" / f"{cid}.json").write_text(
+            json.dumps(detail, ensure_ascii=False), encoding="utf-8"
+        )
+
+    (gk_root / "raw" / "tree.json").write_text(
+        json.dumps(
+            {
+                "code": 0,
+                "data": [{"id": 1000, "name": "秘纹图鉴", "type": 1, "child": tree_children}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (gk_root / "raw" / "list" / "page_001.json").write_text(
+        json.dumps({"code": 0, "data": list_rows}, ensure_ascii=False), encoding="utf-8"
+    )
+    (gk_root / "manifest.json").write_text(
+        json.dumps({"targets": [cid for cid, _, _ in gk_targets]}, ensure_ascii=False), encoding="utf-8"
+    )
+
+    wiki_root = tmp_path / "wiki"
+    wiki_pages_spec = [
+        (
+            3000,
+            5001,
+            "旅人详情:艾蕾",
+            5101,
+            {
+                "id": "139",
+                "name": "艾蕾",
+                "star": "5",
+                "element": "水",
+                "elementId": "1",
+                "faction": ["自由旅人"],
+                "position": ["先锋"],
+                "distance": "近战",
+                "archive": {"name": "艾蕾", "birthday": "3月21日", "affiliation": "自由旅人"},
+                "talents": [{"icon": "", "name": "特殊清扫工具", "background": "1", "description": "暴击率提升15%"}],
+                "abilities": [],
+                "potentials": [],
+                "gifts": {"prefer": [], "hate": []},
+                "dating": [],
+                "levelMap": {"90": {"Hp": "7484", "Atk": "999", "Def": "190", "CritRate": "5%", "CritPower": "150%"}},
+                "customAttrs": {},
+            },
+        ),
+        (
+            3004,
+            5002,
+            "道具详情:罐装干劲汽水",
+            5102,
+            {
+                "id": "33001",
+                "name": "罐装干劲汽水",
+                "desc": "使用后可回复30点干劲。",
+                "icon": "https://example.invalid/soda.png",
+                "rarity": 2,
+                "literary": "声名远扬的能量饮料！",
+            },
+        ),
+    ]
+    manifest_pages = []
+    ns_counts: Dict[int, int] = {}
+    for ns, pageid, title, revid, doc in wiki_pages_spec:
+        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
+        dest = wiki_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+        ns_counts[ns] = ns_counts.get(ns, 0) + 1
+        manifest_pages.append(
+            {
+                "ns": ns,
+                "pageid": pageid,
+                "title": title,
+                "revid": revid,
+                "rev_timestamp": "2026-12-03T00:00:00Z",
+                "body_sha256": hashlib.sha256(raw).hexdigest(),
+                "body_bytes": len(raw),
+                "body_path": rel,
+                "fetched_at": "2026-12-03T00:00:00+08:00",
+            }
+        )
+    (wiki_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "what-wiki-snapshot/1",
+                "source": "xtlrwiki",
+                "source_policy": what_source_policy.SOURCE_POLICY,
+                "api_base": "https://www.xtlrwiki.cc/api.php",
+                "generated_at": "2026-12-03T00:00:00+08:00",
+                "partial": False,
+                "namespaces": [{"ns": ns, "scanned": n, "removed": []} for ns, n in sorted(ns_counts.items())],
+                "totals": {"pages": len(manifest_pages), "reused": 0, "fetched": len(manifest_pages), "removed": 0},
+                "anomalies": [],
+                "pages": manifest_pages,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    build_dir = tmp_path / "build"
+    rc = what_offline.main(
+        ["--snapshot", str(gk_root), "--wiki-snapshot", str(wiki_root), "--build-dir", str(build_dir), "build"]
+    )
+    assert rc == 0
+    return build_dir / "what.sqlite3"
+
+
+def _round1_cases() -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": "Q20-main6",
+            "query": "《浮光掠影》6级主位效果是什么？",
+            "round": 1,
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["主位效果"],
+                "levels": [6],
+                "numbers": ["40%", "30%"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc", "已激活"],
+            },
+        },
+        {
+            "id": "Q20-sub-default",
+            "query": "《浮光掠影》辅位效果是什么？",
+            "round": 1,
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["辅位效果"],
+                "levels": [0],
+                "numbers": ["2", "0.3%"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc"],
+            },
+        },
+        {
+            "id": "Q20-sub0-to-8",
+            "query": "《浮光掠影》0级到8级辅位效果各是什么？",
+            "round": 1,
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["辅位效果"],
+                "levels": [0, 8],
+                "numbers": ["2", "0.3%", "4", "1.0%"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc"],
+            },
+        },
+        {
+            "id": "Q20-panel90",
+            "query": "《浮光掠影》90级攻击是多少？",
+            "round": 1,
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["攻击"],
+                "levels": [90],
+                "numbers": ["981"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc"],
+            },
+        },
+        {
+            "id": "Q23-partial-notes",
+            "query": "《浮光掠影》激活白沙映日只知道强攻之音30级，其他音符未知，能开吗？",
+            "round": 1,
+            "expect": {
+                "status": "not_found",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["白沙映日", "水之音", "幸运之音"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["已满足激活条件", "已确认下限"],
+            },
+        },
+        {
+            "id": "Q26-missing-panel",
+            "query": "诅咒爱河90级攻击多少？",
+            "round": 1,
+            "expect": {
+                "status": "not_found",
+                "subjects": ["诅咒爱河"],
+                "matched_cids": [710004],
+                "required_urls": ["https://www.gamekee.com/stellasora/710004.html"],
+                "forbidden": ["981"],
+            },
+        },
+        {
+            "id": "R1-wiki-traveler",
+            "query": "艾蕾90级攻击力多少？",
+            "round": 1,
+            "expect": {
+                "status": "ok",
+                "subjects": ["艾蕾"],
+                "numbers": ["999"],
+                "levels": [90],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=5101"],
+            },
+        },
+        {
+            "id": "R2-placeholder",
+            "query": "不存在的第二轮占位题",
+            "round": 2,
+            "expect": {
+                "status": "ok",
+                "numbers": ["999999"],
+            },
+        },
+    ]
+
+
+def test_replay_161_round1_positive_and_cli_readonly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    db_path = _build_temp_dual_db(tmp_path)
+    capsys.readouterr()
+    before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    cases_path = tmp_path / "cases.json"
+    cases_path.write_text(json.dumps(_round1_cases(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1) 进程内 main() 仅跑 round 1，忽略 round 2，全部通过并输出逐题 JSON
+    rc = what_replay_161.main(["--db", str(db_path), "--cases", str(cases_path), "--round", "1"])
+    captured = capsys.readouterr()
+    assert rc == 0, f"err={captured.err}\nout={captured.out}"
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["round"] == 1
+    assert payload["total"] == 7
+    assert payload["passed"] == 7
+    assert payload["failed"] == 0
+    assert [row["id"] for row in payload["results"]] == [c["id"] for c in _round1_cases() if c["round"] == 1]
+    for row in payload["results"]:
+        assert row["passed"] is True
+        assert row["failures"] == []
+        assert row["report"]["search_mode"] in ("structured", "lexical_only")
+
+    # 2) 子进程 CLI 执行也通过且不改动只读库字节
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "tools" / "what_replay_161.py"),
+            "--db",
+            str(db_path),
+            "--cases",
+            str(cases_path),
+            "--round",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_payload = json.loads(proc.stdout)
+    assert cli_payload["ok"] is True
+    assert cli_payload["passed"] == 7
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before_sha
+
+
+@pytest.mark.parametrize(
+    ("mutated_expect", "err_fragment"),
+    [
+        ({"status": "ok", "numbers": ["40%", "9999"]}, "missing number"),
+        ({"status": "ok", "subjects": ["不存在的秘纹"]}, "missing subject"),
+        ({"status": "ok", "matched_cids": [713854, 999999]}, "missing matched_cid"),
+        ({"status": "ok", "fields": ["根本不存在的字段"]}, "missing field token"),
+        ({"status": "ok", "levels": [5]}, "missing level"),
+        ({"status": "ok", "required_urls": ["https://example.invalid/wrong.html"]}, "missing required_url"),
+        ({"status": "ok", "forbidden": ["40%"]}, "forbidden text present"),
+        ({"status": "not_found"}, "status mismatch"),
+    ],
+)
+def test_replay_161_fails_nonzero_when_any_expectation_mismatches(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutated_expect: Dict[str, Any],
+    err_fragment: str,
+) -> None:
+    """不能只断言 status=ok：任一期望维度不符都必须判失败并返回非零退出码。"""
+    db_path = _build_temp_dual_db(tmp_path)
+    capsys.readouterr()
+    cases = [
+        {
+            "id": "Q20-check",
+            "query": "《浮光掠影》6级主位效果是什么？",
+            "round": 1,
+            "expect": mutated_expect,
+        }
+    ]
+    cases_path = tmp_path / "bad_cases.json"
+    cases_path.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+
+    rc = what_replay_161.main(["--db", str(db_path), "--cases", str(cases_path), "--round", "1"])
+    captured = capsys.readouterr()
+    assert rc == what_replay_161.EXIT_FAILED
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["failed"] == 1
+    assert any(err_fragment in msg for msg in payload["results"][0]["failures"])
+
+
+def test_replay_161_missing_inputs_and_legacy_v3_without_policy_exit_nonzero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = _build_temp_dual_db(tmp_path)
+    cases_path = tmp_path / "cases.json"
+    cases_path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "R1-only",
+                    "query": "艾蕾90级攻击力多少？",
+                    "round": 1,
+                    "expect": {"status": "ok", "numbers": ["999"]},
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) 缺 DB
+    rc_no_db = what_replay_161.main(
+        ["--db", str(tmp_path / "missing.sqlite3"), "--cases", str(cases_path), "--round", "1"]
+    )
+    assert rc_no_db == what_replay_161.EXIT_INPUT_ERROR
+    capsys.readouterr()
+
+    # 2) 缺 cases
+    rc_no_cases = what_replay_161.main(
+        ["--db", str(db_path), "--cases", str(tmp_path / "missing.json"), "--round", "1"]
+    )
+    assert rc_no_cases == what_replay_161.EXIT_INPUT_ERROR
+    capsys.readouterr()
+
+    # 3) round=2 但题库里没有 round=2 题目（不能静默通过）
+    rc_empty_round = what_replay_161.main(
+        ["--db", str(db_path), "--cases", str(cases_path), "--round", "2"]
+    )
+    assert rc_empty_round == what_replay_161.EXIT_INPUT_ERROR
+    capsys.readouterr()
+
+    # 4) 坏 JSON
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    rc_bad_json = what_replay_161.main(
+        ["--db", str(db_path), "--cases", str(bad_json), "--round", "1"]
+    )
+    assert rc_bad_json == what_replay_161.EXIT_INPUT_ERROR
+    capsys.readouterr()
+
+    # 5) 缺少 source_policy 的旧 dev v3 库被拒绝
+    legacy_v3 = tmp_path / "legacy_v3.sqlite3"
+    conn = sqlite3.connect(str(legacy_v3))
+    conn.execute("PRAGMA user_version = 3")
+    conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.commit()
+    conn.close()
+    rc_legacy = what_replay_161.main(
+        ["--db", str(legacy_v3), "--cases", str(cases_path), "--round", "1"]
+    )
+    err = capsys.readouterr().err
+    assert rc_legacy == what_replay_161.EXIT_INPUT_ERROR
+    assert "source_policy_mismatch" in err
+
+
+def test_replay_161_round2_includes_round1_and_cooccur_rejects_stitching(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = _build_temp_dual_db(tmp_path)
+    capsys.readouterr()
+
+    # 1) --round 2 默认同时重跑 round 1 + round 2；--only-round 只跑 round 2
+    cases = [c for c in _round1_cases() if c["round"] == 1] + [
+        {
+            "id": "R2-check",
+            "query": "艾蕾90级攻击力多少？",
+            "round": 2,
+            "expect": {
+                "status": "ok",
+                "subjects": ["艾蕾"],
+                "levels": [90],
+                "numbers": ["999"],
+                "cooccur": [{"subject": "艾蕾", "levels": [90], "numbers": ["999"]}],
+            },
+        }
+    ]
+    cases_path = tmp_path / "r2_cases.json"
+    cases_path.write_text(json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    rc_all = what_replay_161.main(["--db", str(db_path), "--cases", str(cases_path), "--round", "2"])
+    out_all = json.loads(capsys.readouterr().out)
+    assert rc_all == what_replay_161.EXIT_OK
+    assert out_all["total"] == len(cases)
+    assert [r["round"] for r in out_all["results"]].count(1) == 7
+    assert [r["round"] for r in out_all["results"]].count(2) == 1
+
+    rc_only = what_replay_161.main(
+        ["--db", str(db_path), "--cases", str(cases_path), "--round", "2", "--only-round"]
+    )
+    out_only = json.loads(capsys.readouterr().out)
+    assert rc_only == what_replay_161.EXIT_OK
+    assert [r["id"] for r in out_only["results"]] == ["R2-check"]
+
+    # 2) 跨行拼凑/跨主体串联必须被 evaluate_expect 拦下
+    stitched_report = what_replay_161.what_rag.QueryReport(
+        status="ok",
+        content="",
+        matched_cids=[713854, 710004],
+        urls=["https://www.gamekee.com/stellasora/713854.html"],
+        evidence_text=(
+            "状态：ok｜检索模式：structured｜资料截至：2026-12-03\n"
+            "对象：浮光掠影 / 诅咒爱河\n"
+            "- 浮光掠影 Lv.1 主位效果：全队水系伤害提升20%。\n"
+            "- 诅咒爱河 Lv.6 主位效果：全队暗系伤害提升40%。\n"
+            "出处链接：https://www.gamekee.com/stellasora/713854.html\n"
+            "注意：浮光掠影 没有 Lv.6，以上为其他条目数字"
+        ),
+    )
+    f_cross_lv = what_replay_161.evaluate_expect(
+        {
+            "status": "ok",
+            "subjects": ["浮光掠影"],
+            "levels": [6],
+            "numbers": ["20%"],
+        },
+        stitched_report,
+    )
+    assert any("level/number cooccur failed" in m for m in f_cross_lv)
+
+    f_cooccur = what_replay_161.evaluate_expect(
+        {
+            "status": "ok",
+            "cooccur": [{"subject": "浮光掠影", "levels": [6], "numbers": ["40%"]}],
+        },
+        stitched_report,
+    )
+    assert any("cooccur failed" in m for m in f_cooccur)
+
+    f_exact_cids = what_replay_161.evaluate_expect(
+        {"status": "ok", "matched_cids": [713854], "exact_matched_cids": True},
+        stitched_report,
+    )
+    assert any("matched_cids exact mismatch" in m for m in f_exact_cids)
+
+    f_forb_cid = what_replay_161.evaluate_expect(
+        {"status": "ok", "forbidden_cids": [710004]},
+        stitched_report,
+    )
+    assert any("forbidden matched_cid present: 710004" in m for m in f_forb_cid)
+
+
+# ---------------------------------------------------------------- 1.6.1 assets coverage
+
+
+# ---------------------------------------------------------------- 1. what_connections.json 结构与兼容校验
+
+
+def test_connections_asset_preserves_existing_and_adds_c5_topics() -> None:
+    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+
+    # 1) 保留 WP4 的 wiki_sources / wiki_entity_links 与既有关系配置
+    ws = cfg["wiki_sources"]
+    assert ws["traveler_ns"] == 3000
+    assert ws["item_ns"] == 3004
+    assert "sigil_ns" not in ws
+    assert ws["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert cfg["wiki_entity_links"] == []
+    assert "42 旅人" in cfg["wiki_entity_links_note"]
+    assert "189 道具" in cfg["wiki_entity_links_note"]
+
+    assert cfg["sibling_groups"] == [
+        {
+            "base_name": "尘沙",
+            "trigger_content_id": 700279,
+            "member_content_ids": [700279, 728992],
+            "exclude_if_keywords": ["原版", "普通", "源初", "艾琳娜"],
+            "note": "裸称尘沙并列原版尘沙与尘沙(源初)，不擅自二选一",
+        }
+    ]
+    assert cfg["npc_traveler_links"] == [
+        {
+            "npc_content_id": 715279,
+            "traveler_content_id": 713800,
+            "note": "薇洛在NPC/卫星图鉴中为「薇洛」，已实装旅人形态为「薇洛(盛夏)」",
+        }
+    ]
+    assert cfg["default_role_targets"]["魔王"]["target_content_id"] == 715262
+    assert cfg["default_role_targets"]["男魔王"]["target_content_id"] == 715266
+    assert cfg["entity_merges"][0]["canonical_content_id"] == 728992
+
+    # 2) 旧 topic_collections 不回归
+    topics_by_id = {t["topic_id"]: t for t in cfg["topic_collections"]}
+    assert {"official_comics", "emoji_pack", "char_materials", "sigil_materials"} <= set(topics_by_id)
+    assert topics_by_id["official_comics"]["entry_id"] == 211512
+    assert topics_by_id["emoji_pack"]["content_id"] == 719780
+    assert topics_by_id["char_materials"]["content_id"] == 725257
+    assert topics_by_id["sigil_materials"]["content_id"] == 726203
+
+    # 3) 新增 C5 heart_key / heart_link
+    hk = topics_by_id["heart_key"]
+    assert hk["content_id"] == 726575
+    assert hk["mechanism_evidence"] == "product_confirmed"
+    assert {"心钥", "心钥文本", "重复抽卡"} <= set(hk["triggers"])
+    assert "重复" in hk["mechanism_note"]
+    assert "送礼" in hk["mechanism_note"]
+
+    hl = topics_by_id["heart_link"]
+    assert hl["archive_content_id"] == 702541
+    assert hl["mechanism_evidence"] == "product_confirmed"
+    assert {"心链", "桃信"} <= set(hl["triggers"])
+    assert {"心链对话", "心链记录", "对话导出", "HeartLibrary", "聊天记录"} <= set(hl["archive_triggers"])
+    assert "桃信" in hl["mechanism_note"]
+    assert "HeartLibrary" in hl["mechanism_note"]
+    assert "不能替代" in hl["mechanism_note"]
+
+
+# ---------------------------------------------------------------- 2. concept_glossary C5 结构与校验
+
+
+def test_concept_glossary_c5_schema_and_complete_coverage() -> None:
+    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    entries = what_cards.parse_glossary_entries(cfg)
+    by_alias = {e.alias: e for e in entries}
+
+    expected_aliases = {
+        "大招", "Q", "R", "E", "战技", "平A", "平a",
+        "命座", "星魂", "专武", "体力", "理智", "原石",
+        "前台角色", "前台", "后台角色", "后台", "圣遗物",
+    }
+    assert expected_aliases <= set(by_alias)
+
+    for entry in entries:
+        assert entry.relation in what_cards.VALID_GLOSSARY_RELATIONS
+        assert entry.context in what_cards.VALID_GLOSSARY_CONTEXTS
+        assert entry.boundary in what_cards.VALID_GLOSSARY_BOUNDARIES
+        assert entry.note
+
+    # 大招 / Q / R -> 绝招
+    for alias, boundary in (("大招", "zh_longest"), ("Q", "ascii_word"), ("R", "ascii_word")):
+        e = by_alias[alias]
+        assert e.canonical == "绝招"
+        assert e.relation == "exact"
+        assert e.boundary == boundary
+        assert e.targets == (what_cards.GlossaryTarget("field", "traveler.ability.ultimate"),)
+
+    # E / 战技 -> 主控技/援护技（双目标槽）
+    for alias, boundary in (("E", "ascii_word"), ("战技", "zh_longest")):
+        e = by_alias[alias]
+        assert e.canonical == "主控技/援护技"
+        assert e.relation == "exact"
+        assert e.boundary == boundary
+        assert e.targets == (
+            what_cards.GlossaryTarget("field", "traveler.ability.main"),
+            what_cards.GlossaryTarget("field", "traveler.ability.support"),
+        )
+
+    # 平A / 平a -> 普攻
+    for alias in ("平A", "平a"):
+        e = by_alias[alias]
+        assert e.canonical == "普攻"
+        assert e.relation == "exact"
+        assert e.boundary == "zh_longest"
+        assert e.targets == (what_cards.GlossaryTarget("field", "traveler.ability.normal"),)
+
+    # 命座 / 星魂 -> 天赋
+    for alias in ("命座", "星魂"):
+        e = by_alias[alias]
+        assert e.canonical == "天赋"
+        assert e.relation == "exact"
+        assert e.targets == (what_cards.GlossaryTarget("field", "skill.talent"),)
+
+    # 专武
+    e_zw = by_alias["专武"]
+    assert e_zw.canonical == "卡池配套秘纹"
+    assert e_zw.relation == "exact"
+    assert e_zw.context == "game"
+
+    # 体力 / 理智 -> 干劲；原石 -> 星之砂
+    for alias in ("体力", "理智"):
+        e = by_alias[alias]
+        assert e.canonical == "干劲"
+        assert e.relation == "exact"
+        assert e.targets == (what_cards.GlossaryTarget("entity", "干劲"),)
+        assert e.kinds == ("item",)
+        assert e.context == "game"
+        assert e.boundary == "zh_longest"
+
+    e_ys = by_alias["原石"]
+    assert e_ys.canonical == "星之砂"
+    assert e_ys.relation == "exact"
+    assert e_ys.targets == (what_cards.GlossaryTarget("entity", "星之砂"),)
+    assert e_ys.kinds == ("item",)
+    assert e_ys.context == "game"
+    assert e_ys.boundary == "zh_longest"
+
+    # 前台/后台站位
+    for alias in ("前台角色", "前台"):
+        e = by_alias[alias]
+        assert e.canonical == "主控"
+        assert e.relation == "exact"
+        assert e.context == "position"
+    for alias in ("后台角色", "后台"):
+        e = by_alias[alias]
+        assert e.canonical == "援护"
+        assert e.relation == "exact"
+        assert e.context == "position"
+
+    # 圣遗物 -> 纹章（仅类比，不映射秘纹）
+    e_syw = by_alias["圣遗物"]
+    assert e_syw.canonical == "纹章"
+    assert e_syw.relation == "analogy_only"
+    assert e_syw.targets == ()
+    assert "sigil" not in e_syw.kinds
+
+
+def test_glossary_and_topic_validation_rejects_malformed_c5_entries(tmp_path: Path) -> None:
+    bad_rel = {
+        "special_pages": {},
+        "concept_glossary": [
+            {
+                "alias": "大招",
+                "canonical": "绝招",
+                "relation": "approx",
+                "targets": [],
+                "kinds": ["traveler"],
+                "context": "ability",
+                "boundary": "zh_longest",
+            }
+        ],
+    }
+    with pytest.raises(ValueError):
+        what_cards.parse_glossary_entries(bad_rel)
+
+    bad_file = tmp_path / "bad_conn.json"
+    bad_file.write_text(
+        json.dumps(
+            {
+                "special_pages": {},
+                "topic_collections": [
+                    {
+                        "topic_id": "heart_key",
+                        "title": "心钥",
+                        "triggers": ["心钥"],
+                        "content_id": 726575,
+                        "mechanism_note": "说明",
+                        "mechanism_evidence": "wiki_guessed",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        what_cards.load_connections(bad_file)
+
+
+# ---------------------------------------------------------------- 3. glossary 匹配边界、exact vs analogy 与跨度保护
+
+
+def test_glossary_ascii_word_boundary_exact_vs_analogy_and_protected_spans() -> None:
+    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+
+    # 1) ASCII 词界：独立 Q/R/E（大小写）命中；单词内 q/r/e 绝不误命中
+    assert what_cards.expand_glossary_terms("优叶Q技能和e倍率还有r多少", cfg) == ["绝招", "主控技", "援护技"]
+    assert what_cards.expand_glossary_terms("quest req error HeartLibrary GameKee QR Q01 E2 1E", cfg) == []
+
+    # 2) 多目标字段映射（E / 战技 -> main + support；Q/R -> ultimate）
+    matches = what_cards.match_glossary_terms("优叶的Q和战技倍率", cfg)
+    targets = what_cards.extract_glossary_targets(matches, target_kind="field")
+    assert [t.value for t in targets] == [
+        "traveler.ability.ultimate",
+        "traveler.ability.main",
+        "traveler.ability.support",
+    ]
+
+    # 3) 平A / 平a 扩写普攻，且不误伤英文单词
+    assert what_cards.expand_glossary_terms("优叶平A三段多少", cfg) == ["普攻"]
+    assert what_cards.expand_glossary_terms("优叶平a伤害", cfg) == ["普攻"]
+    assert what_cards.expand_glossary_terms("平Apple", cfg) == []
+
+    # 4) analogy_only 不当同义词扩写，仅显式 include_analogy=True 时可见
+    assert what_cards.expand_glossary_terms("圣遗物怎么刷", cfg) == []
+    assert what_cards.expand_glossary_query("圣遗物怎么刷", cfg) == "圣遗物怎么刷"
+    analogy_hits = what_cards.match_glossary_terms("圣遗物怎么刷", cfg, include_analogy=True)
+    assert len(analogy_hits) == 1
+    assert analogy_hits[0].entry.relation == "analogy_only"
+    assert analogy_hits[0].entry.canonical == "纹章"
+    assert what_cards.extract_glossary_targets(analogy_hits) == []
+
+    # 5) 中文最长匹配：前台角色/后台角色不重复切出前缀「前台/后台」
+    pos_hits = what_cards.match_glossary_terms("前台角色和后台角色怎么选", cfg)
+    assert [h.matched_text for h in pos_hits] == ["前台角色", "后台角色"]
+
+    # 6) 保护音符跨度（体力之音）、URL 跨度、以及实体跨度（后台旧帽）
+    assert what_cards.expand_glossary_terms("浮光掠影体力之音30级能开吗", cfg) == []
+    assert what_cards.expand_glossary_terms("体力之音30级和体力药水", cfg) == ["干劲"]
+    assert what_cards.expand_glossary_terms("后台旧帽有什么用", cfg, protected_spans=[(0, 4)]) == []
+    assert what_cards.expand_glossary_terms("https://www.gamekee.com/stellasora/713854.html?q=1&e=2&r=3", cfg) == []
+
+
+def test_build_jieba_vocab_uses_exact_glossary_and_new_topic_triggers() -> None:
+    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    what_db.create_schema(conn)
+    try:
+        vocab_terms = {word for word, _freq in what_cards.build_jieba_vocab(conn, cfg)}
+    finally:
+        conn.close()
+
+    assert {"大招", "绝招", "主控技", "援护技", "普攻", "干劲", "星之砂"} <= vocab_terms
+    assert {"心钥", "心钥文本", "重复抽卡", "心链", "心链对话", "对话导出", "HeartLibrary"} <= vocab_terms
+    # analogy_only 与单字母按键不污染分词词典
+    assert "圣遗物" not in vocab_terms
+    assert "纹章" not in vocab_terms
+    assert "Q" not in vocab_terms
+    assert "R" not in vocab_terms
+    assert "E" not in vocab_terms
+
+
+# ---------------------------------------------------------------- 4. 心钥隔离、双源同文与无 wiki 秘纹/HeartLibrary 假文案校验
+
+
+def _make_gamekee_article(
+    cid: int,
+    *,
+    title: str,
+    entity_kind: str = "article",
+    entity_name: str = "",
+    chunks: list[what_parse.Chunk] = (),
+    links: list[what_parse.LinkRef] = (),
+) -> what_parse.ParsedArticle:
+    return what_parse.ParsedArticle(
+        content_id=cid,
+        title=title,
+        title_alt=None,
+        title_alt_source=None,
+        summary="",
+        type=2,
+        category="攻略区",
+        tree_path=f"/攻略区/{title}",
+        list_entry_id=None,
+        detail_updated_at=1000,
+        list_updated_at=1000,
+        word_count=50,
+        image_num=0,
+        schema="article",
+        status=what_parse.STATUS_OK,
+        source_url=f"https://www.gamekee.com/stellasora/{cid}.html",
+        raw_sha256="a" * 64,
+        raw_gzip=b"",
+        entity_kind=entity_kind,
+        entity_name=entity_name or title,
+        entity_name_source="title",
+        chunks=list(chunks),
+        links=list(links),
+    )
+
+
+def _make_wiki_item(
+    *,
+    pageid: int,
+    game_id: str,
+    name: str,
+    desc: str,
+    literary: str,
+    revid: int = 8001,
+) -> what_parse.ParsedWikiPage:
+    doc = {
+        "id": game_id,
+        "name": name,
+        "desc": desc,
+        "icon": f"https://example.invalid/item_{game_id}.png",
+        "rarity": 2,
+        "literary": literary,
+    }
+    return what_parse.parse_wiki_page(
+        doc,
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=pageid,
+        title=f"道具详情:{name}",
+        revid=revid,
+        rev_timestamp="2026-12-03T00:00:00Z",
+        raw_json=json.dumps(doc, ensure_ascii=False),
+    )
+
+
+def test_heart_key_isolation_and_dual_source_same_body_retain_both_provenances(tmp_path: Path) -> None:
+    """道具风味与心钥正文完全同文时：通用池仅一份道具卡，心钥隔离池仍保留心钥块，双出处均可查。"""
+    shared_identical_body = "在微弱的星光下轻轻晃动，会传来仿佛猫咪呼噜的温暖共鸣。"
+    assert what_cards.chunk_hash_of(shared_identical_body, source="xtlrwiki") != what_cards.chunk_hash_of(
+        shared_identical_body, source="gamekee"
+    )
+    assert what_cards.body_hash_of("在微弱的星光下轻轻晃动，\n会传来仿佛猫咪呼噜的温暖共鸣。") == what_cards.body_hash_of(
+        shared_identical_body
+    )
+
+    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    item_page = _make_wiki_item(
+        pageid=901,
+        game_id="33051",
+        name="星猫铃铛",
+        desc="",
+        literary=shared_identical_body,
+    )
+    heart_key_art = _make_gamekee_article(
+        726575,
+        title="各角色心钥文本整理",
+        chunks=[what_parse.Chunk("/heartkey/0", "琥珀", shared_identical_body, "paragraph")],
+    )
+
+    db_path = tmp_path / "hk_dual.sqlite3"
+    what_db.build_from_articles(db_path, [heart_key_art], wiki_pages=[item_page], connections=cfg)
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        # 1) 通用池（不含 heart_key_doc）只有一份道具卡，没有心钥副本
+        general = conn.execute(
+            "SELECT rc.chunk_id, rc.source, rc.content_id, rc.chunk_hash, rc.body, rd.doc_kind "
+            "FROM rag_chunk rc JOIN rag_doc rd ON rd.doc_id = rc.doc_id "
+            "WHERE rd.doc_kind != 'heart_key_doc' AND rc.body = ?",
+            (shared_identical_body,),
+        ).fetchall()
+        assert len(general) == 1
+        assert general[0]["doc_kind"] == "wiki_item_card"
+        assert general[0]["source"] == "xtlrwiki"
+
+        # 2) 心钥隔离池同样保有该段正文，不会因道具先占 body_owner 而丢失
+        hk_chunks = conn.execute(
+            "SELECT rc.chunk_id, rc.source, rc.content_id, rc.chunk_hash, rc.body, rd.doc_kind, rd.aliases_text "
+            "FROM rag_chunk rc JOIN rag_doc rd ON rd.doc_id = rc.doc_id "
+            "WHERE rd.doc_kind = 'heart_key_doc'"
+        ).fetchall()
+        assert len(hk_chunks) == 1
+        assert hk_chunks[0]["source"] == "gamekee"
+        assert hk_chunks[0]["content_id"] == 726575
+        assert hk_chunks[0]["body"] == shared_identical_body
+        assert hk_chunks[0]["chunk_hash"] != general[0]["chunk_hash"]
+        assert "重复抽卡" in hk_chunks[0]["aliases_text"]
+
+        # 3) 双出处（xtlrwiki 道具页 + GameKee 726575）均可在 article/fact 中追溯，且机制说明未混入 chunk
+        wiki_cid = what_db.wiki_content_id(3004, 901)
+        item_fact = conn.execute(
+            "SELECT fact_id, value_text FROM fact WHERE field_key='item.literary' AND content_id=?",
+            (wiki_cid,),
+        ).fetchone()
+        assert item_fact is not None and item_fact["value_text"] == shared_identical_body
+        prov = what_db.fact_provenance(conn, int(item_fact["fact_id"]))
+        assert len(prov) == 1 and "xtlrwiki" in prov[0]["source_url"]
+
+        gk_art = conn.execute("SELECT source_url FROM article WHERE content_id=726575").fetchone()
+        assert gk_art is not None and "726575.html" in gk_art["source_url"]
+
+        all_bodies = "\n".join(r["body"] for r in conn.execute("SELECT body FROM rag_chunk"))
+        assert "product_confirmed" not in all_bodies
+        assert "送礼不会获得心钥" not in all_bodies
+    finally:
+        conn.close()
+
+
+def test_no_wiki_sigil_resurrection_and_heart_library_has_no_operational_claims(tmp_path: Path) -> None:
+    """确认不复活任何 wiki 秘纹卡片，且 HeartLibrary 外部参考卡不写入可代替游戏内操作的假文案。"""
+    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    heart_library_art = _make_gamekee_article(
+        702541,
+        title="HeartLibrary",
+        chunks=[what_parse.Chunk("/hl/0", "简介", "第三方心链对话整理与导出网站。", "paragraph")],
+        links=[
+            what_parse.LinkRef(
+                source_path="/hl/1",
+                link_kind="external",
+                anchor_text="HeartLibrary 在线地址",
+                url="https://heartlibrary.example.invalid",
+                raw_url="https://heartlibrary.example.invalid",
+                heading="简介",
+            )
+        ],
+    )
+    item_page = _make_wiki_item(
+        pageid=902,
+        game_id="33052",
+        name="罐装干劲",
+        desc="使用后恢复30点干劲。",
+        literary="提神饮品。",
+    )
+
+    db_path = tmp_path / "hl_check.sqlite3"
+    what_db.build_from_articles(db_path, [heart_library_art], wiki_pages=[item_page], connections=cfg)
+    conn = what_db.open_db(str(db_path))
+    try:
+        # 1) HeartLibrary 外部参考卡非操作性校验
+        hl_rows = conn.execute(
+            "SELECT rc.body FROM rag_chunk rc JOIN rag_doc rd ON rd.doc_id = rc.doc_id "
+            "WHERE rd.doc_kind = 'external_tool_card' AND rd.content_id = 702541"
+        ).fetchall()
+        assert len(hl_rows) == 1
+        hl_body = hl_rows[0]["body"]
+        assert "查阅" in hl_body and "导出" in hl_body
+        assert "不能替代游戏内送礼/邀约操作" in hl_body
+        for forbidden in ("可代替游戏内", "可替代游戏内", "可以替代游戏内", "代替游戏内", "在网站送礼", "在网页邀约", "在线送礼", "在线邀约"):
+            assert forbidden not in hl_body
+
+        # 2) 即使直接向 article 插入一条非法的 xtlrwiki sigil 行，what_cards 投影也绝不产出 wiki_sigil_card
+        conn.execute(
+            "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,"
+            "entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                what_db.wiki_content_id(3002, 9999),
+                what_db.SOURCE_XTLRWIKI,
+                "3002",
+                "3002:9999",
+                "秘纹详情:假秘纹",
+                "ok",
+                "https://www.xtlrwiki.cc/index.php?curid=9999",
+                "sigil",
+                "假秘纹",
+                "wiki_page",
+                "b" * 64,
+                "sigil",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO chunk(content_id,source,source_path,scope,heading,block_kind,body,seg) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                what_db.wiki_content_id(3002, 9999),
+                what_db.SOURCE_XTLRWIKI,
+                "/mainEffects/0",
+                "wiki",
+                "主位效果",
+                "sigil-effect",
+                "假秘纹效果",
+                "假 秘纹 效果",
+            ),
+        )
+        conn.execute("DELETE FROM rag_fts")
+        conn.execute("DELETE FROM rag_chunk")
+        conn.execute("DELETE FROM rag_doc")
+        vocab = what_cards.build_jieba_vocab(conn, cfg)
+        tok = what_cards.create_jieba_tokenizer(vocab)
+        what_cards.project_rag_documents(conn, cfg, tok)
+        assert (
+            conn.execute("SELECT COUNT(*) FROM rag_doc WHERE doc_kind='wiki_sigil_card'").fetchone()[0]
+            == 0
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 1.6.1 fields coverage
+
+
+# ---------------------------------------------------------------- 合成 C5 glossary（不依赖 WP7 未合入资产）
+
+
+def _synthetic_c5_glossary() -> List[Dict[str, Any]]:
+    return [
+        {
+            "alias": "Q",
+            "canonical": "绝招",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
+            "kinds": ["traveler"],
+            "context": "ability",
+            "boundary": "ascii_word",
+        },
+        {
+            "alias": "R",
+            "canonical": "绝招",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
+            "kinds": ["traveler"],
+            "context": "ability",
+            "boundary": "ascii_word",
+        },
+        {
+            "alias": "大招",
+            "canonical": "绝招",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
+            "kinds": ["traveler"],
+            "context": "ability",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "E",
+            "canonical": "主控技/援护技",
+            "relation": "exact",
+            "targets": [
+                {"kind": "field", "value": "traveler.ability.main"},
+                {"kind": "field", "value": "traveler.ability.support"},
+            ],
+            "kinds": ["traveler"],
+            "context": "ability",
+            "boundary": "ascii_word",
+        },
+        {
+            "alias": "战技",
+            "canonical": "主控技/援护技",
+            "relation": "exact",
+            "targets": [
+                {"kind": "field", "value": "traveler.ability.main"},
+                {"kind": "field", "value": "traveler.ability.support"},
+            ],
+            "kinds": ["traveler"],
+            "context": "ability",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "普攻伤害加成",
+            "canonical": "普攻伤害",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "stat.normal_damage"}],
+            "kinds": ["sigil", "traveler"],
+            "context": "panel",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "普攻伤害",
+            "canonical": "普攻伤害",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "stat.normal_damage"}],
+            "kinds": ["sigil"],
+            "context": "panel",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "普攻",
+            "canonical": "普攻",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "traveler.ability.normal"}],
+            "kinds": ["traveler"],
+            "context": "ability",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "平A",
+            "canonical": "普攻",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "traveler.ability.normal"}],
+            "kinds": ["traveler"],
+            "context": "ability",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "后台",
+            "canonical": "援护",
+            "relation": "exact",
+            "targets": [{"kind": "field", "value": "traveler.ability.support"}],
+            "kinds": ["traveler"],
+            "context": "position",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "体力",
+            "canonical": "干劲",
+            "relation": "exact",
+            "targets": [{"kind": "entity", "value": "干劲"}],
+            "kinds": [],
+            "context": "game",
+            "boundary": "zh_longest",
+        },
+        {
+            "alias": "圣遗物",
+            "canonical": "纹章",
+            "relation": "analogy_only",
+            "targets": [{"kind": "field", "value": "sigil.main_effect"}],
+            "kinds": ["sigil"],
+            "context": "any",
+            "boundary": "zh_longest",
+        },
+    ]
+
+
+# ---------------------------------------------------------------- 合成库夹具构造器
+
+
+def _fields_para(text: str = "", *, bold: bool = False) -> Dict[str, Any]:
+    leaf: Dict[str, Any] = {"text": text}
+    if bold:
+        leaf["bold"] = True
+    return {"type": "paragraph", "children": [leaf]}
+
+
+def _gk_sigil_article() -> what_parse.ParsedArticle:
+    tiers_main = [(lv, [f"主位增伤{10 + lv * 5}%。"], []) for lv in range(1, 7)]
+    tiers_sec = [
+        (lv, [f"协奏暴伤提升{6 + lv * 4}%。"], [(f"强攻之音 ≥Lv.{10 * lv}", None)])
+        for lv in range(1, 6)
+    ]
+    tiers_sub = [(lv, [f"获得强攻之音{lv + 2}个。"], []) for lv in range(9)]
+
+    def _build_paras(
+        tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for idx, (lv, lines, conds) in enumerate(tiers):
+            if idx > 0:
+                out.append(_fields_para(""))
+            out.append(_fields_para(f"Lv{lv}", bold=True))
+            for line in lines:
+                out.append(_fields_para(line))
+            if conds:
+                out.append(_fields_para("激活条件：", bold=True))
+                for ctext, _ in conds:
+                    out.append(_fields_para(ctext))
+        return out
+
+    def _entry(name: str, key: str, tiers: Sequence[Any]) -> Dict[str, Any]:
+        return {
+            "name": _editor([_fields_para(name)]),
+            "key": key,
+            "desc": _editor([_fields_para(tiers[0][1][0])]),
+            "moreInfo": _editor(_build_paras(tiers)),
+        }
+
+    blocks = [
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "fight-info",
+                    "data": {
+                        "title": "属性",
+                        "levelList": [
+                            {
+                                "level": 90,
+                                "levelInfoList": [
+                                    {"title": _editor([_fields_para("攻击")]), "content": _editor([_fields_para("981")])},
+                                    {"title": _editor([_fields_para("生命")]), "content": _editor([_fields_para("11730")])},
+                                    {"title": _editor([_fields_para("普攻伤害")]), "content": _editor([_fields_para("35%")])},
+                                    {"title": _editor([_fields_para("技能伤害")]), "content": _editor([_fields_para("24%")])},
+                                    {"title": _editor([_fields_para("绝招伤害")]), "content": _editor([_fields_para("30%")])},
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "skill-info",
+                    "data": {
+                        "title": "主位效果",
+                        "isShowTabs": False,
+                        "tabs": [],
+                        "skillList": [
+                            _entry("浮光掠影", "k_main", tiers_main),
+                            _entry("碧海回音", "k_sec", tiers_sec),
+                        ],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+        {
+            "type": "illustrated-book",
+            "data": [
+                {
+                    "type": "skill-info",
+                    "data": {
+                        "title": "辅位效果",
+                        "isShowTabs": False,
+                        "tabs": [],
+                        "skillList": [_entry("强攻之音", "k_sub", tiers_sub)],
+                    },
+                }
+            ],
+            "children": [{"text": ""}],
+        },
+    ]
+    payload = {
+        "id": 713854,
+        "content_id": 713854,
+        "type": 4,
+        "title": "浮光掠影",
+        "image_num": 0,
+        "word_count": 200,
+        "updated_at": 1795000000,
+        "content_json": json.dumps(blocks, ensure_ascii=False),
+    }
+    return what_parse.parse_detail(payload, tree_path="/秘纹图鉴/秘纹图鉴/浮光掠影")
+
+
+def _wiki_item_page(
+    *,
+    pageid: int,
+    revid: int,
+    game_id: str,
+    name: str,
+    desc: str,
+    literary: str,
+    rarity: int = 2,
+) -> what_parse.ParsedWikiPage:
+    doc = {
+        "id": game_id,
+        "name": name,
+        "desc": desc,
+        "icon": f"https://example.invalid/item_{game_id}.png",
+        "rarity": rarity,
+        "literary": literary,
+    }
+    return what_parse.parse_wiki_page(
+        doc,
+        namespace=what_parse.WIKI_NS_ITEM,
+        pageid=pageid,
+        title=f"道具详情:{name}",
+        revid=revid,
+        rev_timestamp="2026-11-25T00:00:00Z",
+    )
+
+
+def _wiki_traveler_page(
+    *,
+    pageid: int,
+    revid: int,
+    game_id: str,
+    name: str,
+    prefer: Sequence[Dict[str, Any]] = (),
+    hate: Sequence[Dict[str, Any]] = (),
+    potentials: Sequence[Dict[str, Any]] = (),
+) -> what_parse.ParsedWikiPage:
+    doc = {
+        "id": game_id,
+        "name": name,
+        "icon": f"https://example.invalid/char_{game_id}.png",
+        "birthday": "3月5日",
+        "affiliation": "星塔旅团",
+        "weapon": "风枪",
+        "salary": "未知",
+        "address": "星塔",
+        "experience": "丰富",
+        "skill": "钓鱼",
+        "tags": [],
+        "abilities": [],
+        "potentials": list(potentials),
+        "talents": [
+            {"name": "一阶天赋", "description": "暴击提升10%。", "background": ""},
+        ],
+        "advanceMaterials": [],
+        "skillUpgradeMaterials": [],
+        "gifts": {
+            "prefer": list(prefer),
+            "hate": list(hate),
+        },
+        "dating": [],
+        "levelMap": {
+            "90": {"Hp": 12000, "Atk": 1000, "Def": 300, "CritRate": "5%", "CritPower": "150%"},
+        },
+        "customAttrs": {},
+    }
+    return what_parse.parse_wiki_page(
+        doc,
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=pageid,
+        title=f"旅人详情:{name}",
+        revid=revid,
+        rev_timestamp="2026-11-25T00:00:00Z",
+    )
+
+
+def _gift_entry(item_id: str, category_name: str, rarity: int = 2) -> Dict[str, Any]:
+    return {
+        "id": item_id,
+        "name": category_name,
+        "rarity": rarity,
+        "icon": f"https://example.invalid/gift_{item_id}.png",
+    }
+
+
+@pytest.fixture()
+def wp8_db(tmp_path: Path) -> sqlite3.Connection:
+    db_path = tmp_path / "wp8_conn.sqlite3"
+    items = [
+        _wiki_item_page(
+            pageid=4001,
+            revid=14001,
+            game_id="34001",
+            name="燃情蜜罐",
+            desc="送给旅人后，可提升旅人2000点默契。",
+            literary="炽热甘甜的蜜罐。",
+            rarity=1,
+        ),
+        _wiki_item_page(
+            pageid=4002,
+            revid=14002,
+            game_id="34002",
+            name="纳凉风轮",
+            desc="夏日清凉小物，可提升旅人500点默契。",
+            literary="迎风转动的小纸轮。",
+            rarity=3,
+        ),
+        _wiki_item_page(
+            pageid=4003,
+            revid=14003,
+            game_id="34003",
+            name="罐装干劲汽水",
+            desc="饮用后可回复30点干劲。",
+            literary="嘶嘶作响的气泡仿佛把倦意一并带走。",
+            rarity=4,
+        ),
+        _wiki_item_page(
+            pageid=4004,
+            revid=14004,
+            game_id="34004",
+            name="后台旧帽",
+            desc="舞台剧幕后人员留下的旧帽子，可用于角色突破。",
+            literary="帽檐上还留着排练场的灰尘。",
+            rarity=3,
+        ),
+        _wiki_item_page(
+            pageid=4005,
+            revid=14005,
+            game_id="34005",
+            name="清雅茶盏",
+            desc="古朴典雅的茶盏，可提升旅人500点默契。",
+            literary="盏底印着浅浅的竹叶纹。",
+            rarity=3,
+        ),
+    ]
+    travelers = [
+        _wiki_traveler_page(
+            pageid=3001,
+            revid=13001,
+            game_id="101",
+            name="尘沙",
+            prefer=[_gift_entry("34001", "火机", rarity=1)],
+            hate=[_gift_entry("34005", "茶具", rarity=3)],
+            potentials=[
+                {
+                    "tag": "核心潜能",
+                    "name": "砂浪翻涌",
+                    "Build": "流派A",
+                    "effect": "主控",
+                    "levels": [
+                        {
+                            "level": 1,
+                            "description": "初段造成120%地系伤害，后续每段造成80%伤害，印记触发额外150%伤害。",
+                        },
+                        {
+                            "level": 10,
+                            "description": "初段造成200%地系伤害，后续每段造成130%伤害，印记触发额外250%伤害。",
+                        },
+                    ],
+                },
+                {
+                    "tag": "高稀有度潜能",
+                    "name": "尘幕护佑",
+                    "Build": "流派B",
+                    "effect": "援护",
+                    "levels": [
+                        {"level": 1, "description": "援护护盾提升20%。"},
+                        {"level": 6, "description": "援护护盾提升45%。"},
+                    ],
+                },
+                {
+                    "tag": "普通潜能",
+                    "name": "轻沙步履",
+                    "Build": "流派A",
+                    "effect": "主控",
+                    "levels": [
+                        {"level": 1, "description": "移速提升10%。"},
+                        {"level": 6, "description": "移速提升25%。"},
+                    ],
+                },
+            ],
+        ),
+        _wiki_traveler_page(
+            pageid=3002,
+            revid=13002,
+            game_id="102",
+            name="尘沙(源初)",
+            prefer=[
+                _gift_entry("34001", "火机", rarity=1),
+                _gift_entry("34005", "茶具", rarity=3),
+            ],
+            hate=[],
+        ),
+        _wiki_traveler_page(
+            pageid=3003,
+            revid=13003,
+            game_id="103",
+            name="乙叶",
+            prefer=[_gift_entry("34005", "茶具", rarity=3)],
+            hate=[_gift_entry("34001", "火机", rarity=1)],
+        ),
+    ]
+    what_db.build_from_articles(db_path, [_gk_sigil_article()], wiki_pages=[*items, *travelers])
+    conn = what_db.open_db(str(db_path))
+    try:
+        # 为「尘沙」形态补齐别名（模拟同族并列与显式「艾琳娜」别名）
+        cs_row = conn.execute(
+            "SELECT entity_id FROM entity WHERE canonical_name='尘沙' AND kind='traveler'"
+        ).fetchone()
+        cs_origin_row = conn.execute(
+            "SELECT entity_id FROM entity WHERE canonical_name='尘沙(源初)' AND kind='traveler'"
+        ).fetchone()
+        assert cs_row is not None and cs_origin_row is not None
+        conn.execute(
+            "INSERT OR IGNORE INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
+            (what_query.norm_key("艾琳娜"), "艾琳娜", int(cs_origin_row["entity_id"]), "manual", "global"),
+        )
+        conn.commit()
+        yield conn
+    finally:
+        conn.close()
+
+
+def _eid(conn: sqlite3.Connection, canonical_name: str, kind: str) -> int:
+    row = conn.execute(
+        "SELECT entity_id FROM entity WHERE canonical_name=? AND kind=?",
+        (canonical_name, kind),
+    ).fetchone()
+    assert row is not None, f"missing entity {(canonical_name, kind)}"
+    return int(row["entity_id"])
+
+
+# ---------------------------------------------------------------- 1. 槽位修复与结构字段词表
+
+
+class TestSlotAndFieldNormalization:
+    def test_slot_secondary_effect_condition_no_longer_degrades(self, wp8_db: sqlite3.Connection) -> None:
+        assert what_query._SLOT_FIELDS["协奏"] == "sigil.secondary_effect"
+        assert what_query._SLOT_FIELDS["协奏效果"] == "sigil.secondary_effect"
+
+        hit = what_query.run_query(
+            wp8_db,
+            {
+                "mode": "field",
+                "subject": {"name": None},
+                "fields": ["sigil.main_effect", "sigil.secondary_effect", "sigil.sub_effect"],
+                "conditions": {"slot": "协奏", "keyword": "协奏暴伤"},
+            },
+        )
+        assert hit.status == "ok"
+        assert hit.candidates
+        assert all(c.field_key == "sigil.secondary_effect" for c in hit.candidates)
+        assert any("协奏暴伤提升" in c.value for c in hit.candidates)
+
+        conflict = what_query.run_query(
+            wp8_db,
+            {
+                "mode": "field",
+                "subject": {"name": None},
+                "fields": ["sigil.main_effect"],
+                "conditions": {"slot": "协奏效果"},
+            },
+        )
+        assert conflict.status == "not_found"
+        assert conflict.candidates == []
+
+    def test_field_synonyms_damage_stats_and_item_fields(self) -> None:
+        assert what_query.resolve_field("普攻伤害") == "stat.normal_damage"
+        assert what_query.resolve_field("普攻伤害加成") == "stat.normal_damage"
+        assert what_query.resolve_field("stat.normal_damage") == "stat.normal_damage"
+        assert what_query.resolve_field("技能伤害") == "stat.skill_damage"
+        assert what_query.resolve_field("技能伤害加成") == "stat.skill_damage"
+        assert what_query.resolve_field("stat.skill_damage") == "stat.skill_damage"
+        assert what_query.resolve_field("绝招伤害") == "stat.ult_damage"
+        assert what_query.resolve_field("绝招伤害加成") == "stat.ult_damage"
+        assert what_query.resolve_field("stat.ult_damage") == "stat.ult_damage"
+
+        for alias in ("item.desc", "说明", "用途", "效果", "干什么用"):
+            assert what_query.resolve_field(alias) == "item.desc"
+        for alias in ("item.literary", "风味", "风味文案", "风味文本", "原文描述"):
+            assert what_query.resolve_field(alias) == "item.literary"
+
+    def test_normalize_protected_spans_item_note_and_book_title(self) -> None:
+        glossary = _synthetic_c5_glossary()
+        q1 = "《后台旧帽》干什么用？风味文本是什么？"
+        # 保护《后台旧帽》跨度，不得被其中的「后台」误映射为 traveler.ability.support
+        fields1 = what_query.normalize_query_fields(
+            q1,
+            entity_kind="item",
+            protected_spans=[(0, 6)],
+            glossary=glossary,
+        )
+        assert fields1 == ["item.desc", "item.literary"]
+        assert "traveler.ability.support" not in fields1
+
+        q2 = "《浮光掠影》体力之音30级主位效果"
+        # 保护《浮光掠影》与「体力之音30级」跨度
+        fields2 = what_query.normalize_query_fields(
+            q2,
+            entity_kind="sigil",
+            protected_spans=[(0, 6), (6, 13)],
+            glossary=glossary,
+        )
+        assert fields2 == ["sigil.main_effect"]
+
+    def test_normalize_ascii_word_boundary_no_latin_false_positives(self) -> None:
+        glossary = _synthetic_c5_glossary()
+        # Rei / Que / Elena / Q08 / R2 均不得触发 Q/R/E
+        assert what_query.normalize_query_fields(
+            "Rei、Que、Elena、Q08和R2的攻击力是多少？",
+            entity_kind="traveler",
+            glossary=glossary,
+        ) == ["stat.attack"]
+
+        # 独立 Q/R/大招 -> ultimate；独立 E/战技 -> [main, support] 分开双槽
+        assert what_query.normalize_query_fields(
+            "优叶的Q和r技能",
+            entity_kind="traveler",
+            glossary=glossary,
+        ) == ["traveler.ability.ultimate"]
+        assert what_query.normalize_query_fields(
+            "优叶的大招",
+            entity_kind="traveler",
+            glossary=glossary,
+        ) == ["traveler.ability.ultimate"]
+        assert what_query.normalize_query_fields(
+            "优叶的E和战技",
+            entity_kind="traveler",
+            glossary=glossary,
+        ) == ["traveler.ability.main", "traveler.ability.support"]
+
+    def test_normalize_normal_damage_vs_normal_ability_and_analogy_only(self) -> None:
+        glossary = _synthetic_c5_glossary()
+        # 秘纹语境：普攻伤害/普攻伤害加成 -> stat.normal_damage，绝不被「普攻」截胡
+        assert what_query.normalize_query_fields(
+            "《浮光掠影》90级普攻伤害加成和技能伤害、绝招伤害",
+            entity_kind="sigil",
+            protected_spans=[(0, 6)],
+            glossary=glossary,
+        ) == ["stat.normal_damage", "stat.skill_damage", "stat.ult_damage"]
+
+        # 旅人语境：普攻 / 平A -> traveler.ability.normal；秘纹语境不触发 traveler.ability.normal
+        assert what_query.normalize_query_fields(
+            "优叶的普攻和平A倍率",
+            entity_kind="traveler",
+            glossary=glossary,
+        ) == ["traveler.ability.normal"]
+        assert what_query.normalize_query_fields(
+            "《浮光掠影》的普攻和平A",
+            entity_kind="sigil",
+            protected_spans=[(0, 6)],
+            glossary=glossary,
+        ) == []
+
+        # analogy_only 绝不映射为结构字段（即使测试 glossary 中携带了 targets）
+        assert what_query.normalize_query_fields(
+            "圣遗物是什么？",
+            entity_kind="sigil",
+            glossary=glossary,
+        ) == []
+
+    def test_panel_fields_for_entity_and_exact_item_lookup(self, wp8_db: sqlite3.Connection) -> None:
+        sigil_eid = _eid(wp8_db, "浮光掠影", "sigil")
+        traveler_eid = _eid(wp8_db, "尘沙", "traveler")
+        item_eid = _eid(wp8_db, "罐装干劲汽水", "item")
+
+        sigil_panel = what_query.panel_fields_for_entity(wp8_db, sigil_eid, "sigil")
+        assert sigil_panel == [
+            "stat.hp",
+            "stat.attack",
+            "stat.normal_damage",
+            "stat.skill_damage",
+            "stat.ult_damage",
+        ]
+        # 验证秘纹 90 级面板精确数值，绝不跨单位合并
+        sigil_res = what_query.run_query(
+            wp8_db,
+            {
+                "mode": "field",
+                "subject": {"name": "浮光掠影", "kind": "sigil"},
+                "fields": sigil_panel,
+                "levels": [90],
+            },
+        )
+        assert sigil_res.status == "ok"
+        by_fk = {c.field_key: c.value for c in sigil_res.candidates}
+        assert by_fk["stat.attack"] == "981"
+        assert by_fk["stat.normal_damage"] == "35%"
+
+        traveler_panel = what_query.panel_fields_for_entity(wp8_db, traveler_eid, "traveler")
+        assert "stat.attack" in traveler_panel and "stat.hp" in traveler_panel
+        assert what_query.panel_fields_for_entity(wp8_db, item_eid, "item") == []
+
+        # 道具 item.desc / item.literary 精确直查（罐装干劲汽水 30 点 + 风味）
+        item_res = what_query.run_query(
+            wp8_db,
+            {
+                "mode": "field",
+                "subject": {"name": "罐装干劲汽水", "kind": "item"},
+                "fields": ["用途", "风味文案"],
+            },
+        )
+        assert item_res.status == "ok"
+        item_by_fk = {c.field_key: c for c in item_res.candidates}
+        assert "30点干劲" in item_by_fk["item.desc"].value
+        assert "气泡" in item_by_fk["item.literary"].value
+        assert item_by_fk["item.desc"].source_url == "https://www.xtlrwiki.cc/index.php?oldid=14003"
+
+
+# ---------------------------------------------------------------- 2. 潜能筛选（A8）
+
+
+class TestSelectPotentialRows:
+    def test_filter_by_kind_slot_build_name_and_keep_ratios_separate(self, wp8_db: sqlite3.Connection) -> None:
+        cs_eid = _eid(wp8_db, "尘沙", "traveler")
+        rows = what_db_rows = what_query._fact_rows(wp8_db, cs_eid, "traveler.potential")
+        assert len(rows) == 6
+
+        core = what_query.select_potential_rows(rows, kinds=["核心"])
+        assert len(core) == 2
+        assert all(r["extra"]["name"] == "砂浪翻涌" for r in core)
+        # 初段、后续、印记百分比绝不合并计算
+        lv10 = [r for r in core if what_query.qualifier_level(r["qualifier"]) == 10][0]
+        assert "200%" in lv10["value_text"]
+        assert "130%" in lv10["value_text"]
+        assert "250%" in lv10["value_text"]
+        assert "580%" not in lv10["value_text"]
+
+        rare_support = what_query.select_potential_rows(rows, kinds=["稀有"], slots=["援护"])
+        assert len(rare_support) == 2
+        assert all(r["extra"]["name"] == "尘幕护佑" for r in rare_support)
+
+        build_a = what_query.select_potential_rows(rows, builds=["流派A"], slots=["主控"])
+        assert {r["extra"]["name"] for r in build_a} == {"砂浪翻涌", "轻沙步履"}
+
+        named = what_query.select_potential_rows(rows, names=["轻沙步履"])
+        assert len(named) == 2
+        assert all(r["extra"]["name"] == "轻沙步履" for r in named)
+
+    def test_ordinal_requires_reliable_wiki_source_order(self, wp8_db: sqlite3.Connection) -> None:
+        cs_eid = _eid(wp8_db, "尘沙", "traveler")
+        rows = what_query._fact_rows(wp8_db, cs_eid, "traveler.potential")
+
+        first = what_query.select_potential_rows(rows, ordinal=1)
+        assert len(first) == 2
+        assert all(r["extra"]["name"] == "砂浪翻涌" for r in first)
+        assert all(r["order_basis"] == "wiki_source_order" for r in first)
+        assert all("按图鉴收录顺序" in r["order_note"] for r in first)
+
+        second_main = what_query.select_potential_rows(rows, slots=["主控"], ordinal=2)
+        assert len(second_main) == 2
+        assert all(r["extra"]["name"] == "轻沙步履" for r in second_main)
+        assert all(r["order_basis"] == "wiki_source_order" for r in second_main)
+
+        # 缺少可靠顺序信息的合成行，传入 ordinal 时绝不瞎猜
+        unreliable_rows = [
+            {"name": "未知潜能甲", "tag_kind": "core", "value_text": "甲"},
+            {"name": "未知潜能乙", "tag_kind": "rare", "value_text": "乙"},
+        ]
+        assert what_query.select_potential_rows(unreliable_rows, ordinal=1) == []
+        # 即使有相同占位 ordinal，也拒绝猜测
+        same_ord_rows = [
+            {"name": "潜能甲", "tag_kind": "core", "ordinal": 1, "value_text": "甲"},
+            {"name": "潜能乙", "tag_kind": "rare", "ordinal": 1, "value_text": "乙"},
+        ]
+        assert what_query.select_potential_rows(same_ord_rows, ordinal=1) == []
+
+
+# ---------------------------------------------------------------- 3. 礼物合并与多形态（C6）
+
+
+class TestGiftCompositeAndMorphs:
+    def test_bare_chensha_keeps_both_morphs_while_explicit_selects_one(self, wp8_db: sqlite3.Connection) -> None:
+        eid_base = _eid(wp8_db, "尘沙", "traveler")
+        eid_origin = _eid(wp8_db, "尘沙(源初)", "traveler")
+
+        req = what_query.resolve_gift_request(
+            wp8_db,
+            "尘沙喜欢什么礼物？",
+            [
+                {"entity_id": eid_base, "kind": "traveler"},
+                {"entity_id": eid_origin, "kind": "traveler"},
+            ],
+        )
+        assert req == what_query.GiftRequest(
+            traveler_entity_ids=(eid_base, eid_origin),
+            item_entity_ids=(),
+            intents=("list",),
+            polarity="prefer",
+        )
+
+        ans = what_query.answer_gift_question(wp8_db, "尘沙喜欢什么礼物？", request=req)
+        assert ans is not None and ans.status == "ok"
+        assert len(ans.parts) == 2
+        assert "尘沙喜欢燃情蜜罐" in ans.parts[0].text
+        assert "尘沙(源初)喜欢燃情蜜罐、清雅茶盏" in ans.parts[1].text
+        assert ans.parts[0].source_urls == ("https://www.xtlrwiki.cc/index.php?oldid=13001",)
+        assert ans.parts[1].source_urls == ("https://www.xtlrwiki.cc/index.php?oldid=13002",)
+        assert "火机" not in ans.text and "茶具" not in ans.text
+
+        # 显式指明「艾琳娜」（尘沙(源初)）只答源初形态
+        explicit_ans = what_query.answer_gift_question(wp8_db, "艾琳娜喜欢什么礼物？")
+        assert explicit_ans is not None and explicit_ans.status == "ok"
+        assert len(explicit_ans.parts) == 1
+        assert explicit_ans.travel == "尘沙(源初)"
+        assert "清雅茶盏" in explicit_ans.text
+
+    def test_honey_pot_reverse_plus_bond_points_composite(self, wp8_db: sqlite3.Connection) -> None:
+        eid_pot = _eid(wp8_db, "燃情蜜罐", "item")
+        q = "燃情蜜罐谁喜欢，送了能加多少默契？"
+        req = what_query.resolve_gift_request(
+            wp8_db,
+            q,
+            {"item": [{"entity_id": eid_pot, "kind": "item"}]},
+        )
+        assert req == what_query.GiftRequest(
+            traveler_entity_ids=(),
+            item_entity_ids=(eid_pot,),
+            intents=("reverse", "bond"),
+            polarity="prefer",
+        )
+
+        ans = what_query.answer_gift_question(wp8_db, q, request=req)
+        assert ans is not None and ans.status == "ok"
+        assert ans.kind == "composite"
+        assert ans.points == 2000
+        assert len(ans.parts) == 2
+
+        p_rev, p_bond = ans.parts
+        assert p_rev.intent == "reverse" and p_rev.status == "ok"
+        assert "尘沙和尘沙(源初)都喜欢燃情蜜罐" in p_rev.text
+        assert set(p_rev.source_urls) == {
+            "https://www.xtlrwiki.cc/index.php?oldid=13001",
+            "https://www.xtlrwiki.cc/index.php?oldid=13002",
+        }
+
+        assert p_bond.intent == "bond" and p_bond.status == "ok"
+        assert p_bond.points == 2000
+        assert "2000 点默契" in p_bond.text
+        assert p_bond.source_urls == ("https://www.xtlrwiki.cc/index.php?oldid=14001",)
+        assert "火机" not in ans.text
+
+        # 直接字符串入口也能打出同一组合结果
+        direct = what_query.answer_gift_question(wp8_db, q)
+        assert direct is not None
+        assert direct.points == 2000
+        assert len(direct.parts) == 2
+        assert "尘沙和尘沙(源初)" in direct.text
+
+    def test_yiye_pinwheel_bond_plus_preference_unlabeled_not_forbidden(self, wp8_db: sqlite3.Connection) -> None:
+        eid_yiye = _eid(wp8_db, "乙叶", "traveler")
+        eid_pinwheel = _eid(wp8_db, "纳凉风轮", "item")
+        q = "送乙叶纳凉风轮能加多少默契？乙叶喜欢吗？"
+
+        req = what_query.resolve_gift_request(
+            wp8_db,
+            q,
+            [
+                {"entity_id": eid_yiye, "kind": "traveler"},
+                {"entity_id": eid_pinwheel, "kind": "item"},
+            ],
+        )
+        assert req == what_query.GiftRequest(
+            traveler_entity_ids=(eid_yiye,),
+            item_entity_ids=(eid_pinwheel,),
+            intents=("bond", "preference"),
+            polarity="prefer",
+        )
+
+        ans = what_query.answer_gift_question(wp8_db, q, request=req)
+        assert ans is not None and ans.status == "ok"
+        assert ans.kind == "composite"
+        assert ans.points == 500
+        assert len(ans.parts) == 2
+
+        p_bond, p_pref = ans.parts
+        assert p_bond.intent == "bond" and p_bond.status == "ok"
+        assert "500 点默契" in p_bond.text
+        assert p_bond.source_urls == ("https://www.xtlrwiki.cc/index.php?oldid=14002",)
+
+        assert p_pref.intent == "preference" and p_pref.status == "not_found"
+        assert "未标注" in p_pref.text
+        assert "不能送" not in p_pref.text
+        assert p_pref.source_urls == ("https://www.xtlrwiki.cc/index.php?oldid=13003",)
+
+    def test_polarity_hate_and_ambiguous_like_or_dislike_phrase(self, wp8_db: sqlite3.Connection) -> None:
+        # 「喜不喜欢」不得被子串「不喜欢」误判为 hate
+        eid_yiye = _eid(wp8_db, "乙叶", "traveler")
+        eid_tea = _eid(wp8_db, "清雅茶盏", "item")
+        req_like_q = what_query.resolve_gift_request(
+            wp8_db,
+            "乙叶喜不喜欢清雅茶盏？",
+            [
+                {"entity_id": eid_yiye, "kind": "traveler"},
+                {"entity_id": eid_tea, "kind": "item"},
+            ],
+        )
+        assert req_like_q.polarity == "prefer"
+        ans_like = what_query.answer_gift_question(wp8_db, "乙叶喜不喜欢清雅茶盏？", request=req_like_q)
+        assert ans_like is not None and ans_like.status == "ok"
+        assert ans_like.text == "喜欢。"
+
+        # 明确 hate 极性反查
+        ans_hate = what_query.answer_gift_question(wp8_db, "谁不喜欢燃情蜜罐？")
+        assert ans_hate is not None and ans_hate.status == "ok"
+        assert ans_hate.items == ["乙叶"]
+        assert "乙叶都不喜欢燃情蜜罐" in ans_hate.text
+        assert "火机" not in ans_hate.text
+
+    def test_reverse_lookup_strictly_uses_game_item_id_not_content_id(self, tmp_path: Path) -> None:
+        """即使 gift_relation.item_cid 指向另一篇道具页，只要 item_id 对齐游戏道具 ID 仍能查出。"""
+        db_path = tmp_path / "item_id_strict.sqlite3"
+        item_a = _wiki_item_page(
+            pageid=4101,
+            revid=14101,
+            game_id="99001",
+            name="星辰徽章",
+            desc="可提升旅人500点默契。",
+            literary="微光闪烁。",
+        )
+        item_b = _wiki_item_page(
+            pageid=4102,
+            revid=14102,
+            game_id="99002",
+            name="干扰道具",
+            desc="无点数。",
+            literary="占位。",
+        )
+        trav = _wiki_traveler_page(
+            pageid=3101,
+            revid=13101,
+            game_id="201",
+            name="优叶",
+            prefer=[_gift_entry("99001", "徽章类")],
+        )
+        what_db.build_from_articles(db_path, [], wiki_pages=[item_a, item_b, trav])
+        conn = what_db.open_db(str(db_path))
+        try:
+            # 故意把 gift_relation.item_cid 改指 item_b 的 content_id，验证查档只认 gr.item_id='99001'
+            b_cid = what_db.wiki_content_id(what_parse.WIKI_NS_ITEM, 4102)
+            conn.execute("UPDATE gift_relation SET item_cid=? WHERE item_id='99001'", (b_cid,))
+            conn.commit()
+            ans = what_query.answer_gift_question(conn, "谁喜欢星辰徽章？")
+            assert ans is not None and ans.status == "ok"
+            assert ans.items == ["优叶"]
+            assert "徽章类" not in ans.text
+            # 反查干扰道具（item_id='99002'）绝不能误中优叶
+            ans_b = what_query.answer_gift_question(conn, "谁喜欢干扰道具？")
+            assert ans_b is None
+        finally:
+            conn.close()
+
+    def test_corrupted_sigil_conditions_never_pass_as_active(self, tmp_path: Path) -> None:
+        """协奏遇到损坏/非法 conditions 结构行时绝不静默跳过并放行，必须显式标 unknown。"""
+        db_path = tmp_path / "bad_conds.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            what_db.create_schema(conn)
+            conn.execute(
+                "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) "
+                "VALUES(799100,'gamekee','','799100','残缺门槛秘纹','ok','https://www.gamekee.com/stellasora/799100.html','sigil','残缺门槛秘纹','tree','hb','entity_doc')"
+            )
+            conn.execute(
+                "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) "
+                "VALUES(1,'sigil:799100','sigil','残缺门槛秘纹',799100,'/')"
+            )
+            conn.execute(
+                "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES('残缺门槛秘纹','残缺门槛秘纹',1,'canonical','global')"
+            )
+            # Lv.1 含一条合法已满足条件 + 一条损坏条件（非整数 min_level / 非法 op），绝不可当作完整门槛放行 active
+            bad_extra = {
+                "axis": "secondary_effect",
+                "effect_key": "k_bad",
+                "effect_name": "残响",
+                "level": 1,
+                "conditions": [
+                    {"note_name": "强攻之音", "op": ">=", "min_level": 10},
+                    {"note_name": "水之音", "op": "==", "min_level": "十级"},
+                ],
+            }
+            conn.execute(
+                "INSERT INTO fact(entity_id,content_id,source,field_key,qualifier,ordinal,source_path,value_text,extra_json) "
+                "VALUES(1,799100,'gamekee','sigil.secondary_effect','effect:k_bad;level:1',1,'/0','全队伤害提升10%。',?)",
+                (json.dumps(bad_extra, ensure_ascii=False),),
+            )
+            conn.commit()
+
+            # 1) 不带具体档位问激活：强攻之音30级虽满足第1条，但第2条损坏 -> 必须为 unknown，不得为 active
+            lk_auto = what_query.lookup_sigil(
+                conn,
+                entity_id=1,
+                fields=["sigil.secondary_effect"],
+                levels_by_axis={},
+                max_axes=(),
+                effect_names=(),
+                notes=what_query.parse_sigil_note_spans("强攻之音30级"),
+            )
+            assert lk_auto.items[0].diagnosis == "unknown"
+            assert lk_auto.items[0].status == "not_found"
+            assert "结构无效" in lk_auto.items[0].reason
+            assert any("结构无效" in n for n in lk_auto.notes)
+
+            # 2) 显式指定 Lv.1 问激活：同样必须为 unknown，不得为 active
+            lk_exp = what_query.lookup_sigil(
+                conn,
+                entity_id=1,
+                fields=["sigil.secondary_effect"],
+                levels_by_axis={"secondary_effect": [1]},
+                max_axes=(),
+                effect_names=(),
+                notes=what_query.parse_sigil_note_spans("强攻之音30级"),
+            )
+            assert lk_exp.items[0].diagnosis == "unknown"
+            assert "结构无效" in lk_exp.items[0].reason
+            assert "拒绝" in lk_exp.items[0].reason
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------- 1.6.1 route coverage
+
+
+# ---------------------------------------------------------------- 合成双源测试夹具
+
+
+def _route_build_leveled_paras(
+    tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
+) -> List[Dict[str, Any]]:
+    paras: List[Dict[str, Any]] = []
+    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
+        if idx > 0:
+            paras.append(_fields_para(""))
+        paras.append(_fields_para(f"Lv{lv}", bold=True))
+        for line in body_lines:
+            paras.append(_fields_para(line))
+        if cond_lines:
+            paras.append(_fields_para("激活条件：", bold=True))
+            for ctext, _ in cond_lines:
+                paras.append(_fields_para(ctext))
+    return paras
+
+
+def _route_skill_entry(
+    *,
+    name: str,
+    desc_paras: Sequence[Dict[str, Any]],
+    more_paras: Optional[Sequence[Dict[str, Any]]] = None,
+    key: Optional[str] = None,
+    include_more_key: bool = True,
+) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "name": _editor([_fields_para(name)]) if name else {"type": "simpleEditor", "data": []},
+        "desc": _editor(desc_paras),
+    }
+    if key is not None:
+        entry["key"] = key
+    if include_more_key:
+        entry["moreInfo"] = _editor(more_paras or [])
+    return entry
+
+
+def _route_fight_block(rows_by_lv: Sequence[Tuple[int, Sequence[Tuple[str, str]]]]) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "fight-info",
+                "data": {
+                    "title": "属性",
+                    "levelList": [
+                        {
+                            "level": lv,
+                            "levelInfoList": [
+                                {"title": _editor([_fields_para(lbl)]), "content": _editor([_fields_para(val)])}
+                                for lbl, val in kvs
+                            ],
+                        }
+                        for lv, kvs in rows_by_lv
+                    ],
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _sigil_article(
+    cid: int,
+    title: str,
+    blocks: Sequence[Dict[str, Any]],
+) -> what_parse.ParsedArticle:
+    payload = {
+        "id": cid,
+        "content_id": cid,
+        "type": 4,
+        "title": title,
+        "image_num": 0,
+        "word_count": 200,
+        "updated_at": 1795000000,
+        "content_json": json.dumps(list(blocks), ensure_ascii=False),
+    }
+    return what_parse.parse_detail(payload, tree_path=f"/秘纹图鉴/秘纹图鉴/{title}")
+
+
+def _gk_char_or_npc_article(
+    cid: int,
+    title: str,
+    *,
+    tree_path: str,
+    art_groups: Sequence[Tuple[str, Sequence[str]]] = (),
+    blocks: Sequence[Dict[str, Any]] = (),
+    obj_type: int = 1,
+) -> what_parse.ParsedArticle:
+    all_blocks = list(blocks)
+    if art_groups:
+        all_blocks.append(
+            {
+                "type": "illustrated-book",
+                "data": [
+                    {
+                        "type": "tab-info",
+                        "data": {
+                            "title": "立绘",
+                            "tabList": [
+                                {
+                                    "title": gname,
+                                    "type": "image",
+                                    "content": list(urls),
+                                }
+                                for gname, urls in art_groups
+                            ],
+                        },
+                    }
+                ],
+                "children": [{"text": ""}],
+            }
+        )
+    payload = {
+        "id": cid,
+        "content_id": cid,
+        "type": obj_type,
+        "title": title,
+        "image_num": 0,
+        "word_count": 100,
+        "updated_at": 1795000000,
+        "content_json": json.dumps(all_blocks, ensure_ascii=False),
+    }
+    return what_parse.parse_detail(payload, tree_path=tree_path)
+
+
+def _gk_plain_article(
+    cid: int,
+    title: str,
+    *,
+    tree_path: str = "/游戏攻略/百科",
+    entity_kind: str = "article",
+    chunks: Sequence[what_parse.Chunk] = (),
+    links: Sequence[what_parse.LinkRef] = (),
+) -> what_parse.ParsedArticle:
+    return what_parse.ParsedArticle(
+        content_id=cid,
+        title=title,
+        title_alt=None,
+        title_alt_source=None,
+        summary="",
+        type=2,
+        category="攻略区",
+        tree_path=tree_path,
+        list_entry_id=None,
+        detail_updated_at=1000,
+        list_updated_at=1000,
+        word_count=50,
+        image_num=0,
+        schema="article",
+        status=what_parse.STATUS_OK,
+        source_url=f"https://www.gamekee.com/stellasora/{cid}.html",
+        raw_sha256="a" * 64,
+        raw_gzip=b"",
+        entity_kind=entity_kind,
+        entity_name=title,
+        entity_name_source="title",
+        chunks=list(chunks),
+        links=list(links),
+    )
+
+
+def _wiki_traveler(
+    *,
+    pageid: int,
+    revid: int,
+    game_id: str,
+    name: str,
+    atk_90: int = 1000,
+    hp_90: int = 12000,
+    abilities: Sequence[Dict[str, Any]] = (),
+    potentials: Sequence[Dict[str, Any]] = (),
+    talents: Sequence[Dict[str, Any]] = (),
+    prefer: Sequence[Dict[str, Any]] = (),
+    hate: Sequence[Dict[str, Any]] = (),
+) -> what_parse.ParsedWikiPage:
+    doc = {
+        "id": game_id,
+        "name": name,
+        "icon": f"https://example.invalid/char_{game_id}.png",
+        "birthday": "3月5日",
+        "affiliation": "星塔旅团",
+        "weapon": "风枪",
+        "salary": "未知",
+        "address": "星塔",
+        "experience": "丰富",
+        "skill": "钓鱼",
+        "tags": [],
+        "abilities": list(abilities),
+        "potentials": list(potentials),
+        "talents": list(talents),
+        "advanceMaterials": [],
+        "skillUpgradeMaterials": [],
+        "gifts": {"prefer": list(prefer), "hate": list(hate)},
+        "dating": [],
+        "levelMap": {
+            "1": {"Hp": 300, "Atk": 114},
+            "80": {"Hp": hp_90 - 1000, "Atk": atk_90 - 343},
+            "90": {"Hp": hp_90, "Atk": atk_90, "Def": 300, "CritRate": "5%", "CritPower": "150%"},
+        },
+        "customAttrs": {},
+    }
+    return what_parse.parse_wiki_page(
+        doc,
+        namespace=what_parse.WIKI_NS_TRAVELER,
+        pageid=pageid,
+        title=f"旅人详情:{name}",
+        revid=revid,
+        rev_timestamp="2026-11-25T00:00:00Z",
+    )
+
+
+
+
+def _make_713854_fuguang() -> what_parse.ParsedArticle:
+    main_tiers = [
+        (
+            lv,
+            [
+                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
+                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
+                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
+            ],
+            [],
+        )
+        for lv in range(1, 7)
+    ]
+    sec1_tiers = [
+        (
+            lv,
+            [
+                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
+                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
+            ],
+            [
+                (f"强攻之音 ≥Lv.{10 + 15 * (lv - 1)}", None),
+                (f"水之音 ≥Lv.{10 + 15 * (lv - 1)}", None),
+            ],
+        )
+        for lv in range(1, 6)
+    ]
+    sec2_tiers = [
+        (
+            lv,
+            [
+                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
+                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
+            ],
+            [
+                (f"强攻之音 ≥Lv.{15 * lv}", None),
+                (f"幸运之音 ≥Lv.{15 * lv}", None),
+                (f"水之音 ≥Lv.{15 * lv}", None),
+            ],
+        )
+        for lv in range(1, 6)
+    ]
+    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
+    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
+    sub1_tiers = [(lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], []) for lv in range(9)]
+    sub2_tiers = [(lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], []) for lv in range(9)]
+    panel_levels: List[Tuple[int, Sequence[Tuple[str, str]]]] = [
+        (1, [("攻击", "134"), ("生命", "1500")]),
+        *((lv, [("攻击", str(134 + lv * 9)), ("生命", str(1500 + lv * 100))]) for lv in range(10, 90, 10)),
+        (
+            90,
+            [
+                ("攻击", "981"),
+                ("生命", "11730"),
+                ("普攻伤害", "35%"),
+                ("技能伤害", "24%"),
+                ("绝招伤害", "30%"),
+            ],
+        ),
+    ]
+    return _sigil_article(
+        713854,
+        "浮光掠影",
+        [
+            _route_fight_block(panel_levels),
+            _skill_block(
+                "主位效果",
+                [
+                    _route_skill_entry(
+                        name="浮光掠影",
+                        key="k_fg_main",
+                        desc_paras=[_fields_para(main_tiers[0][1][0])],
+                        more_paras=_route_build_leveled_paras(main_tiers),
+                    ),
+                    _route_skill_entry(
+                        name="碧海回音",
+                        key="k_fg_sec1",
+                        desc_paras=[_fields_para(sec1_tiers[0][1][0])],
+                        more_paras=_route_build_leveled_paras(sec1_tiers),
+                    ),
+                    _route_skill_entry(
+                        name="白沙映日",
+                        key="k_fg_sec2",
+                        desc_paras=[_fields_para(sec2_tiers[0][1][0])],
+                        more_paras=_route_build_leveled_paras(sec2_tiers),
+                    ),
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    _route_skill_entry(
+                        name="幸运之音",
+                        key="k_fg_sub1",
+                        desc_paras=[_fields_para(sub1_tiers[0][1][0])],
+                        more_paras=_route_build_leveled_paras(sub1_tiers),
+                    ),
+                    _route_skill_entry(
+                        name="水之音",
+                        key="k_fg_sub2",
+                        desc_paras=[_fields_para(sub2_tiers[0][1][0])],
+                        more_paras=_route_build_leveled_paras(sub2_tiers),
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+def _make_729250_zhangmu() -> what_parse.ParsedArticle:
+    main_tiers = [(lv, [f"队伍内地系角色印记伤害提升{25 + 5 * lv}%。"], []) for lv in range(1, 7)]
+    sec1_tiers = [
+        (lv, [f"全队地系伤害提升{4 * lv}%。"], [(f"技巧之音 ≥Lv.{10 * lv}", None), (f"地之音 ≥Lv.{10 * lv}", None)])
+        for lv in range(1, 6)
+    ]
+    sec2_tiers = [
+        (lv, [f"援护角色普攻后地系普攻伤害提升{3 * lv}%。"], [(f"幸运之音 ≥Lv.{15 * lv}", None), (f"地之音 ≥Lv.{15 * lv}", None)])
+        for lv in range(1, 6)
+    ]
+    sub_tiers = [(lv, [f"进入星塔时，获得地之音{lv + 2}个，每个提升0.3%地系伤害。"], []) for lv in range(9)]
+    return _sigil_article(
+        729250,
+        "帐幕下的酣梦",
+        [
+            _route_fight_block([(1, [("攻击", "120"), ("生命", "1400")]), (90, [("攻击", "950"), ("生命", "11000")])]),
+            _skill_block(
+                "主位效果",
+                [
+                    _route_skill_entry(name="帐幕下的酣梦", key="k_zm_main", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers)),
+                    _route_skill_entry(name="觅迹之击", key="k_zm_sec1", desc_paras=[_fields_para(sec1_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sec1_tiers)),
+                    _route_skill_entry(name="巡途之击", key="k_zm_sec2", desc_paras=[_fields_para(sec2_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sec2_tiers)),
+                ],
+            ),
+            _skill_block(
+                "辅位效果",
+                [
+                    _route_skill_entry(name="地之音", key="k_zm_sub", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers)),
+                ],
+            ),
+        ],
+    )
+
+
+def _make_710004_zuzhou() -> what_parse.ParsedArticle:
+    main_tiers = [(lv, [f"全队暗系伤害提升{10 + 2 * lv}%。"], []) for lv in range(1, 7)]
+    sub_tiers = [(lv, [f"进入星塔时，获得暗之音{lv + 1}个。"], []) for lv in range(9)]
+    return _sigil_article(
+        710004,
+        "诅咒爱河",
+        [
+            _skill_block("主位效果", [_route_skill_entry(name="诅咒爱河", key="k_zz_m", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
+            _skill_block("辅位效果", [_route_skill_entry(name="暗之音", key="k_zz_s", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
+        ],
+    )
+
+
+def _make_sweet_invitation_sigil() -> what_parse.ParsedArticle:
+    """《甜蜜邀约》具名秘纹（713178，绝不能被「邀约」或「心链约会活动」截成心链澄清）。"""
+    main_tiers = [(lv, [f"光系角色攻击力提升{15 + 5 * lv}%。"], []) for lv in range(1, 7)]
+    sub_tiers = [(lv, [f"进入星塔时，获得光之音{lv + 2}个。"], []) for lv in range(9)]
+    return _sigil_article(
+        713178,
+        "甜蜜邀约",
+        [
+            _route_fight_block([(1, [("攻击", "110")]), (90, [("攻击", "900")])]),
+            _skill_block("主位效果", [_route_skill_entry(name="甜蜜邀约", key="k_si_m", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
+            _skill_block("辅位效果", [_route_skill_entry(name="光之音", key="k_si_s", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
+        ],
+    )
+
+
+def _route_make_708469_cuihuang_sigil() -> what_parse.ParsedArticle:
+    main_tiers = [(lv, [f"全队风系伤害提升{15 + 5 * lv}%。"], []) for lv in range(1, 7)]
+    sub_tiers = [(lv, [f"进入星塔时，获得风之音{lv + 2}个。"], []) for lv in range(9)]
+    return _sigil_article(
+        708469,
+        "翠煌之刃",
+        [
+            _route_fight_block([(1, [("攻击", "100")]), (90, [("攻击", "880")])]),
+            _skill_block("主位效果", [_route_skill_entry(name="翠煌之刃", key="k_ch_m", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
+            _skill_block("辅位效果", [_route_skill_entry(name="风之音", key="k_ch_s", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
+        ],
+    )
+
+
+def _route_make_711586_cuihuang_monster() -> what_parse.ParsedArticle:
+    return _gk_char_or_npc_article(
+        711586,
+        "翠煌之刃",
+        tree_path="/怪物图鉴/翠煌之刃",
+        obj_type=3,
+        blocks=[
+            {
+                "type": "illustrated-book",
+                "data": [
+                    {
+                        "type": "character-profile",
+                        "data": {
+                            "name": _editor([_fields_para("翠煌之刃")]),
+                            "desc": _editor([_fields_para("盘踞在星塔中的风属性魔物。")]),
+                            "attrList": [{"title": _editor([_fields_para("弱点")]), "content": _editor([_fields_para("火系")])}],
+                        },
+                    }
+                ],
+                "children": [{"text": ""}],
+            }
+        ],
+    )
+
+
+_YIYE_HEART_KEY_FLAVOR = "乙叶随身携带的铜制风铃心钥，摇动时能听见清脆回响。"
+
+
+@pytest.fixture()
+def wp9_db(tmp_path: Path) -> sqlite3.Connection:
+    conn_cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    db_path = tmp_path / "wp9_dual.sqlite3"
+
+    gk_articles = [
+        _gk_char_or_npc_article(
+            715279,
+            "薇洛",
+            tree_path="/NPC/卫星图鉴/薇洛",
+            obj_type=2,
+            art_groups=[("NPC立绘", ["//cdnimg-v2.gamekee.com/npc_weilu.png"])],
+        ),
+        _gk_char_or_npc_article(
+            713800,
+            "薇洛(盛夏)",
+            tree_path="/旅人图鉴/薇洛(盛夏)",
+            obj_type=1,
+            art_groups=[("盛夏立绘", ["//cdnimg-v2.gamekee.com/summer_weilu_1.png", "//cdnimg-v2.gamekee.com/summer_weilu_2.png"])],
+        ),
+        _gk_char_or_npc_article(715315, "优叶", tree_path="/旅人图鉴/优叶", obj_type=1),
+        _gk_char_or_npc_article(702557, "乙叶", tree_path="/旅人图鉴/乙叶", obj_type=1),
+        _gk_char_or_npc_article(700279, "尘沙", tree_path="/旅人图鉴/尘沙", obj_type=1),
+        _gk_char_or_npc_article(728992, "尘沙(源初)", tree_path="/旅人图鉴/尘沙(源初)", obj_type=1),
+        _gk_char_or_npc_article(
+            715262,
+            "魔王(女)",
+            tree_path="/NPC/卫星图鉴/魔王(女)",
+            obj_type=2,
+            art_groups=[("初始", ["//cdnimg-v2.gamekee.com/f_demon_1.png"])],
+        ),
+        _gk_char_or_npc_article(715266, "魔王(男)", tree_path="/NPC/卫星图鉴/魔王(男)", obj_type=2),
+        _make_713854_fuguang(),
+        _make_729250_zhangmu(),
+        _make_710004_zuzhou(),
+        _make_sweet_invitation_sigil(),
+        _route_make_708469_cuihuang_sigil(),
+        _route_make_711586_cuihuang_monster(),
+        _gk_plain_article(712509, "角色卡池一览"),
+        _gk_plain_article(727328, "各角色配音人员表"),
+        _gk_plain_article(725257, "角色养成材料类型表"),
+        _gk_plain_article(726203, "秘纹养成材料类型表"),
+        _gk_plain_article(
+            726575,
+            "各角色心钥文本整理",
+            chunks=[what_parse.Chunk("/hk/0", "乙叶", _YIYE_HEART_KEY_FLAVOR, "paragraph")],
+        ),
+        _gk_plain_article(
+            702541,
+            "HeartLibrary",
+            chunks=[what_parse.Chunk("/hl/0", "简介", "第三方心链对话整理与导出站。", "paragraph")],
+            links=[
+                what_parse.LinkRef(
+                    source_path="/hl/1",
+                    link_kind="external",
+                    anchor_text="HeartLibrary 在线地址",
+                    url="https://heartlibrary.example.invalid",
+                    raw_url="https://heartlibrary.example.invalid",
+                    heading="简介",
+                )
+            ],
+        ),
+        _gk_plain_article(728768, "诺瓦剧情手记: 剧情顺序整理"),
+        _gk_plain_article(723255, "星塔旅人剧情档案站"),
+        _gk_plain_article(
+            705622,
+            "新手开荒攻略",
+            chunks=[what_parse.Chunk("/nb/0", "开荒指南", "开荒阶段建议优先培养主力输出与配套秘纹。", "paragraph")],
+        ),
+    ]
+
+    wiki_items = [
+        _wiki_item_page(pageid=4001, revid=14001, game_id="34001", name="燃情蜜罐", desc="送给旅人后，可提升旅人2000点默契。", literary="炽热甘甜的蜜罐。", rarity=1),
+        _wiki_item_page(pageid=4002, revid=14002, game_id="34002", name="纳凉风轮", desc="夏日清凉小物，可提升旅人500点默契。", literary="迎风转动的小纸轮。", rarity=3),
+        _wiki_item_page(pageid=4003, revid=14003, game_id="34003", name="罐装干劲汽水", desc="饮用后可回复30点干劲。", literary="嘶嘶作响的气泡仿佛把倦意一并带走。", rarity=4),
+        _wiki_item_page(pageid=4004, revid=14004, game_id="34004", name="瓶装干劲汽水", desc="饮用后可回复60点干劲。", literary="大瓶装的冰镇汽水。", rarity=3),
+        _wiki_item_page(pageid=4005, revid=14005, game_id="34005", name="清雅茶盏", desc="古朴典雅的茶盏，可提升旅人500点默契。", literary="盏底印着浅浅的竹叶纹。", rarity=3),
+        _wiki_item_page(pageid=4006, revid=14006, game_id="34006", name="后台旧帽", desc="舞台剧幕后人员留下的旧帽子，可用于角色突破。", literary="帽檐上还留着排练场的灰尘。", rarity=3),
+        _wiki_item_page(pageid=4007, revid=14007, game_id="34007", name="星之砂", desc="用于旅人招募与抽卡的核心货币。", literary="落自星塔顶端的微光砂砾。", rarity=1),
+        _wiki_item_page(pageid=4008, revid=14008, game_id="34008", name="乙叶的心钥", desc="用于解锁乙叶天赋的专属道具。", literary=_YIYE_HEART_KEY_FLAVOR, rarity=2),
+    ]
+
+    wiki_travelers = [
+        _wiki_traveler(
+            pageid=3001,
+            revid=13001,
+            game_id="101",
+            name="优叶",
+            atk_90=7484,
+            abilities=[
+                {"effect": "普", "name": "旋风三连", "levels": [{"level": 10, "description": "三段攻击分别造成50%、60%、185%地系伤害。"}]},
+                {"effect": "主", "name": "沙尘领域", "levels": [{"level": 10, "description": "展开主控领域造成320%地系伤害。"}]},
+                {"effect": "援", "name": "岩壁护佑", "levels": [{"level": 10, "description": "援护登场造成210%地系伤害并施加护盾。"}]},
+                {"effect": "绝", "name": "星落狂沙", "levels": [{"level": 10, "description": "每3秒造成270%地系伤害，持续9秒。"}]},
+            ],
+            talents=[
+                {"name": "第一天赋名", "description": "天赋一效果。", "background": ""},
+                {"name": "第二天赋名", "description": "天赋二效果。", "background": ""},
+            ],
+            prefer=[_gift_entry("34001", "火机", rarity=1)],
+        ),
+        _wiki_traveler(
+            pageid=3002,
+            revid=13002,
+            game_id="102",
+            name="乙叶",
+            atk_90=6888,
+            potentials=[
+                {
+                    "tag": "核心潜能",
+                    "name": "风鸣初绽",
+                    "Build": "主控流派 1",
+                    "effect": "主控",
+                    "levels": [{"level": 10, "description": "主控技风系伤害提升45%。"}],
+                },
+                {
+                    "tag": "高稀有度潜能",
+                    "name": "轻羽连携",
+                    "Build": "援护流派 1",
+                    "effect": "援护",
+                    "levels": [{"level": 6, "description": "援护暴伤提升30%。"}],
+                },
+            ],
+            talents=[
+                {"name": "乙叶初阶", "description": "乙叶第一天赋效果。", "background": ""},
+                {"name": "乙叶二星魂实名", "description": "乙叶第二天赋风伤提升24%。", "background": ""},
+            ],
+            prefer=[_gift_entry("34005", "茶具", rarity=3)],
+            hate=[_gift_entry("34001", "火机", rarity=1)],
+        ),
+        _wiki_traveler(
+            pageid=3003,
+            revid=13003,
+            game_id="103",
+            name="尘沙",
+            atk_90=6200,
+            prefer=[_gift_entry("34001", "火机", rarity=1)],
+            hate=[_gift_entry("34005", "茶具", rarity=3)],
+        ),
+        _wiki_traveler(
+            pageid=3004,
+            revid=13004,
+            game_id="104",
+            name="尘沙(源初)",
+            atk_90=6966,
+            prefer=[
+                _gift_entry("34001", "火机", rarity=1),
+                _gift_entry("34005", "茶具", rarity=3),
+            ],
+        ),
+        _wiki_traveler(
+            pageid=3005,
+            revid=13005,
+            game_id="105",
+            name="薇洛(盛夏)",
+            atk_90=7120,
+            abilities=[
+                {"effect": "普", "name": "浪花连击", "levels": [{"level": 10, "description": "造成140%水系伤害。"}]},
+            ],
+            prefer=[_gift_entry("34005", "茶具", rarity=3)],
+        ),
+    ]
+
+    what_db.build_from_articles(db_path, gk_articles, wiki_pages=[*wiki_items, *wiki_travelers], connections=conn_cfg)
+    conn = what_db.open_db(str(db_path))
+    try:
+        conn.execute(
+            "INSERT INTO pool_pair(character_name,character_cid,sigil_name,sigil_cid,raw_period,start_date,end_date,is_rerun,source_cid,source_path) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("薇洛(盛夏)", 713800, "浮光掠影", 713854, "26.7.21-26.8.11", "2026-07-21", "2026-08-11", 0, 712509, "/0"),
+        )
+        conn.execute(
+            "INSERT INTO pool_pair(character_name,character_cid,sigil_name,sigil_cid,raw_period,start_date,end_date,is_rerun,source_cid,source_path) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("优叶", 715315, "帐幕下的酣梦", 729250, "26.11.13-26.12.04", "2026-11-13", "2026-12-04", 0, 712509, "/1"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    what_rag.clear_runtime_caches()
+    ro = what_db.open_db(str(db_path), readonly=True)
+    try:
+        yield ro
+    finally:
+        ro.close()
+        what_rag.clear_runtime_caches()
+
+
+_NOW = datetime(2026, 11, 25, 13, 0, 0, tzinfo=timezone.utc)
+
+
+def _ask_with_parity(conn: sqlite3.Connection, query: str) -> what_rag.QueryReport:
+    """断言预检与正式查库 100% 一致，且确定性问题零 embedding 需求。"""
+    pre_report, need_vec = what_rag.needs_semantic_search(conn, query, now=_NOW)
+    assert need_vec is False, f"预期确定性命中但落入向量检索: {query!r}"
+    assert pre_report is not None
+    full_report = what_rag.query_text(conn, query, now=_NOW)
+    assert pre_report.status == full_report.status, (query, pre_report.status, full_report.status)
+    assert pre_report.content == full_report.content, (query, pre_report.content, full_report.content)
+    assert pre_report.urls == full_report.urls, (query, pre_report.urls, full_report.urls)
+    assert pre_report.matched_cids == full_report.matched_cids, (query, pre_report.matched_cids, full_report.matched_cids)
+    return full_report
+
+
+# ---------------------------------------------------------------- 1. C5 prepare_query 与 A8 跨度识别
+
+
+class TestPrepareQueryC5:
+    def test_multi_position_and_nested_item_traveler_spans(self, wp9_db: sqlite3.Connection) -> None:
+        conn_cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+
+        p1 = what_rag.prepare_query(
+            wp9_db, "送乙叶纳凉风轮能解锁心钥吗？加多少默契？", connections=conn_cfg
+        )
+        assert [(sp.kind, sp.canonical_name) for sp in p1.entity_spans] == [
+            ("traveler", "乙叶"),
+            ("item", "纳凉风轮"),
+        ]
+        assert all(isinstance(sp, what_rag.EntitySpan) and sp.explicit for sp in p1.entity_spans)
+        assert p1.entity_spans[0].start < p1.entity_spans[0].end <= p1.entity_spans[1].start < p1.entity_spans[1].end
+        assert p1.asks_gift and p1.asks_heart_key
+
+        # 「乙叶的心钥」保留 item 且允许内嵌 traveler「乙叶」，fields_by_kind 严格按类型隔离
+        p2 = what_rag.prepare_query(
+            wp9_db, "抽到重复乙叶给什么？怎么开2星魂？乙叶的心钥风味文本是什么？", connections=conn_cfg
+        )
+        kinds_names = {(sp.kind, sp.canonical_name) for sp in p2.entity_spans}
+        assert ("item", "乙叶的心钥") in kinds_names
+        assert ("traveler", "乙叶") in kinds_names
+        assert p2.talent_ordinals == (2,)
+        assert "item.literary" in p2.fields_by_kind["item"]
+        assert "item.literary" not in p2.fields_by_kind["traveler"]
+
+    def test_protected_spans_note_item_and_glossary_expansion(self, wp9_db: sqlite3.Connection) -> None:
+        conn_cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+
+        # 后台旧帽受跨度保护，「后台」不误触发援护技
+        p_hat = what_rag.prepare_query(wp9_db, "后台旧帽有什么用？风味文本是什么？", connections=conn_cfg)
+        assert [(sp.kind, sp.canonical_name) for sp in p_hat.entity_spans] == [("item", "后台旧帽")]
+        assert p_hat.fields_by_kind["item"] == ("item.desc", "item.literary")
+        assert "traveler.ability.support" not in p_hat.fields
+
+        # 体力之音受音符跨度保护，不被扩写成「干劲」
+        expanded_note = what_rag._expand_rag_query("《浮光掠影》体力之音30级", conn_cfg)
+        assert expanded_note == "《浮光掠影》体力之音30级"
+
+        # analogy_only（圣遗物）不强扩成纹章或秘纹
+        assert what_rag._expand_rag_query("圣遗物怎么刷", conn_cfg) == "圣遗物怎么刷"
+
+        # exact 术语按 ASCII 词界扩写
+        assert what_rag._expand_rag_query("优叶Q技能和Rei", conn_cfg) == "优叶Q技能和Rei 绝招"
+
+        # 「潜能/潜」不再污染天赋正则
+        assert what_rag._detect_talent_ordinals("乙叶第一个潜能算核心还是稀有？") is None
+        assert what_rag._detect_talent_ordinals("乙叶第一个潜能和2星魂") == [2]
+
+
+# ---------------------------------------------------------------- 2. Q01–Q05 / Q16–Q19 心钥、心链、礼物、形态与专武二跳
+
+
+class TestRound2TopicsAndTwoHop:
+    def test_q01_yiye_pinwheel_bond_preference_and_no_heart_key_from_gift(self, wp9_db: sqlite3.Connection) -> None:
+        r = _ask_with_parity(wp9_db, "送乙叶纳凉风轮能解锁心钥吗？加多少默契？")
+        assert r.status == "ok"
+        assert "500 点默契" in r.content
+        assert "未标注" in r.content and "不能送" not in r.content
+        assert "送礼不会获得" in r.content
+        assert "product_confirmed" in r.content
+        assert "https://www.xtlrwiki.cc/index.php?oldid=14002" in r.urls
+        assert "https://www.gamekee.com/stellasora/702557.html" in r.urls
+
+    def test_q02_heart_key_vs_heart_link_dual_source_dedup_and_heart_library_boundary(self, wp9_db: sqlite3.Connection) -> None:
+        r = _ask_with_parity(wp9_db, "乙叶的心钥文本和心链有什么区别？HeartLibrary 能用来送礼吗？")
+        assert r.status == "ok"
+        # 同文只展示一份正文，但保留 xtlrwiki 道具页与 GameKee 726575 双出处
+        assert r.content.count(_YIYE_HEART_KEY_FLAVOR) == 1
+        assert "https://www.gamekee.com/stellasora/726575.html" in r.urls
+        assert "https://www.xtlrwiki.cc/index.php?oldid=14008" in r.urls
+        assert "https://www.gamekee.com/stellasora/702541.html" in r.urls
+        assert "不能替代游戏内送礼" in r.content
+        assert "product_confirmed" in r.content
+
+    def test_q03_q04_q16_chensha_morphs_honey_pot_and_default_demon_queen(self, wp9_db: sqlite3.Connection) -> None:
+        r_bare = _ask_with_parity(wp9_db, "尘沙喜欢什么礼物？")
+        assert r_bare.status == "ok"
+        assert "尘沙喜欢燃情蜜罐" in r_bare.content
+        assert "尘沙(源初)喜欢燃情蜜罐、清雅茶盏" in r_bare.content
+        assert "https://www.xtlrwiki.cc/index.php?oldid=13003" in r_bare.urls
+        assert "https://www.xtlrwiki.cc/index.php?oldid=13004" in r_bare.urls
+
+        r_pot = _ask_with_parity(wp9_db, "燃情蜜罐谁喜欢，送了能加多少默契？")
+        assert r_pot.status == "ok"
+        assert "尘沙和尘沙(源初)都喜欢燃情蜜罐" in r_pot.content
+        assert "2000 点默契" in r_pot.content
+
+        r_elena_gift = _ask_with_parity(wp9_db, "艾琳娜喜欢什么礼物？")
+        assert r_elena_gift.status == "ok"
+        assert "尘沙(源初)" in r_elena_gift.content
+        assert "13003" not in r_elena_gift.content
+
+        r_elena_atk = _ask_with_parity(wp9_db, "艾琳娜90级攻击力多少？")
+        assert r_elena_atk.status == "ok"
+        assert "6966" in r_elena_atk.content
+        assert "6200" not in r_elena_atk.content
+
+        r_demon = _ask_with_parity(wp9_db, "魔王立绘有多少张？")
+        assert r_demon.status == "ok"
+        assert "https://www.gamekee.com/stellasora/715262.html" in r_demon.urls
+
+    def test_q05_q27_weilu_pool_pair_two_hop_vs_npc_art_and_pool_tense(self, wp9_db: sqlite3.Connection) -> None:
+        # 卡池专武不得被「卡池」误切进当期卡池（优叶），必须从 NPC 715279 转至 713800 再二跳 713854
+        r_bare = _ask_with_parity(wp9_db, "薇洛的卡池专武是什么？主位6级效果是多少？")
+        assert r_bare.status == "ok"
+        assert "薇洛(盛夏)" in r_bare.content
+        assert "浮光掠影" in r_bare.content
+        assert "40%" in r_bare.content and "30%" in r_bare.content
+        assert "712509.html" in r_bare.content
+        assert "713854.html" in r_bare.content
+        assert "帐幕下的酣梦" not in r_bare.content
+
+        r_summer = _ask_with_parity(wp9_db, "薇洛(盛夏)的专武辅位8级和90级攻击力是多少？")
+        assert r_summer.status == "ok"
+        assert "Lv.8 辅位效果《幸运之音》" in r_summer.content and "4个" in r_summer.content
+        assert "Lv.8 辅位效果《水之音》" in r_summer.content and "10个" in r_summer.content
+        assert "981" in r_summer.content
+
+        # NPC 立绘保留 715279
+        r_npc_art = _ask_with_parity(wp9_db, "薇洛的立绘有多少张？")
+        assert r_npc_art.status == "ok"
+        assert "https://www.gamekee.com/stellasora/715279.html" in r_npc_art.urls
+        assert "https://www.gamekee.com/stellasora/713800.html" not in r_npc_art.urls
+
+        # 当期与未来卡池时态护栏仍有效
+        r_cur = _ask_with_parity(wp9_db, "现在是什么卡池？")
+        assert r_cur.status == "ok" and "优叶" in r_cur.content and "帐幕下的酣梦" in r_cur.content
+        r_fut = _ask_with_parity(wp9_db, "下个卡池是谁？")
+        assert r_fut.status == "not_available" and "优叶" not in r_fut.content
+
+    def test_q17_repeat_pull_heart_key_and_second_talent(self, wp9_db: sqlite3.Connection) -> None:
+        r = _ask_with_parity(wp9_db, "抽到重复乙叶给什么？怎么开2星魂？乙叶的心钥风味文本是什么？")
+        assert r.status == "ok"
+        assert "乙叶 第2天赋「乙叶二星魂实名」" in r.content
+        assert "24%" in r.content
+        assert "第1天赋" not in r.content
+        assert "暂未收录天赋" not in r.content
+        assert _YIYE_HEART_KEY_FLAVOR in r.content
+        assert "https://www.gamekee.com/stellasora/726575.html" in r.urls
+        assert "https://www.xtlrwiki.cc/index.php?oldid=14008" in r.urls
+        assert "未标注单次重复抽取获得心钥的把数" in r.content
+
+    def test_q18_q19_heart_link_boundary_ambiguous_dating_and_sweet_invitation_sigil(self, wp9_db: sqlite3.Connection) -> None:
+        # Q18：心链系统操作 vs HeartLibrary 边界
+        r_hl_op = _ask_with_parity(wp9_db, "心链能送礼和邀约吗？HeartLibrary 能代替吗？")
+        assert r_hl_op.status == "ok"
+        assert "不能替代游戏内送礼" in r_hl_op.content
+        assert "https://www.gamekee.com/stellasora/702541.html" in r_hl_op.urls
+
+        r_hl_arc = _ask_with_parity(wp9_db, "HeartLibrary 在哪看心链对话记录导出？")
+        assert r_hl_arc.status == "ok"
+        assert "https://www.gamekee.com/stellasora/702541.html" in r_hl_arc.urls
+        assert "不能替代游戏内送礼" in r_hl_arc.content
+
+        # Q19a：含糊约会/邀约剧情先澄清
+        r_date = _ask_with_parity(wp9_db, "乙叶的约会剧情去哪看？属于心链还是限时活动？")
+        assert r_date.status == "clarify"
+        assert "不收录" in r_date.content
+        assert "HeartLibrary" in r_date.content
+
+        # Q19b：具名秘纹《甜蜜邀约》绝不被「邀约」截成心链
+        r_sig = _ask_with_parity(wp9_db, "《甜蜜邀约》主位效果是什么？")
+        assert r_sig.status == "ok"
+        assert "甜蜜邀约" in r_sig.content
+        assert "20%" in r_sig.content
+        assert r_sig.urls == ["https://www.gamekee.com/stellasora/713178.html"]
+        assert "HeartLibrary" not in r_sig.content
+
+        # Q19c：含「心链约会活动」对比问句，不得被 asks_dating_ambiguous 抢先截成 clarify
+        p_cmp = what_rag.prepare_query(wp9_db, "甜蜜邀约是心链约会活动，还是秘纹？")
+        assert p_cmp.asks_dating_ambiguous is False
+        assert any(sp.kind == "sigil" and sp.canonical_name == "甜蜜邀约" for sp in p_cmp.entity_spans)
+        r_cmp = _ask_with_parity(wp9_db, "甜蜜邀约是心链约会活动，还是秘纹？")
+        assert r_cmp.status == "ok"
+        assert "https://www.gamekee.com/stellasora/713178.html" in r_cmp.urls
+        assert "713178.html" in r_cmp.content
+        assert "秘纹" in r_cmp.content
+        assert "非角色心链约会" in r_cmp.content
+        assert "HeartLibrary" in r_cmp.content and "product_confirmed" in r_cmp.content
+        assert "不收录" not in r_cmp.content
+
+
+# ---------------------------------------------------------------- 3. Q08–Q15 面板、技能、潜能、道具与泛材料
+
+
+class TestRound2StatsAbilitiesPotentialsItems:
+    def test_q08_fuguang_panel_90_all_stats_no_raw_key_leak(self, wp9_db: sqlite3.Connection) -> None:
+        r = _ask_with_parity(wp9_db, "《浮光掠影》90级面板数值是多少？")
+        assert r.status == "ok"
+        assert "981" in r.content
+        assert "11730" in r.content
+        assert "35%" in r.content and "普攻伤害" in r.content
+        assert "24%" in r.content and "技能伤害" in r.content
+        assert "30%" in r.content and "绝招伤害" in r.content
+        assert "stat.hp" not in r.content and "stat.attack" not in r.content
+        assert r.urls == ["https://www.gamekee.com/stellasora/713854.html"]
+
+    def test_q09_q10_youye_abilities_and_ascii_boundary(self, wp9_db: sqlite3.Connection) -> None:
+        r_ult = _ask_with_parity(wp9_db, "优叶大招和Q、R是多少？")
+        assert r_ult.status == "ok"
+        assert "绝招" in r_ult.content and "每3秒造成270%" in r_ult.content
+
+        r_e = _ask_with_parity(wp9_db, "优叶战技和E倍率是多少？")
+        assert r_e.status == "ok"
+        assert "主控技" in r_e.content and "320%" in r_e.content
+        assert "援护技" in r_e.content and "210%" in r_e.content
+
+        r_na = _ask_with_parity(wp9_db, "优叶平A三段多少？")
+        assert r_na.status == "ok"
+        assert "普攻" in r_na.content and "185%" in r_na.content
+        assert "295%" not in r_na.content
+
+        # 拉丁名字里的 Q/R/E 不触发按键别名
+        p_latin = what_rag.prepare_query(wp9_db, "优叶的Rei和Que和Q08攻击力是多少？")
+        assert p_latin.fields == ("stat.attack",)
+
+    def test_q11_yiye_first_potential_vs_second_star_soul(self, wp9_db: sqlite3.Connection) -> None:
+        r = _ask_with_parity(wp9_db, "乙叶第一个潜能算核心还是稀有？和2星魂是同一个东西吗？")
+        assert r.status == "ok"
+        assert "核心潜能" in r.content and "风鸣初绽" in r.content
+        assert "主控流派 1" in r.content
+        assert "按图鉴收录顺序，不承诺游戏内 UI 顺序" in r.content
+        assert "乙叶 第2天赋「乙叶二星魂实名」" in r.content
+        assert "乙叶第二天赋风伤提升24%" in r.content
+        assert "第1天赋" not in r.content
+        assert "乙叶初阶" not in r.content
+        assert "乙叶第一天赋效果" not in r.content
+        assert "- 乙叶 天赋：" not in r.content
+        assert "不是同一个东西" in r.content
+
+        # 指定「乙叶2星魂效果是什么？」只出第 2 天赋，绝不泄露第 1 天赋或全量重复行
+        r_2 = _ask_with_parity(wp9_db, "乙叶2星魂效果是什么？")
+        assert r_2.status == "ok"
+        assert "乙叶 第2天赋「乙叶二星魂实名」" in r_2.content
+        assert "第1天赋" not in r_2.content
+        assert "乙叶初阶" not in r_2.content
+        assert "乙叶第一天赋效果" not in r_2.content
+        assert "- 乙叶 天赋：" not in r_2.content
+
+        # 泛问「优叶星魂效果 / 优叶命座效果」只输出一次（绝不第1段+第6段重复两遍）
+        for q_all in ("优叶星魂效果", "优叶命座效果"):
+            r_all = _ask_with_parity(wp9_db, q_all)
+            assert r_all.status == "ok", q_all
+            assert r_all.content.count("第一天赋名") == 1, (q_all, r_all.content)
+            assert r_all.content.count("第二天赋名") == 1, (q_all, r_all.content)
+            assert "- 优叶 天赋：" not in r_all.content, (q_all, r_all.content)
+
+    def test_q12_q13_q14_q15_items_and_material_tables(self, wp9_db: sqlite3.Connection) -> None:
+        # Q12：罐装干劲汽水直查，不混入瓶装 60 点
+        r_can = _ask_with_parity(wp9_db, "罐装干劲汽水能回多少体力？风味文案是什么？")
+        assert r_can.status == "ok"
+        assert "30点干劲" in r_can.content
+        assert "嘶嘶作响的气泡" in r_can.content
+        assert "60点干劲" not in r_can.content and "瓶装干劲汽水" not in r_can.content
+
+        # Q13：原石 -> 星之砂
+        r_ys = _ask_with_parity(wp9_db, "原石是什么？")
+        assert r_ys.status == "ok"
+        assert "星之砂" in r_ys.content
+        assert "抽卡的核心货币" in r_ys.content
+
+        # Q14：后台旧帽直查，不被 char_materials 与「后台」截胡
+        r_hat = _ask_with_parity(wp9_db, "后台旧帽有什么用？风味文本是什么？属于角色突破材料吗？")
+        assert r_hat.status == "ok"
+        assert "可用于角色突破" in r_hat.content
+        assert "排练场的灰尘" in r_hat.content
+        assert "725257.html" not in r_hat.urls
+        assert "援护技" not in r_hat.content
+
+        # Q15：纯泛材料表仍走 725257 / 726203
+        r_char_mat = _ask_with_parity(wp9_db, "角色突破材料表在哪看？")
+        assert r_char_mat.status == "ok" and "https://www.gamekee.com/stellasora/725257.html" in r_char_mat.urls
+        r_sig_mat = _ask_with_parity(wp9_db, "秘纹升阶材料表在哪看？")
+        assert r_sig_mat.status == "ok" and "https://www.gamekee.com/stellasora/726203.html" in r_sig_mat.urls
+
+    def test_unreliable_potential_order_refuses_guessing(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "unreliable_pot.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        what_db.create_schema(conn)
+        conn.execute(
+            "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (39000003999, "xtlrwiki", "3000", "3000:3999", "旅人详情:测试旅人", "ok", "https://www.xtlrwiki.cc/index.php?oldid=9999", "traveler", "测试旅人", "wiki_page", "0" * 64),
+        )
+        conn.execute(
+            "INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,entry_id,source_path) VALUES(1,'traveler:3999','traveler','测试旅人',39000003999,NULL,'/')"
+        )
+        conn.execute(
+            "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES('测试旅人','测试旅人',1,'canonical','global')"
+        )
+        for idx, pname in enumerate(("无序潜能甲", "无序潜能乙"), start=1):
+            conn.execute(
+                "INSERT INTO fact(entity_id,content_id,source,field_key,qualifier,ordinal,source_path,value_text,extra_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    1,
+                    39000003999,
+                    "xtlrwiki",
+                    "traveler.potential",
+                    f"potential:主控/流派/{pname};level:6",
+                    1,
+                    "/unindexed",
+                    f"{pname}内容",
+                    json.dumps({"tag": "核心潜能", "name": pname, "order_reliable": False}, ensure_ascii=False),
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+        what_rag.clear_runtime_caches()
+        ro = what_db.open_db(str(db_path), readonly=True)
+        try:
+            r = _ask_with_parity(ro, "测试旅人第1个潜能是什么？")
+            assert r.status == "not_found"
+            assert "无法按可靠图鉴顺序定位" in r.content
+            assert "无序潜能甲" not in r.content
+        finally:
+            ro.close()
+            what_rag.clear_runtime_caches()
+
+
+# ---------------------------------------------------------------- 4. Q06–Q07 / Q20–Q26 第一轮核心回归 + 硬护栏 + RAG
+
+
+class TestRound1ParityAndGuardrails:
+    def test_q06_q07_q20_to_q26_deterministic_and_zero_embed(self, wp9_db: sqlite3.Connection) -> None:
+        # Q20
+        r20 = _ask_with_parity(wp9_db, "《浮光掠影》6级主位效果是多少？")
+        assert "40%" in r20.content and "30%" in r20.content
+        # Q21 / Q26
+        r21 = _ask_with_parity(wp9_db, "《浮光掠影》辅位8级给多少幸运之音、水之音？")
+        assert "幸运之音4个" in r21.content and "水之音10个" in r21.content
+        r26 = _ask_with_parity(wp9_db, "《浮光掠影》辅位效果是什么？")
+        assert "Lv.0" in r26.content and "幸运之音2个" in r26.content and "水之音4个" in r26.content
+        # Q22 / Q23
+        r22 = _ask_with_parity(wp9_db, "《浮光掠影》90级攻击力多少？")
+        assert "981" in r22.content
+        r23 = _ask_with_parity(wp9_db, "《浮光掠影》27级攻击力多少？")
+        assert r23.status == "not_found" and "不换邻档" in r23.content and "981" not in r23.content
+        # Q24
+        r24 = _ask_with_parity(wp9_db, "《帐幕下的酣梦》6级主位效果与5级协奏效果各多少？")
+        assert "55%" in r24.content and "Lv.5 协奏效果《觅迹之击》" in r24.content and "Lv.5 协奏效果《巡途之击》" in r24.content
+        # Q06 / Q07
+        r06 = _ask_with_parity(wp9_db, "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级，协奏能开几档？")
+        assert "Lv.2 协奏效果《碧海回音》（已满足激活条件）" in r06.content
+        assert "Lv.2 协奏效果《白沙映日》（已满足激活条件）" in r06.content
+        r07 = _ask_with_parity(wp9_db, "《浮光掠影》协奏满叠是什么效果？")
+        assert "Lv.5 协奏效果《碧海回音》" in r07.content and "强攻之音≥Lv.70" in r07.content
+        assert "Lv.5 协奏效果《白沙映日》" in r07.content and "强攻之音≥Lv.75" in r07.content
+        assert "已激活" not in r07.content
+        # Q25 & 无面板 710004
+        r25 = _ask_with_parity(wp9_db, "翠煌之刃秘纹满级主位特效多少？")
+        assert r25.status == "ok" and "45%" in r25.content and r25.urls == ["https://www.gamekee.com/stellasora/708469.html"]
+        r_nopanel = _ask_with_parity(wp9_db, "《诅咒爱河》90级面板数值是多少？")
+        assert r_nopanel.status == "not_found" and r_nopanel.urls == ["https://www.gamekee.com/stellasora/710004.html"]
+
+    def test_guardrails_and_open_rag_needs_semantic_search(self, wp9_db: sqlite3.Connection) -> None:
+        r_excl = _ask_with_parity(wp9_db, "翠煌之刃太难打了吧~")
+        assert r_excl.status == "no_request"
+
+        r_code = _ask_with_parity(wp9_db, "队伍码在哪领")
+        assert r_code.status == "not_available"
+
+        pre, need_vec = what_rag.needs_semantic_search(wp9_db, "新手怎么玩开荒攻略", now=_NOW)
+        assert pre is None and need_vec is True
+        r_rag = what_rag.query_text(wp9_db, "新手怎么玩开荒攻略", now=_NOW)
+        assert r_rag.status == "ok" and "https://www.gamekee.com/stellasora/705622.html" in r_rag.urls
+
+    def test_multi_clause_binding_no_early_return_or_cross_subject_leak(
+        self, wp9_db: sqlite3.Connection, tmp_path: Path
+    ) -> None:
+        # 1) 优叶第2星魂和乙叶第1天赋 -> 优叶只答第2天赋，乙叶只答第1天赋（共2条，绝不串档）
+        r_cross = _ask_with_parity(wp9_db, "优叶第2星魂和乙叶第1天赋")
+        assert r_cross.status == "ok"
+        assert "优叶 第2天赋「第二天赋名」" in r_cross.content
+        assert "乙叶 第1天赋「乙叶初阶」" in r_cross.content
+        assert "优叶 第1天赋" not in r_cross.content
+        assert "第一天赋名" not in r_cross.content
+        assert "乙叶 第2天赋" not in r_cross.content
+        assert "乙叶二星魂实名" not in r_cross.content
+
+        # 2) 乙叶第2和第6天赋 -> 正常输出第2天赋，同时注明第6天赋未收录
+        r_partial_ord = _ask_with_parity(wp9_db, "乙叶第2和第6天赋")
+        assert r_partial_ord.status == "ok"
+        assert "乙叶 第2天赋「乙叶二星魂实名」" in r_partial_ord.content
+        assert "24%" in r_partial_ord.content
+        assert "第6天赋未收录" in r_partial_ord.content
+        assert "第1天赋" not in r_partial_ord.content
+
+        # 3) 薇洛的专武是什么和当前卡池是谁？ -> 不被当前卡池早退，既答当前卡池又答薇洛配套秘纹《浮光掠影》
+        r_pool_pair = _ask_with_parity(wp9_db, "薇洛的专武是什么和当前卡池是谁？")
+        assert r_pool_pair.status == "ok"
+        assert "薇洛(盛夏)" in r_pool_pair.content
+        assert "浮光掠影" in r_pool_pair.content
+        assert "国服当前卡池" in r_pool_pair.content
+        assert "优叶 + 配套秘纹《帐幕下的酣梦》" in r_pool_pair.content
+        assert "https://www.gamekee.com/stellasora/712509.html" in r_pool_pair.urls
+        assert "https://www.gamekee.com/stellasora/713854.html" in r_pool_pair.urls
+
+        # 4) 《甜蜜邀约》是什么，心钥怎么获取？ -> 不因命中显式秘纹而丢心钥获取子问
+        r_sig_hk = _ask_with_parity(wp9_db, "《甜蜜邀约》是什么，心钥怎么获取？")
+        assert r_sig_hk.status == "ok"
+        assert "《甜蜜邀约》是星塔旅人中的 GameKee 秘纹" in r_sig_hk.content
+        assert "Lv.1 主位效果《甜蜜邀约》" in r_sig_hk.content
+        assert "20%" in r_sig_hk.content
+        assert "心钥机制（product_confirmed）" in r_sig_hk.content
+        assert "重复旅人" in r_sig_hk.content and "送礼不会获得心钥" in r_sig_hk.content
+        assert "https://www.gamekee.com/stellasora/713178.html" in r_sig_hk.urls
+
+        # 5) 同一主体音符参数列表绝不因顿号/逗号被拆裂
+        r_notes = _ask_with_parity(wp9_db, "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级，协奏能开几档？")
+        assert r_notes.status == "ok"
+        assert "Lv.2 协奏效果《碧海回音》（已满足激活条件）" in r_notes.content
+        assert "Lv.2 协奏效果《白沙映日》（已满足激活条件）" in r_notes.content
+
+        # 6) 新 v3 库中配套秘纹即使缺 C1 分档也禁用旧 _append_sigil_effect_lines helper
+        v3_no_c1_db = tmp_path / "v3_no_c1_pair.sqlite3"
+        conn_v3 = sqlite3.connect(str(v3_no_c1_db))
+        conn_v3.row_factory = sqlite3.Row
+        try:
+            what_db.create_schema(conn_v3)
+            conn_v3.execute(
+                "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) "
+                "VALUES(715315,'gamekee','','715315','优叶','ok','https://www.gamekee.com/stellasora/715315.html','traveler','优叶','tree','h1','entity_doc')"
+            )
+            conn_v3.execute(
+                "INSERT INTO article(content_id,source,source_ns,source_key,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256,doc_role) "
+                "VALUES(729250,'gamekee','','729250','帐幕下的酣梦','ok','https://www.gamekee.com/stellasora/729250.html','sigil','帐幕下的酣梦','tree','h2','entity_doc')"
+            )
+            conn_v3.execute("INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(1,'traveler:715315','traveler','优叶',715315,'/')")
+            conn_v3.execute("INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(2,'sigil:729250','sigil','帐幕下的酣梦',729250,'/')")
+            conn_v3.execute("INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES('优叶','优叶',1,'canonical','global')")
+            conn_v3.execute("INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES('帐幕下的酣梦','帐幕下的酣梦',2,'canonical','global')")
+            conn_v3.execute(
+                "INSERT INTO fact(entity_id,content_id,source,field_key,qualifier,ordinal,source_path,value_text,extra_json) "
+                "VALUES(2,729250,'gamekee','sigil.main_effect','',1,'/0','旧无档描述','{\"name\":\"帐幕下的酣梦\"}')"
+            )
+            conn_v3.execute(
+                "INSERT INTO pool_pair(character_name,character_cid,sigil_name,sigil_cid,raw_period,start_date,end_date,is_rerun,source_cid,source_path) "
+                "VALUES('优叶',715315,'帐幕下的酣梦',729250,'26.11.13-26.12.04','2026-11-13','2026-12-04',0,712509,'/0')"
+            )
+            conn_v3.commit()
+        finally:
+            conn_v3.close()
+        what_rag.clear_runtime_caches()
+        ro_v3 = what_db.open_db(str(v3_no_c1_db), readonly=True)
+        try:
+            r_v3 = _ask_with_parity(ro_v3, "优叶的专武是什么？")
+            assert "默认初始等级数值" not in r_v3.content
+        finally:
+            ro_v3.close()
+            what_rag.clear_runtime_caches()
+
+
+@pytest.mark.parametrize("separator", ["和", "、", "与"])
+def test_level_clauses_bind_subject_field_and_level(wp9_db: sqlite3.Connection, separator: str) -> None:
+    question = f"优叶90级攻击{separator}乙叶90级生命"
+    report = what_rag.query_text(wp9_db, question)
+    assert report.status == "ok"
+    assert [line for line in report.evidence_text.splitlines() if line.startswith("- ")] == [
+        "- 优叶 Lv.90 攻击：7484", "- 乙叶 Lv.90 生命：12000",
+    ]
+    preview, need_embed = what_rag.needs_semantic_search(wp9_db, question)
+    assert not need_embed and preview is not None and preview.evidence_text == report.evidence_text
+
+
+def test_level_clause_inherits_only_subject_and_preserves_range(wp9_db: sqlite3.Connection) -> None:
+    report = what_rag.query_text(wp9_db, "优叶80级攻击和90级生命")
+    assert report.status == "ok"
+    assert [line for line in report.evidence_text.splitlines() if line.startswith("- ")] == [
+        "- 优叶 Lv.80 攻击：7141", "- 优叶 Lv.90 生命：12000",
+    ]
+    report = what_rag.query_text(wp9_db, "优叶1级到90级攻击")
+    assert report.status == "ok"
+    assert "优叶 Lv.1 攻击：114" in report.evidence_text and "优叶 Lv.90 攻击：7484" in report.evidence_text
+
+
+def test_talent_and_note_list_use_correct_dunhao_binding(wp9_db: sqlite3.Connection) -> None:
+    report = what_rag.query_text(wp9_db, "乙叶第2天赋、优叶第1天赋")
+    assert report.status == "ok"
+    assert "乙叶 第2天赋" in report.evidence_text and "优叶 第1天赋" in report.evidence_text
+    assert "乙叶 第1天赋" not in report.evidence_text and "优叶 第2天赋" not in report.evidence_text
+    prep = what_rag.prepare_query(wp9_db, "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级")
+    assert len(prep.clauses) == 1
+    assert prep.notes.levels == {"强攻之音": 30, "水之音": 30, "幸运之音": 30}
+
+
+# ---------------------------------------------------------------- 1.6.1 matrix coverage
+
+
+# ---------------------------------------------------------------- 合成双源快照构造
+
+
+_E2E_NOW = datetime(2026, 11, 25, 13, 0, 0, tzinfo=timezone.utc)
+_YIYE_HEART_KEY_TEXT = "擦肩而过时，未曾察觉熟悉的气息。她亲手埋葬了旧日的自己。"
+
+
+def _matrix_build_leveled_paras(
+    tiers: Sequence[Tuple[int, Sequence[str], Sequence[str]]],
+) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
+        if idx > 0:
+            out.append(_fields_para(""))
+        out.append(_fields_para(f"Lv{lv}", bold=True))
+        for line in body_lines:
+            out.append(_fields_para(line))
+        if cond_lines:
+            out.append(_fields_para("激活条件：", bold=True))
+            for cline in cond_lines:
+                out.append(_fields_para(cline))
+    return out
+
+
+def _matrix_skill_entry(
+    *,
+    name: str,
+    key: str,
+    more_paras: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "key": key,
+        "name": _editor([_fields_para(name)]),
+        "desc": _editor([_fields_para(f"{name}简述")]),
+        "moreInfo": _editor(more_paras),
+    }
+
+
+def _matrix_fight_block(rows_by_lv: Sequence[Tuple[int, Sequence[Tuple[str, str]]]]) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "fight-info",
+                "data": {
+                    "title": "属性",
+                    "levelList": [
+                        {
+                            "level": lv,
+                            "levelInfoList": [
+                                {"title": _editor([_fields_para(lbl)]), "content": _editor([_fields_para(val)])}
+                                for lbl, val in kvs
+                            ],
+                        }
+                        for lv, kvs in rows_by_lv
+                    ],
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _tab_art_block(groups: Sequence[Tuple[str, Sequence[str]]]) -> Dict[str, Any]:
+    return {
+        "type": "illustrated-book",
+        "data": [
+            {
+                "type": "tab-info",
+                "data": {
+                    "title": "立绘",
+                    "tabList": [
+                        {"title": gname, "type": "image", "content": list(urls)}
+                        for gname, urls in groups
+                    ],
+                },
+            }
+        ],
+        "children": [{"text": ""}],
+    }
+
+
+def _table_cell(paras: Sequence[str]) -> Dict[str, Any]:
+    return {"type": "table-cell", "children": [_fields_para(p) for p in paras]}
+
+
+def _table_block(headers: Sequence[str], body_rows: Sequence[Sequence[Sequence[str]]]) -> Dict[str, Any]:
+    rows = [
+        {"type": "table-row", "children": [_table_cell([h]) for h in headers]},
+        *(
+            {"type": "table-row", "children": [_table_cell(cell_paras) for cell_paras in row]}
+            for row in body_rows
+        ),
+    ]
+    return {"type": "table", "children": rows}
+
+
+def _fuguang_blocks() -> List[Dict[str, Any]]:
+    main_tiers = [
+        (
+            lv,
+            [
+                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
+                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
+                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
+            ],
+            [],
+        )
+        for lv in range(1, 7)
+    ]
+    sec1_tiers = [
+        (
+            lv,
+            [
+                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
+                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
+            ],
+            [f"强攻之音≥Lv.{10 + 15 * (lv - 1)}", f"水之音≥Lv.{10 + 15 * (lv - 1)}"],
+        )
+        for lv in range(1, 6)
+    ]
+    sec2_tiers = [
+        (
+            lv,
+            [
+                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
+                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
+                + (
+                    f"水系辅助角色施放绝招后，附带的每层「潮絮」为自身获得最大能量的{1.5 * lv:g}%的能量，"
+                    f"最多获得{5 + 15 * lv if lv <= 2 else (40 + 15 * (lv - 2))}点。"
+                )
+            ],
+            [f"强攻之音≥Lv.{15 * lv}", f"幸运之音≥Lv.{15 * lv}", f"水之音≥Lv.{15 * lv}"],
+        )
+        for lv in range(1, 6)
+    ]
+    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
+    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
+    sub1_tiers = [(lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], []) for lv in range(9)]
+    sub2_tiers = [(lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], []) for lv in range(9)]
+    panel_rows: List[Tuple[int, Sequence[Tuple[str, str]]]] = [
+        (1, [("攻击", "134"), ("生命", "1500")]),
+        *((lv, [("攻击", str(134 + lv * 9)), ("生命", str(1500 + lv * 100))]) for lv in range(10, 90, 10)),
+        (
+            90,
+            [
+                ("攻击", "981"),
+                ("生命", "11730"),
+                ("普攻伤害", "35%"),
+                ("技能伤害", "24%"),
+                ("绝招伤害", "30%"),
+            ],
+        ),
+    ]
+    return [
+        _matrix_fight_block(panel_rows),
+        _skill_block(
+            "主位效果",
+            [
+                _matrix_skill_entry(name="浮光掠影", key="k_fg_main", more_paras=_matrix_build_leveled_paras(main_tiers)),
+                _matrix_skill_entry(name="碧海回音", key="k_fg_sec1", more_paras=_matrix_build_leveled_paras(sec1_tiers)),
+                _matrix_skill_entry(name="白沙映日", key="k_fg_sec2", more_paras=_matrix_build_leveled_paras(sec2_tiers)),
+            ],
+        ),
+        _skill_block(
+            "辅位效果",
+            [
+                _matrix_skill_entry(name="幸运之音", key="k_fg_sub1", more_paras=_matrix_build_leveled_paras(sub1_tiers)),
+                _matrix_skill_entry(name="水之音", key="k_fg_sub2", more_paras=_matrix_build_leveled_paras(sub2_tiers)),
+            ],
+        ),
+    ]
+
+
+def _zhangmu_blocks() -> List[Dict[str, Any]]:
+    main_tiers = [
+        (
+            lv,
+            [
+                f"队伍内地系角色印记伤害提升{30 + 6 * (lv - 1)}%。"
+                f"地系均衡角色造成伤害时，附加「定标」使目标受到地系技能伤害提升{10 + 2 * (lv - 1)}%，"
+                f"普攻伤害提升{15 + 3 * (lv - 1)}%。"
+            ],
+            [],
+        )
+        for lv in range(1, 7)
+    ]
+    sec1_tiers = [
+        (
+            lv,
+            [f"全队地系伤害提升{4 * lv}%，队伍内地系角色对附带「定标」目标普攻和技能伤害提升{10 * lv}%。"],
+            [f"技巧之音≥Lv.{10 + 15 * (lv - 1)}", f"地之音≥Lv.{10 + 15 * (lv - 1)}"],
+        )
+        for lv in range(1, 6)
+    ]
+    sec2_tiers = [
+        (
+            lv,
+            [f"援护角色普攻后地系普攻伤害提升{2 * lv}%，地系主控角色技能伤害提升{5 * lv}%。"],
+            [f"幸运之音≥Lv.{15 * lv}", f"技巧之音≥Lv.{15 * lv}", f"地之音≥Lv.{15 * lv}"],
+        )
+        for lv in range(1, 6)
+    ]
+    sub_tiers = [(lv, [f"进入星塔时，获得地之音{lv + 2}个，每个提升0.3%地系伤害。"], []) for lv in range(9)]
+    return [
+        _matrix_fight_block([(1, [("攻击", "120"), ("生命", "1400")]), (90, [("攻击", "950"), ("生命", "11000")])]),
+        _skill_block(
+            "主位效果",
+            [
+                _matrix_skill_entry(name="帐幕下的酣梦", key="k_zm_main", more_paras=_matrix_build_leveled_paras(main_tiers)),
+                _matrix_skill_entry(name="觅迹之击", key="k_zm_sec1", more_paras=_matrix_build_leveled_paras(sec1_tiers)),
+                _matrix_skill_entry(name="破浪远航", key="k_zm_sec2", more_paras=_matrix_build_leveled_paras(sec2_tiers)),
+            ],
+        ),
+        _skill_block(
+            "辅位效果",
+            [_matrix_skill_entry(name="地之音", key="k_zm_sub", more_paras=_matrix_build_leveled_paras(sub_tiers))],
+        ),
+    ]
+
+
+def _zuzhou_blocks() -> List[Dict[str, Any]]:
+    main_tiers = [(lv, [f"全队暗系伤害提升{10 + 2 * lv}%。"], []) for lv in range(1, 7)]
+    sub_tiers = [(lv, [f"进入星塔时，获得暗之音{lv + 1}个。"], []) for lv in range(9)]
+    return [
+        _skill_block("主位效果", [_matrix_skill_entry(name="诅咒爱河", key="k_zz_m", more_paras=_matrix_build_leveled_paras(main_tiers))]),
+        _skill_block("辅位效果", [_matrix_skill_entry(name="暗之音", key="k_zz_s", more_paras=_matrix_build_leveled_paras(sub_tiers))]),
+    ]
+
+
+def _sweet_invitation_blocks() -> List[Dict[str, Any]]:
+    main_tiers = [(lv, [f"队伍中暗系角色的绝招伤害提升{12 + 4 * lv}%。战斗开始时，回复15点能量。"], []) for lv in range(1, 7)]
+    sec_tiers = [
+        (lv, [f"任意暗系角色施放绝招时，攻击力提升{1.8 * lv:.1f}%。"], [f"暴发之音≥Lv.{10 * lv}", f"绝招之音≥Lv.{10 * lv}"])
+        for lv in range(1, 6)
+    ]
+    sub_tiers = [(lv, [f"进入星塔时，获得暗之音{lv + 2}个，每个提升0.3%暗系伤害。"], []) for lv in range(9)]
+    return [
+        _matrix_fight_block([(1, [("攻击", "110")]), (90, [("攻击", "900")])]),
+        _skill_block(
+            "主位效果",
+            [
+                _matrix_skill_entry(name="诱惑之蜜", key="k_si_m", more_paras=_matrix_build_leveled_paras(main_tiers)),
+                _matrix_skill_entry(name="魔境", key="k_si_sec", more_paras=_matrix_build_leveled_paras(sec_tiers)),
+            ],
+        ),
+        _skill_block("辅位效果", [_matrix_skill_entry(name="暗之音", key="k_si_s", more_paras=_matrix_build_leveled_paras(sub_tiers))]),
+    ]
+
+
+def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
+    """在 tmp_path 下构造自包含的 GameKee 快照 + 两族 xtlrwiki 快照（3000/3004）。"""
+    gk_root = tmp_path / "gk_snapshot"
+    (gk_root / "raw" / "list").mkdir(parents=True)
+    (gk_root / "raw" / "detail").mkdir(parents=True)
+
+    gk_entries_spec: List[Tuple[int, str, str, int, List[Dict[str, Any]]]] = [
+        (713854, "浮光掠影", "/秘纹图鉴/浮光掠影", 4, _fuguang_blocks()),
+        (729250, "帐幕下的酣梦", "/秘纹图鉴/帐幕下的酣梦", 4, _zhangmu_blocks()),
+        (710004, "诅咒爱河", "/秘纹图鉴/诅咒爱河", 4, _zuzhou_blocks()),
+        (713178, "甜蜜邀约", "/秘纹图鉴/甜蜜邀约", 4, _sweet_invitation_blocks()),
+        (
+            711586,
+            "翠煌之刃",
+            "/怪物图鉴/翠煌之刃",
+            3,
+            [
+                {
+                    "type": "illustrated-book",
+                    "data": [
+                        {
+                            "type": "character-profile",
+                            "data": {
+                                "name": _editor([_fields_para("翠煌之刃")]),
+                                "desc": _editor([_fields_para("盘踞在星塔中的风属性魔物。")]),
+                                "attrList": [{"title": _editor([_fields_para("弱点")]), "content": _editor([_fields_para("火系")])}],
+                            },
+                        }
+                    ],
+                    "children": [{"text": ""}],
+                }
+            ],
+        ),
+        (
+            715279,
+            "薇洛",
+            "/NPC/卫星图鉴/薇洛",
+            2,
+            [_tab_art_block([("默认", ["//cdnimg-v2.gamekee.com/npc_weilu_1.png", "//cdnimg-v2.gamekee.com/npc_weilu_2.png"])])],
+        ),
+        (
+            713800,
+            "薇洛(盛夏)",
+            "/旅人图鉴/薇洛(盛夏)",
+            1,
+            [_tab_art_block([("盛夏", ["//cdnimg-v2.gamekee.com/summer_weilu_1.png"])])],
+        ),
+        (715315, "优叶", "/旅人图鉴/优叶", 1, [_fields_para("优叶旅人图鉴页。")]),
+        (702557, "乙叶", "/旅人图鉴/乙叶", 1, [_fields_para("乙叶旅人图鉴页。")]),
+        (700279, "尘沙", "/旅人图鉴/尘沙", 1, [_fields_para("尘沙旅人图鉴页。")]),
+        (728992, "尘沙(源初)", "/旅人图鉴/尘沙(源初)", 1, [_fields_para("尘沙(源初)旅人图鉴页。")]),
+        (
+            715262,
+            "魔王(女)",
+            "/NPC/卫星图鉴/魔王(女)",
+            2,
+            [
+                _tab_art_block(
+                    [
+                        ("默认", ["//cdnimg-v2.gamekee.com/fq_1.png", "//cdnimg-v2.gamekee.com/fq_2.png"]),
+                        ("泳装", ["//cdnimg-v2.gamekee.com/fq_swim.png"]),
+                    ]
+                )
+            ],
+        ),
+        (715266, "魔王(男)", "/NPC/卫星图鉴/魔王(男)", 2, [_fields_para("魔王(男)档案页。")]),
+        (
+            712509,
+            "角色卡池一览",
+            "/攻略区/角色卡池一览",
+            2,
+            [
+                _fields_para("2026年"),
+                _table_block(
+                    ["卡池图", "旅人 / 秘纹名", "卡池时间"],
+                    [
+                        [["图"], ["优叶", "帐幕下的酣梦"], ["26.11.13-26.12.04"]],
+                        [["图"], ["薇洛(盛夏)", "浮光掠影"], ["26.7.21-26.8.11"]],
+                    ],
+                ),
+            ],
+        ),
+        (727328, "各角色配音人员表", "/攻略区/各角色配音人员表", 2, [_fields_para("各角色配音人员表")]),
+        (725257, "角色养成材料类型表", "/攻略区/角色养成材料类型表", 2, [_fields_para("角色养成材料类型表")]),
+        (726203, "秘纹养成材料类型表", "/攻略区/秘纹养成材料类型表", 2, [_fields_para("秘纹养成材料类型表")]),
+        (
+            726575,
+            "各角色心钥文本整理",
+            "/攻略区/各角色心钥文本整理",
+            2,
+            [_fields_para("乙叶", bold=True), _fields_para(_YIYE_HEART_KEY_TEXT)],
+        ),
+        (
+            702541,
+            "HeartLibrary",
+            "/外部工具/HeartLibrary",
+            2,
+            [
+                _fields_para("第三方心链对话整理与导出站。"),
+                {
+                    "type": "paragraph",
+                    "children": [
+                        {
+                            "type": "link",
+                            "url": "https://stella-sora.github.io/heartlibrary/",
+                            "children": [{"text": "HeartLibrary 在线地址"}],
+                        }
+                    ],
+                },
+            ],
+        ),
+        (728768, "诺瓦剧情手记: 剧情顺序整理", "/外部工具/诺瓦剧情手记", 2, [_fields_para("剧情顺序整理")]),
+        (723255, "星塔旅人剧情档案站", "/外部工具/星塔旅人剧情档案站", 2, [_fields_para("剧情文本档案")]),
+        (705622, "新手开荒攻略", "/攻略区/新手开荒攻略", 2, [_fields_para("开荒阶段优先培养主力输出与配套秘纹。")]),
+    ]
+
+    tree_nodes: List[Dict[str, Any]] = []
+    list_rows: List[Dict[str, Any]] = []
+    for idx, (cid, title, tree_path, obj_type, blocks) in enumerate(gk_entries_spec):
+        parent_sec = tree_path.strip("/").split("/")[0]
+        tree_nodes.append(
+            {
+                "id": 2000 + idx,
+                "name": parent_sec,
+                "type": 1,
+                "child": [
+                    {
+                        "id": 3000 + idx,
+                        "name": title,
+                        "pid": 2000 + idx,
+                        "content_id": cid,
+                        "type": 1,
+                        "child": None,
+                    }
+                ],
+            }
+        )
+        list_rows.append({"id": cid, "title": title, "type": obj_type, "entry_id": 3000 + idx, "updated_at": 1795000000})
+        detail = {
+            "code": 0,
+            "msg": "成功",
+            "data": {
+                "id": cid,
+                "content_id": cid,
+                "type": obj_type,
+                "title": title,
+                "image_num": 0,
+                "word_count": 200,
+                "updated_at": 1795000000,
+                "content_json": json.dumps(blocks, ensure_ascii=False),
+            },
+        }
+        (gk_root / "raw" / "detail" / f"{cid}.json").write_text(
+            json.dumps(detail, ensure_ascii=False), encoding="utf-8"
+        )
+
+    (gk_root / "raw" / "tree.json").write_text(
+        json.dumps({"code": 0, "data": tree_nodes}, ensure_ascii=False), encoding="utf-8"
+    )
+    (gk_root / "raw" / "list" / "page_001.json").write_text(
+        json.dumps({"code": 0, "data": list_rows}, ensure_ascii=False), encoding="utf-8"
+    )
+    (gk_root / "manifest.json").write_text(
+        json.dumps({"targets": [cid for cid, *_ in gk_entries_spec]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    wiki_root = tmp_path / "wiki_snapshot"
+
+    def _trav_doc(
+        *,
+        gid: str,
+        name: str,
+        atk90: int,
+        abilities: Sequence[Dict[str, Any]] = (),
+        potentials: Sequence[Dict[str, Any]] = (),
+        talents: Sequence[Dict[str, Any]] = (),
+        prefer: Sequence[Dict[str, Any]] = (),
+        hate: Sequence[Dict[str, Any]] = (),
+    ) -> Dict[str, Any]:
+        return {
+            "id": gid,
+            "name": name,
+            "star": "5",
+            "element": "地",
+            "faction": ["地理协会"],
+            "position": ["先锋"],
+            "distance": "近战",
+            "archive": {"name": name, "birthday": "3月5日", "affiliation": "地理协会"},
+            "talents": list(talents),
+            "abilities": list(abilities),
+            "potentials": list(potentials),
+            "advanceMaterials": [],
+            "skillUpgradeMaterials": [],
+            "gifts": {"prefer": list(prefer), "hate": list(hate)},
+            "dating": [],
+            "levelMap": {
+                "1": {"Hp": "1000", "Atk": "200", "Def": "100", "CritRate": "5%", "CritPower": "150%"},
+                "90": {"Hp": "51179", "Atk": str(atk90), "Def": "190", "CritRate": "5%", "CritPower": "150%"},
+            },
+            "customAttrs": {},
+        }
+
+    def _item_doc(gid: str, name: str, desc: str, literary: str = "") -> Dict[str, Any]:
+        return {
+            "id": gid,
+            "name": name,
+            "desc": desc,
+            "icon": f"https://example.invalid/item_{gid}.png",
+            "rarity": 2,
+            "literary": literary,
+        }
+
+    def _gift(gid: str, cat: str) -> Dict[str, Any]:
+        return {"id": gid, "name": cat, "rarity": 2, "icon": f"https://example.invalid/{gid}.png"}
+
+    wiki_specs: List[Tuple[int, int, str, int, Dict[str, Any]]] = [
+        (
+            3000,
+            1319,
+            "旅人详情:优叶",
+            1319,
+            _trav_doc(
+                gid="101",
+                name="优叶",
+                atk90=7484,
+                abilities=[
+                    {
+                        "effect": "普",
+                        "name": "晶簇生成",
+                        "levels": [
+                            {"level": lv, "description": "三段：攻击力185%地系普攻伤害" if lv == 10 else f"三段：攻击力{90 + lv * 9}%地系普攻伤害"}
+                            for lv in range(1, 11)
+                        ],
+                    },
+                    {
+                        "effect": "主",
+                        "name": "晶脉勘定",
+                        "levels": [
+                            {"level": lv, "description": "展开「地层回响」，造成攻击力180%的范围地系技能伤害。" if lv == 10 else f"展开「地层回响」，造成攻击力{90 + lv * 8}%的范围地系技能伤害。"}
+                            for lv in range(1, 11)
+                        ],
+                    },
+                    {
+                        "effect": "援",
+                        "name": "区域标绘",
+                        "levels": [
+                            {"level": lv, "description": "生成「观测点」造成攻击力327%的范围地系普攻伤害。" if lv == 10 else f"生成「观测点」造成攻击力{150 + lv * 16}%的范围地系普攻伤害。"}
+                            for lv in range(1, 11)
+                        ],
+                    },
+                    {
+                        "effect": "绝",
+                        "name": "地形映射",
+                        "levels": [
+                            {"level": lv, "description": "展开「地形映射」，每3秒造成攻击力270%的范围地系绝招伤害。" if lv == 10 else f"展开「地形映射」，每3秒造成攻击力{120 + lv * 14}%的范围地系绝招伤害。"}
+                            for lv in range(1, 11)
+                        ],
+                    },
+                ],
+                talents=[
+                    {"name": "天才测绘师", "description": "目标受到地系伤害提升5%。", "background": "1"},
+                    {"name": "星海征途", "description": "攻击力提升45%。", "background": "2"},
+                ],
+                prefer=[_gift("33013", "火机")],
+            ),
+        ),
+        (
+            3000,
+            1306,
+            "旅人详情:乙叶",
+            1306,
+            _trav_doc(
+                gid="102",
+                name="乙叶",
+                atk90=6888,
+                potentials=[
+                    {
+                        "tag": "核心潜能",
+                        "name": "隐约震颤",
+                        "Build": "乙叶主控流派1",
+                        "effect": "主控",
+                        "levels": [
+                            {"level": lv, "description": "产生3次「天诛」，每次造成攻击力61.5%范围暗系绝招伤害。" if lv == 10 else f"产生3次「天诛」，每次造成攻击力{30 + lv * 3}%范围暗系绝招伤害。"}
+                            for lv in range(1, 11)
+                        ],
+                    },
+                    {
+                        "tag": "高稀有度潜能",
+                        "name": "轻羽连携",
+                        "Build": "乙叶援护流派1",
+                        "effect": "援护",
+                        "levels": [
+                            {"level": lv, "description": f"援护暴伤提升{10 + lv * 3}%。" if lv != 6 else "援护暴伤提升30%。"}
+                            for lv in range(1, 7)
+                        ],
+                    },
+                ],
+                talents=[
+                    {"name": "长夜无明", "description": "当乙叶造成技能伤害时，使目标受到暗系伤害提升5%。", "background": "1"},
+                    {"name": "现世如晦", "description": "当乙叶施放绝招时，自身暴击伤害提升20%，持续25秒。", "background": "2"},
+                ],
+                prefer=[_gift("33033", "美容")],
+                hate=[_gift("33042", "降温")],
+            ),
+        ),
+        (
+            3000,
+            1310,
+            "旅人详情:尘沙",
+            1310,
+            _trav_doc(gid="103", name="尘沙", atk90=6200, prefer=[_gift("33013", "火机"), _gift("33042", "降温")]),
+        ),
+        (
+            3000,
+            1320,
+            "旅人详情:尘沙(源初)",
+            1320,
+            _trav_doc(gid="104", name="尘沙(源初)", atk90=6966, prefer=[_gift("33013", "火机"), _gift("33082", "茶具")]),
+        ),
+        (
+            3000,
+            1315,
+            "旅人详情:薇洛(盛夏)",
+            1315,
+            _trav_doc(gid="105", name="薇洛(盛夏)", atk90=7120, prefer=[_gift("33082", "茶具")]),
+        ),
+        (3004, 898, "道具详情:燃情蜜罐", 898, _item_doc("33013", "燃情蜜罐", "用于赠礼，可提升旅人2000点默契。", "炽热甘甜的蜜罐。")),
+        (3004, 899, "道具详情:纳凉风轮", 899, _item_doc("33042", "纳凉风轮", "用于赠礼，可提升旅人500点默契。", "迎风转动的小纸轮。")),
+        (3004, 900, "道具详情:奢豪风枪", 900, _item_doc("33033", "奢豪风枪", "用于赠礼，可提升旅人2000点默契。", "极其昂贵的日用神器。")),
+        (3004, 901, "道具详情:清雅茶盏", 901, _item_doc("33082", "清雅茶盏", "用于赠礼，可提升旅人500点默契。", "盏底印着浅浅的竹叶纹。")),
+        (3004, 936, "道具详情:罐装干劲汽水", 936, _item_doc("33091", "罐装干劲汽水", "使用后可回复30点干劲。", "声名远扬的能量饮料[力满劲]！满满的果味香甜！")),
+        (3004, 935, "道具详情:瓶装干劲汽水", 935, _item_doc("33092", "瓶装干劲汽水", "使用后可回复60点干劲。", "一大瓶，即可横扫疲惫！")),
+        (3004, 850, "道具详情:后台旧帽", 850, _item_doc("33093", "后台旧帽", "用于旅人升阶的初级材料。", "边缘磨损的旧帽。还残留着诡异舞步激起的尘埃。")),
+        (3004, 782, "道具详情:星之砂", 782, _item_doc("33094", "星之砂", "稀有的晶石，可以在商店中兑换礼券。", "闪烁微光的晶砂。")),
+        (3004, 836, "道具详情:乙叶的心钥", 836, _item_doc("33095", "乙叶的心钥", "用于激活旅人的天赋。", _YIYE_HEART_KEY_TEXT)),
+    ]
+
+    manifest_pages = []
+    ns_counts: Dict[int, int] = {}
+    for ns, pageid, title, revid, doc in wiki_specs:
+        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
+        dest = wiki_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+        ns_counts[ns] = ns_counts.get(ns, 0) + 1
+        manifest_pages.append(
+            {
+                "ns": ns,
+                "pageid": pageid,
+                "title": title,
+                "revid": revid,
+                "rev_timestamp": "2026-12-03T00:00:00Z",
+                "body_sha256": hashlib.sha256(raw).hexdigest(),
+                "body_bytes": len(raw),
+                "body_path": rel,
+                "fetched_at": "2026-12-03T00:00:00+08:00",
+            }
+        )
+
+    (wiki_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "what-wiki-snapshot/1",
+                "source": "xtlrwiki",
+                "source_policy": what_source_policy.SOURCE_POLICY,
+                "api_base": "https://www.xtlrwiki.cc/api.php",
+                "generated_at": "2026-12-03T00:00:00+08:00",
+                "partial": False,
+                "namespaces": [{"ns": ns, "label": "", "scanned": cnt, "removed": []} for ns, cnt in sorted(ns_counts.items())],
+                "totals": {"pages": len(manifest_pages), "reused": 0, "fetched": len(manifest_pages), "removed": 0},
+                "anomalies": [],
+                "pages": manifest_pages,
+            },
+            ensure_ascii=False,
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+    return gk_root, wiki_root
+
+
+def _q01_to_q27_matrix_cases() -> List[Dict[str, Any]]:
+    """覆盖冻结验收题最小判定矩阵全部 Q01–Q27 及关键对照负例（Round 1 + Round 2）。"""
+    return [
+        # ---- Round 1：秘纹分档、音符门槛、插值与同名隔离
+        {
+            "id": "Q06",
+            "round": 1,
+            "query": "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级，协奏能开几档？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["碧海回音", "白沙映日", "已满足激活条件", "Lv.25", "Lv.30"],
+                "levels": [2],
+                "numbers": ["16%", "15%", "4%", "35"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc", "Lv.5", "Lv.1"],
+            },
+        },
+        {
+            "id": "Q06-partial-unknown",
+            "round": 1,
+            "query": "《浮光掠影》激活白沙映日只知道强攻之音30级，其他音符未知，能开吗？",
+            "expect": {
+                "status": "not_found",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["白沙映日", "幸运之音", "水之音", "Lv.1"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc", "已满足激活条件", "已确认下限"],
+            },
+        },
+        {
+            "id": "Q07",
+            "round": 1,
+            "query": "《浮光掠影》协奏满叠是什么效果？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["碧海回音", "白沙映日", "未作激活判定", "Lv.70", "Lv.75"],
+                "levels": [5],
+                "numbers": ["28%", "30%", "85"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc", "已激活", "已满足激活条件"],
+            },
+        },
+        {
+            "id": "Q20",
+            "round": 1,
+            "query": "《浮光掠影》6级主位效果是多少？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["主位效果"],
+                "levels": [6],
+                "numbers": ["40%", "30%"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc", "Lv.1"],
+            },
+        },
+        {
+            "id": "Q21",
+            "round": 1,
+            "query": "《浮光掠影》辅位8级给多少幸运之音、水之音？每个有什么加成？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["辅位效果", "幸运之音", "水之音"],
+                "levels": [8],
+                "numbers": ["4", "10", "0.1%", "0.3%"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc", "Lv.0"],
+            },
+        },
+        {
+            "id": "Q22",
+            "round": 1,
+            "query": "《浮光掠影》90级攻击力多少？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["攻击"],
+                "levels": [90],
+                "numbers": ["981"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc"],
+            },
+        },
+        {
+            "id": "Q23",
+            "round": 1,
+            "query": "《浮光掠影》27级攻击多少？",
+            "expect": {
+                "status": "not_found",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["不换邻档"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["981", "xtlrwiki.cc"],
+            },
+        },
+        {
+            "id": "Q24",
+            "round": 1,
+            "query": "《帐幕下的酣梦》6级主位效果与5级协奏效果各多少？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["帐幕下的酣梦"],
+                "matched_cids": [729250],
+                "fields": ["主位效果", "觅迹之击", "破浪远航"],
+                "levels": [6, 5],
+                "numbers": ["60%", "20%", "30%", "50%", "25%"],
+                "required_urls": ["https://www.gamekee.com/stellasora/729250.html"],
+                "forbidden": ["xtlrwiki.cc", "已激活"],
+            },
+        },
+        {
+            "id": "Q25",
+            "round": 1,
+            "query": "翠煌之刃秘纹满级主位特效多少？",
+            "expect": {
+                "status": "not_found",
+                "subjects": ["翠煌之刃"],
+                "matched_cids": [],
+                "fields": ["魔物", "不是秘纹"],
+                "forbidden_cids": [711586],
+                "forbidden": ["xtlrwiki.cc"],
+            },
+        },
+        {
+            "id": "Q26",
+            "round": 1,
+            "query": "《浮光掠影》辅位效果是什么？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["辅位效果", "幸运之音", "水之音"],
+                "levels": [0],
+                "numbers": ["2", "4"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["xtlrwiki.cc", "Lv.8"],
+            },
+        },
+        {
+            "id": "R1-no-panel-710004",
+            "round": 1,
+            "query": "《诅咒爱河》90级攻击多少？",
+            "expect": {
+                "status": "not_found",
+                "subjects": ["诅咒爱河"],
+                "matched_cids": [710004],
+                "required_urls": ["https://www.gamekee.com/stellasora/710004.html"],
+                "forbidden": ["981", "xtlrwiki.cc"],
+            },
+        },
+        # ---- Round 2：心钥/心链、礼物/形态、专武二跳、黑话面板/技能/潜能/道具
+        {
+            "id": "Q01",
+            "round": 2,
+            "query": "给乙叶送纳凉风轮能解锁她的心钥吗？这礼物加多少默契？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["乙叶"],
+                "fields": ["product_confirmed", "送礼不会获得心钥", "乙叶不喜欢纳凉风轮"],
+                "numbers": ["500"],
+                "required_urls": [
+                    "https://www.xtlrwiki.cc/index.php?oldid=899",
+                    "https://www.xtlrwiki.cc/index.php?oldid=1306",
+                ],
+                "forbidden": ["gamekee.com/stellasora/726575"],
+            },
+        },
+        {
+            "id": "Q02",
+            "round": 2,
+            "query": "乙叶的心钥那句「擦肩而过」原文是什么，这跟心链是一个东西吗？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["乙叶", "乙叶的心钥"],
+                "matched_cids": [726575, 702541],
+                "fields": ["product_confirmed", "不能替代游戏内", _YIYE_HEART_KEY_TEXT],
+                "required_urls": [
+                    "https://www.xtlrwiki.cc/index.php?oldid=836",
+                    "https://www.gamekee.com/stellasora/726575.html",
+                    "https://www.gamekee.com/stellasora/702541.html",
+                ],
+                "forbidden": ["可代替游戏内"],
+            },
+        },
+        {
+            "id": "Q03",
+            "round": 2,
+            "query": "给尘沙送什么礼物比较好？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["尘沙", "尘沙(源初)"],
+                "fields": ["燃情蜜罐", "纳凉风轮", "清雅茶盏"],
+                "required_urls": [
+                    "https://www.xtlrwiki.cc/index.php?oldid=1310",
+                    "https://www.xtlrwiki.cc/index.php?oldid=1320",
+                ],
+                "forbidden": ["火机", "降温", "茶具"],
+            },
+        },
+        {
+            "id": "Q04",
+            "round": 2,
+            "query": "燃情蜜罐这个礼物谁喜欢，送出去加多少默契？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["燃情蜜罐"],
+                "fields": ["优叶", "尘沙", "尘沙(源初)"],
+                "numbers": ["2000"],
+                "required_urls": [
+                    "https://www.xtlrwiki.cc/index.php?oldid=898",
+                    "https://www.xtlrwiki.cc/index.php?oldid=1319",
+                ],
+                "forbidden": ["火机"],
+            },
+        },
+        {
+            "id": "Q05",
+            "round": 2,
+            "query": "薇洛的专武叫什么？主位、协奏和辅位特效都说一下。",
+            "expect": {
+                "status": "ok",
+                "subjects": ["薇洛(盛夏)"],
+                "matched_cids": [713800, 712509, 713854],
+                "fields": ["浮光掠影", "碧海回音", "白沙映日", "幸运之音", "水之音", "未作激活判定"],
+                "levels": [1, 0],
+                "required_urls": [
+                    "https://www.gamekee.com/stellasora/712509.html",
+                    "https://www.gamekee.com/stellasora/713854.html",
+                ],
+                "forbidden": ["xtlrwiki.cc", "帐幕下的酣梦"],
+            },
+        },
+        {
+            "id": "Q08",
+            "round": 2,
+            "query": "《浮光掠影》90级面板多少？副属性也算上。",
+            "expect": {
+                "status": "ok",
+                "subjects": ["浮光掠影"],
+                "matched_cids": [713854],
+                "fields": ["攻击", "普攻伤害"],
+                "levels": [90],
+                "numbers": ["981", "35%"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
+                "forbidden": ["stat.attack", "xtlrwiki.cc"],
+            },
+        },
+        {
+            "id": "Q09",
+            "round": 2,
+            "query": "优叶大招（Q/R）和战技（E）10级倍率各是多少？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["优叶"],
+                "matched_cids": [715315],
+                "fields": ["绝招", "主控技", "援护技"],
+                "levels": [10],
+                "numbers": ["270%", "180%", "327%"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1319"],
+            },
+        },
+        {
+            "id": "Q10",
+            "round": 2,
+            "query": "优叶10级平A倍率是多少？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["优叶"],
+                "matched_cids": [715315],
+                "fields": ["普攻", "三段"],
+                "levels": [10],
+                "numbers": ["185%"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1319"],
+            },
+        },
+        {
+            "id": "Q11",
+            "round": 2,
+            "query": "乙叶第一个潜能算核心还是稀有？和2星魂是同一个东西吗？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["乙叶"],
+                "matched_cids": [702557],
+                "fields": ["核心潜能", "隐约震颤", "按图鉴收录顺序", "第2天赋", "现世如晦", "不是同一个东西"],
+                "numbers": ["20%"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1306"],
+                "forbidden": ["第1天赋", "长夜无明", "当乙叶造成技能伤害时", "乙叶 天赋："],
+            },
+        },
+        {
+            "id": "Q12",
+            "round": 2,
+            "query": "罐装干劲汽水喝了回多少体力？道具风味文案是啥？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["罐装干劲汽水"],
+                "fields": ["30点干劲", "声名远扬的能量饮料"],
+                "numbers": ["30"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=936"],
+                "forbidden": ["60", "瓶装干劲汽水"],
+            },
+        },
+        {
+            "id": "Q13",
+            "round": 2,
+            "query": "这个游戏的原石是干什么用的？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["星之砂"],
+                "fields": ["星之砂", "兑换礼券", "原石"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=782"],
+            },
+        },
+        {
+            "id": "Q14",
+            "round": 2,
+            "query": "后台旧帽是旅人的升阶材料吗？它本身的说明和风味是什么？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["后台旧帽"],
+                "fields": ["用于旅人升阶的初级材料", "边缘磨损的旧帽"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=850"],
+                "forbidden": ["725257.html", "援护技"],
+            },
+        },
+        {
+            "id": "Q15",
+            "round": 2,
+            "query": "角色突破材料表在哪看？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["角色养成材料类型表"],
+                "matched_cids": [725257],
+                "required_urls": ["https://www.gamekee.com/stellasora/725257.html"],
+            },
+        },
+        {
+            "id": "Q16",
+            "round": 2,
+            "query": "艾琳娜90级攻击多少？我问源初尘沙，不是原版。",
+            "expect": {
+                "status": "ok",
+                "subjects": ["尘沙(源初)"],
+                "matched_cids": [728992],
+                "levels": [90],
+                "numbers": ["6966"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1320"],
+                "forbidden": ["6200"],
+            },
+        },
+        {
+            "id": "Q17",
+            "round": 2,
+            "query": "重复抽到乙叶给什么，乙叶的心钥怎么获得？怎么开2星魂？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["乙叶", "乙叶的心钥"],
+                "fields": ["product_confirmed", "第2天赋", "现世如晦", _YIYE_HEART_KEY_TEXT],
+                "numbers": ["20%"],
+                "required_urls": [
+                    "https://www.xtlrwiki.cc/index.php?oldid=836",
+                    "https://www.gamekee.com/stellasora/726575.html",
+                    "https://www.xtlrwiki.cc/index.php?oldid=1306",
+                ],
+                "forbidden": ["第1天赋", "长夜无明"],
+            },
+        },
+        {
+            "id": "Q18",
+            "round": 2,
+            "query": "心链里可以给乙叶送礼和邀约吗？HeartLibrary 可以在游戏里代替心链吗？",
+            "expect": {
+                "status": "ok",
+                "matched_cids": [702541],
+                "fields": ["product_confirmed", "不能替代游戏内"],
+                "required_urls": [
+                    "https://www.gamekee.com/stellasora/702541.html",
+                    "https://stella-sora.github.io/heartlibrary/",
+                ],
+                "forbidden": ["可代替游戏内"],
+            },
+        },
+        {
+            "id": "Q19-clarify",
+            "round": 2,
+            "query": "乙叶的约会／邀约剧情去哪看？是心链邀约，还是限时活动剧情？",
+            "expect": {
+                "status": "clarify",
+                "subjects": ["乙叶"],
+                "fields": ["不收录", "HeartLibrary"],
+                "required_urls": ["https://www.gamekee.com/stellasora/702541.html"],
+            },
+        },
+        {
+            "id": "Q19-sigil-main",
+            "round": 2,
+            "query": "《甜蜜邀约》主位效果是什么？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["甜蜜邀约"],
+                "matched_cids": [713178],
+                "fields": ["诱惑之蜜"],
+                "levels": [1],
+                "numbers": ["16%", "15"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713178.html"],
+                "forbidden": ["HeartLibrary"],
+            },
+        },
+        {
+            "id": "Q19-sigil-contrast",
+            "round": 2,
+            "query": "甜蜜邀约是心链约会活动，还是秘纹？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["甜蜜邀约"],
+                "matched_cids": [713178],
+                "fields": ["GameKee 秘纹", "诱惑之蜜"],
+                "required_urls": ["https://www.gamekee.com/stellasora/713178.html"],
+            },
+        },
+        {
+            "id": "Q27",
+            "round": 2,
+            "query": "薇洛(盛夏)的专武叫什么？主位、协奏和辅位特效都说一下。",
+            "expect": {
+                "status": "ok",
+                "subjects": ["薇洛(盛夏)"],
+                "matched_cids": [713800, 712509, 713854],
+                "fields": ["浮光掠影", "碧海回音", "白沙映日", "幸运之音", "水之音"],
+                "levels": [1, 0],
+                "required_urls": [
+                    "https://www.gamekee.com/stellasora/712509.html",
+                    "https://www.gamekee.com/stellasora/713854.html",
+                ],
+                "forbidden": ["xtlrwiki.cc", "帐幕下的酣梦"],
+            },
+        },
+        {
+            "id": "R2-npc-art-weilu",
+            "round": 2,
+            "query": "薇洛的立绘有多少张？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["薇洛"],
+                "matched_cids": [715279],
+                "numbers": ["2"],
+                "required_urls": ["https://www.gamekee.com/stellasora/715279.html"],
+                "forbidden": ["713800.html"],
+            },
+        },
+        {
+            "id": "R2-demon-queen-default",
+            "round": 2,
+            "query": "魔王立绘有多少张？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["魔王(女)"],
+                "matched_cids": [715262],
+                "numbers": ["3"],
+                "required_urls": ["https://www.gamekee.com/stellasora/715262.html"],
+                "forbidden": ["715266.html"],
+            },
+        },
+        {
+            "id": "R2-yiye-2nd-star-only",
+            "round": 2,
+            "query": "乙叶2星魂效果是什么？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["乙叶"],
+                "matched_cids": [702557],
+                "fields": ["第2天赋", "现世如晦"],
+                "numbers": ["20%"],
+                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1306"],
+                "forbidden": ["第1天赋", "长夜无明", "当乙叶造成技能伤害时", "乙叶 天赋："],
+            },
+        },
+        {
+            "id": "R2-multi-subject-talent-bound",
+            "round": 2,
+            "query": "优叶第2星魂和乙叶第1天赋",
+            "expect": {
+                "status": "ok",
+                "subjects": ["优叶", "乙叶"],
+                "cooccur": [
+                    {"subject": "优叶", "fields": ["第2天赋", "星海征途"], "numbers": ["45%"]},
+                    {"subject": "乙叶", "fields": ["第1天赋", "长夜无明"], "numbers": ["5%"]},
+                ],
+                "forbidden": ["优叶 第1天赋", "岩脉共鸣", "乙叶 第2天赋", "现世如晦"],
+            },
+        },
+        {
+            "id": "R2-partial-missing-talent-ordinal",
+            "round": 2,
+            "query": "乙叶第2和第6天赋",
+            "expect": {
+                "status": "ok",
+                "subjects": ["乙叶"],
+                "cooccur": [
+                    {"subject": "乙叶", "fields": ["第2天赋", "现世如晦"], "numbers": ["20%"]},
+                    {"tokens": ["第6天赋未收录"], "in_notes": True},
+                ],
+                "forbidden": ["第1天赋", "长夜无明"],
+            },
+        },
+        {
+            "id": "R2-weilu-pair-and-current-pool",
+            "round": 2,
+            "query": "薇洛的专武是什么和当前卡池是谁？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["薇洛(盛夏)"],
+                "matched_cids": [713800, 712509, 713854],
+                "cooccur": [
+                    {"subject": "薇洛(盛夏)", "fields": ["浮光掠影"]},
+                    {"fields": ["优叶", "帐幕下的酣梦"]},
+                ],
+                "required_urls": [
+                    "https://www.gamekee.com/stellasora/712509.html",
+                    "https://www.gamekee.com/stellasora/713854.html",
+                ],
+            },
+        },
+        {
+            "id": "R2-sweet-invitation-and-heart-key",
+            "round": 2,
+            "query": "《甜蜜邀约》是什么，心钥怎么获取？",
+            "expect": {
+                "status": "ok",
+                "subjects": ["甜蜜邀约"],
+                "matched_cids": [713178],
+                "cooccur": [
+                    {"subject": "甜蜜邀约", "fields": ["GameKee 秘纹"]},
+                    {"fields": ["心钥机制", "product_confirmed", "重复旅人"]},
+                ],
+                "required_urls": ["https://www.gamekee.com/stellasora/713178.html"],
+            },
+        },
+    ]
+
+
+# ---------------------------------------------------------------- 1. 离线双源建库 + Q01–Q27 全量回放
+
+
+def test_e2e_offline_build_and_replay_q01_to_q27_matrix(tmp_path: Path) -> None:
+    """用合成双源快照走完整 `what_offline build` 与 `what_replay_161` Round 1 + Round 2 判题矩阵。"""
+    gk_root, wiki_root = _write_synthetic_snapshots(tmp_path)
+    build_dir = tmp_path / "offline_build"
+    rc = what_offline.main(
+        [
+            "--snapshot",
+            str(gk_root),
+            "--wiki-snapshot",
+            str(wiki_root),
+            "--build-dir",
+            str(build_dir),
+            "build",
+        ]
+    )
+    assert rc == what_offline.EXIT_OK
+    db_path = build_dir / "what.sqlite3"
+    assert db_path.is_file()
+
+    # 校验库层策略、FTS、合并证据与零 ns3002 污染
+    conn = what_db.open_db(str(db_path))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        what_source_policy.validate_staging(conn, source_mode=what_source_policy.SOURCE_MODE_DUAL)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM article WHERE source='xtlrwiki' AND source_ns NOT IN ('3000','3004')"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM fact f JOIN entity e ON e.entity_id=f.entity_id "
+            "WHERE f.source='xtlrwiki' AND e.kind='sigil'"
+        ).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM pool_pair").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+    cases_path = tmp_path / "cases_q01_q27.json"
+    cases = _q01_to_q27_matrix_cases()
+    cases_path.write_text(json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Round 1 与 Round 2 全部通过，且只读库字节零改动
+    before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    for target_round in (1, 2):
+        r_rc, payload = what_replay_161.run_replay(
+            db_path=db_path,
+            cases_path=cases_path,
+            target_round=target_round,
+        )
+        assert r_rc == what_replay_161.EXIT_OK, json.dumps(payload, ensure_ascii=False, indent=2)
+        assert payload["ok"] is True
+        assert payload["failed"] == 0
+        if target_round == 2:
+            assert payload["total"] == len(cases)
+        assert all(row["passed"] for row in payload["results"])
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before_sha
+
+
+# ---------------------------------------------------------------- 2. C1/C2/C5/C6 结构契约与确定性零嵌入
+
+
+def test_e2e_c1_c2_c5_c6_contracts_and_zero_embed_parity(tmp_path: Path) -> None:
+    """验证 C1/C2 秘纹查档、C5 prepare_query 预检与正式查询 100% 一致、C6 礼物与潜能筛选边界。"""
+    gk_root, wiki_root = _write_synthetic_snapshots(tmp_path)
+    build_dir = tmp_path / "contract_build"
+    assert what_offline.main(
+        ["--snapshot", str(gk_root), "--wiki-snapshot", str(wiki_root), "--build-dir", str(build_dir), "build"]
+    ) == what_offline.EXIT_OK
+    db_path = build_dir / "what.sqlite3"
+    conn = what_db.open_db(str(db_path), readonly=True)
+    what_rag.clear_runtime_caches()
+    try:
+        # 1) 全部 Q01–Q27 矩阵问题在预检层即确定性命中，need_vec=False 且与 query_text 完全一致
+        for case in _q01_to_q27_matrix_cases():
+            pre, need_vec = what_rag.needs_semantic_search(conn, case["query"], now=_E2E_NOW)
+            assert need_vec is False, f"{case['id']} 误触发向量检索: {case['query']}"
+            assert pre is not None, case["id"]
+            full = what_rag.query_text(conn, case["query"], now=_E2E_NOW)
+            assert (pre.status, pre.content, pre.urls, pre.matched_cids) == (
+                full.status,
+                full.content,
+                full.urls,
+                full.matched_cids,
+            ), case["id"]
+
+        # 2) C2 lookup_sigil 默认档位 + 冲突音符 + 未激活门槛
+        fg_eid = int(
+            conn.execute("SELECT entity_id FROM entity WHERE canonical_name='浮光掠影' AND kind='sigil'").fetchone()[0]
+        )
+        default_lookup = what_query.lookup_sigil(
+            conn,
+            entity_id=fg_eid,
+            fields=[what_sigil_contract.FIELD_MAIN_EFFECT, what_sigil_contract.FIELD_SECONDARY_EFFECT, what_sigil_contract.FIELD_SUB_EFFECT, "stat.attack"],
+            levels_by_axis={},
+            max_axes=(),
+            effect_names=(),
+            notes=what_query.parse_sigil_note_spans("《浮光掠影》效果"),
+        )
+        by_field = {item.field_key: item for item in default_lookup.items}
+        assert by_field[what_sigil_contract.FIELD_MAIN_EFFECT].level == 1
+        assert by_field[what_sigil_contract.FIELD_SUB_EFFECT].level == 0
+        assert by_field["stat.attack"].level == 90 and by_field["stat.attack"].text == "981"
+        assert by_field[what_sigil_contract.FIELD_SECONDARY_EFFECT].status == "ok"
+        assert by_field[what_sigil_contract.FIELD_SECONDARY_EFFECT].diagnosis == "overview"
+        assert "已激活" not in (by_field[what_sigil_contract.FIELD_SECONDARY_EFFECT].text or "")
+
+        conflict_r = what_rag.query_text(conn, "《浮光掠影》强攻之音30级 强攻之音10级 水之音30级 协奏能开几档？")
+        assert conflict_r.status == "clarify"
+        assert "冲突" in conflict_r.content or "矛盾" in conflict_r.content
+
+        inactive_r = what_rag.query_text(conn, "《浮光掠影》强攻之音5级 水之音5级 幸运之音5级 协奏能开几档？")
+        assert inactive_r.status == "not_found"
+        assert "未激活" in inactive_r.content
+
+        # 3) C5 卡池时态护栏与开放 RAG 触发信号
+        cur_pool = what_rag.query_text(conn, "现在是什么卡池？", now=_E2E_NOW)
+        assert cur_pool.status == "ok" and "优叶" in cur_pool.content and "帐幕下的酣梦" in cur_pool.content
+        fut_pool = what_rag.query_text(conn, "下个卡池是谁？", now=_E2E_NOW)
+        assert fut_pool.status == "not_available" and "优叶" not in fut_pool.content
+
+        pre_open, need_open = what_rag.needs_semantic_search(conn, "新手怎么玩开荒攻略？", now=_E2E_NOW)
+        assert pre_open is None and need_open is True
+        open_res = what_rag.query_text(conn, "新手怎么玩开荒攻略？", now=_E2E_NOW, search_mode="lexical_only")
+        assert open_res.status == "ok" and "https://www.gamekee.com/stellasora/705622.html" in open_res.urls
+
+        # 4) C6 resolve_gift_request 显式多形态 / 组合请求与潜能排序
+        cs_eids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT entity_id FROM entity WHERE canonical_name IN ('尘沙', '尘沙(源初)') AND kind='traveler' ORDER BY entity_id"
+            ).fetchall()
+        ]
+        gift_req = what_query.resolve_gift_request(
+            conn,
+            "尘沙喜欢什么礼物？",
+            [{"entity_id": eid, "kind": "traveler"} for eid in cs_eids],
+        )
+        assert gift_req.traveler_entity_ids == tuple(cs_eids)
+        assert gift_req.intents == ("list",)
+    finally:
+        conn.close()
+        what_rag.clear_runtime_caches()
+
+
+# ---------------------------------------------------------------- 3. C3/C4 在线发布、向量阻断、v2 兼容与无策略 v3 拒绝
+
+
+class _OnlineClock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(seconds=1)
+        return self.now
+
+
+class _SyntheticGkTransport:
+    """只提供最小 GameKee 响应（复用 gk_snapshot 中的 detail/tree/list）。"""
+
+    def __init__(self, gk_snapshot: Path) -> None:
+        self.gk_snapshot = gk_snapshot
+        self.tree = json.loads((gk_snapshot / "raw" / "tree.json").read_text(encoding="utf-8"))
+        self.page1 = json.loads((gk_snapshot / "raw" / "list" / "page_001.json").read_text(encoding="utf-8"))
+        self.page1["meta"] = {"pagination": {"page_no": 1, "limit": 100, "page_total": 1, "total": len(self.page1["data"])}}
+
+    def fetch(self, url: str, *, max_bytes: int, timeout: float) -> what_library.FetchResponse:
+        if what_library.TREE_PATH in url:
+            body = json.dumps(self.tree, ensure_ascii=False).encode("utf-8")
+            return what_library.FetchResponse(status=200, body=body)
+        if what_library.LIST_PATH in url:
+            body = json.dumps(self.page1, ensure_ascii=False).encode("utf-8")
+            return what_library.FetchResponse(status=200, body=body)
+        if what_library.HOME_INDEX_PATH in url:
+            return what_library.FetchResponse(status=200, body=b'{"code":0,"msg":"","data":[]}')
+        if what_library.INDEX_V2_PATH in url:
+            payload = {
+                "code": 0,
+                "data": [
+                    {"module": {"id": 0, "type": 19, "name": "区服"}, "list": [{"id": 132, "name": "国服"}]},
+                    {"module": {"id": 16575, "type": 6, "name": "公告"}, "list": {"132": []}},
+                ],
+            }
+            return what_library.FetchResponse(status=200, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        if what_library.CDK_LIST_PATH in url:
+            return what_library.FetchResponse(
+                status=200,
+                body=b'{"code":0,"data":[],"meta":{"pagination":{"page_total":1}}}',
+            )
+        if "/v1/content/detail/" in url:
+            cid = int(url.rsplit("/", 1)[-1].split("?")[0])
+            p = self.gk_snapshot / "raw" / "detail" / f"{cid}.json"
+            if p.is_file():
+                return what_library.FetchResponse(status=200, body=p.read_bytes())
+        return what_library.FetchResponse(status=404)
+
+
+def test_e2e_online_publish_vector_failure_blocks_and_v2_vs_policyless_v3(tmp_path: Path) -> None:
+    """验证在线混合发布、向量失败阻断新代、v2 正式库只读兼容及无策略 dev v3 拒绝。"""
+    gk_root, wiki_root = _write_synthetic_snapshots(tmp_path)
+    data_root = tmp_path / "what_online"
+    transport = _SyntheticGkTransport(gk_root)
+    lib = what_library.WhatLibrary(
+        data_root,
+        fetch=transport.fetch,
+        clock=_OnlineClock(),
+        sleep=lambda _s: None,
+        verify_ratio=0.0,
+        wiki_snapshot=wiki_root,
+    )
+
+    # 1) 第一代：正常两阶段构建 + 合法向量索引提交（hybrid）
+    assert lib.acquire_write_lease() is True
+    try:
+        prep1, res1_prep = lib.prepare_staging_with_lease()
+        assert prep1 is not None and res1_prep.error_code is None
+
+        async def good_embed(*, text=None, texts=None, task_name="embedding", max_concurrent=None):
+            if text is not None:
+                return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "e2e-embed"}
+            return {
+                "success": True,
+                "results": [
+                    {"embedding": [float((i % 3) + 1), 1.0, 0.0, 0.0], "model_name": "e2e-embed"}
+                    for i, _ in enumerate(texts)
+                ],
+            }
+
+        vec1 = asyncio.run(
+            what_embed.build_faiss_for_staging(
+                root=data_root,
+                staging_dir=prep1.staging_db.parent,
+                rag_items=prep1.rag_items,
+                embed_fn=good_embed,
+            )
+        )
+        assert vec1.mode == "hybrid" and vec1.failure_code is None and vec1.faiss_staging_path is not None
+        what_embed.validate_staging_faiss(
+            vec1.faiss_staging_path,
+            expected_ids={int(cid) for cid, _h, _t in prep1.rag_items},
+            expected_dim=4,
+        )
+        with pytest.raises(Exception):
+            what_embed.validate_staging_faiss(
+                vec1.faiss_staging_path,
+                expected_ids={999999999},
+                expected_dim=4,
+            )
+        with pytest.raises(Exception):
+            what_embed.validate_staging_faiss(
+                vec1.faiss_staging_path,
+                expected_ids={int(cid) for cid, _h, _t in prep1.rag_items},
+                expected_dim=8,
+            )
+        res1 = lib.commit_prepared_with_lease(
+            prep1,
+            mode=vec1.mode,
+            degraded_reason=vec1.degraded_reason,
+            faiss_staging_path=vec1.faiss_staging_path,
+            embed_fingerprint=vec1.fingerprint.as_dict() if vec1.fingerprint else None,
+            embed_reused=vec1.reused,
+            embed_computed=vec1.computed,
+        )
+        assert res1.status == what_library.STATUS_PUBLISHED
+    finally:
+        lib.release_write_lease()
+
+    pointer_before = (data_root / what_library.POINTER_NAME).read_bytes()
+    pointer_obj = json.loads(pointer_before.decode("utf-8"))
+    assert pointer_obj["source_policy"] == what_source_policy.SOURCE_POLICY
+    assert pointer_obj["mode"] == "hybrid"
+
+    # 2) 第二代注入 429 向量失败：必须报 embed_rate_limited、不提交新代、旧指针字节不变
+    assert lib.acquire_write_lease() is True
+    try:
+        prep2, res2_prep = lib.prepare_staging_with_lease()
+        assert prep2 is not None and res2_prep.error_code is None
+
+        async def fail_429_embed(*, text=None, texts=None, task_name="embedding", max_concurrent=None):
+            return {"success": False, "error": "HTTP 429 rate limited"}
+
+        vec2 = asyncio.run(
+            what_embed.build_faiss_for_staging(
+                root=data_root,
+                staging_dir=prep2.staging_db.parent,
+                rag_items=prep2.rag_items,
+                embed_fn=fail_429_embed,
+            )
+        )
+        assert vec2.mode == "lexical_only"
+        assert vec2.failure_code == "embed_rate_limited"
+        assert vec2.faiss_staging_path is None
+    finally:
+        lib.release_write_lease()
+
+    assert (data_root / what_library.POINTER_NAME).read_bytes() == pointer_before
+    with lib.open_current() as (conn, gen):
+        assert gen.name == res1.generation
+        assert gen.source_policy == what_source_policy.SOURCE_POLICY
+        r = what_rag.query_text(conn, "《浮光掠影》6级主位效果是多少？", now=_E2E_NOW)
+        assert r.status == "ok" and "40%" in r.content
+
+    # 3) 无策略旧 dev v3 库：在线开库与只读回放同时拒绝 source_policy_mismatch
+    bad_v3_root = tmp_path / "policyless_v3"
+    bad_v3_root.mkdir()
+    bad_db = bad_v3_root / "kb-dev-bad.sqlite3"
+    conn_bad = sqlite3.connect(str(bad_db))
+    what_db.create_schema(conn_bad)
+    conn_bad.execute("DELETE FROM meta WHERE key='source_policy'")
+    conn_bad.commit()
+    conn_bad.close()
+    (bad_v3_root / what_library.POINTER_NAME).write_text(
+        json.dumps(
+            {
+                "generation": "kb-dev-bad",
+                "db_file": "kb-dev-bad.sqlite3",
+                "schema_version": 3,
+                "articles": 0,
+                "built_at": "2026-12-03T00:00:00+00:00",
+                "mode": "lexical_only",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_lib = what_library.WhatLibrary(bad_v3_root)
+    with pytest.raises(what_library.WhatLibraryUnavailable) as exc_info:
+        with bad_lib.open_current():
+            pass
+    assert exc_info.value.reason == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+
+    with pytest.raises(what_source_policy.SourcePolicyError) as rep_exc:
+        what_replay_161.open_readonly_db(bad_db)
+    assert rep_exc.value.code == what_source_policy.ERR_SOURCE_POLICY_MISMATCH
+
+    # 4) 正式 v2 旧库只读兼容：仍可 open_current 查询 GameKee 基础字段
+    v2_root = tmp_path / "legacy_v2"
+    v2_root.mkdir()
+    v2_db = v2_root / "kb-v2-prod.sqlite3"
+    conn_v2 = sqlite3.connect(str(v2_db))
+    conn_v2.execute("PRAGMA user_version = 2")
+    conn_v2.executescript(
+        """
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE article(
+          content_id INTEGER PRIMARY KEY, title TEXT NOT NULL, title_alt TEXT, title_alt_source TEXT,
+          summary TEXT, list_entry_id INTEGER, type INTEGER, category TEXT, tree_path TEXT,
+          list_updated_at INTEGER, detail_updated_at INTEGER, word_count INTEGER, image_num INTEGER,
+          availability TEXT NOT NULL, schema TEXT, source_url TEXT NOT NULL, entity_kind TEXT NOT NULL,
+          entity_name TEXT NOT NULL, entity_name_src TEXT NOT NULL, stat_labels_json TEXT,
+          notes_json TEXT, blocks_json TEXT, raw_sha256 TEXT NOT NULL, raw_gzip BLOB,
+          doc_role TEXT NOT NULL DEFAULT 'article', discovery_source TEXT NOT NULL DEFAULT 'manifest',
+          last_checked_at TEXT, server_id TEXT
+        );
+        CREATE TABLE entity(
+          entity_id INTEGER PRIMARY KEY, source_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+          canonical_name TEXT NOT NULL, content_id INTEGER REFERENCES article(content_id),
+          entry_id INTEGER, source_path TEXT NOT NULL
+        );
+        CREATE TABLE alias(
+          alias_norm TEXT NOT NULL, alias_raw TEXT NOT NULL DEFAULT '',
+          entity_id INTEGER NOT NULL REFERENCES entity(entity_id), origin TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'global', PRIMARY KEY(alias_norm, entity_id, scope)
+        );
+        CREATE TABLE fact(
+          entity_id INTEGER NOT NULL REFERENCES entity(entity_id), field_key TEXT NOT NULL,
+          qualifier TEXT NOT NULL DEFAULT '', ordinal INTEGER NOT NULL,
+          content_id INTEGER NOT NULL REFERENCES article(content_id), source_path TEXT NOT NULL,
+          value_text TEXT NOT NULL, extra_json TEXT, PRIMARY KEY(entity_id, field_key, qualifier, ordinal)
+        );
+        """
+    )
+    conn_v2.execute("INSERT INTO meta(key,value) VALUES('schema', '\"what-2\"')")
+    conn_v2.execute(
+        "INSERT INTO article(content_id,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256,doc_role)"
+        " VALUES(715315,'优叶','ok','https://www.gamekee.com/stellasora/715315.html','traveler','优叶','title','00','traveler')"
+    )
+    conn_v2.execute("INSERT INTO entity(entity_id,source_key,kind,canonical_name,content_id,source_path) VALUES(1,'traveler:715315','traveler','优叶',715315,'/')")
+    conn_v2.execute("INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES('优叶','优叶',1,'title','global')")
+    conn_v2.execute("INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,value_text) VALUES(1,'birthday','',1,715315,'/','3月5日')")
+    conn_v2.commit()
+    conn_v2.close()
+    (v2_root / what_library.POINTER_NAME).write_text(
+        json.dumps(
+            {
+                "generation": "kb-v2-prod",
+                "db_file": "kb-v2-prod.sqlite3",
+                "schema_version": 2,
+                "articles": 1,
+                "built_at": "2026-11-26T00:00:00+00:00",
+                "mode": "lexical_only",
+            }
+        ),
+        encoding="utf-8",
+    )
+    v2_lib = what_library.WhatLibrary(v2_root)
+    with v2_lib.open_current() as (conn_ro, gen_v2):
+        assert gen_v2.schema_version == 2
+        row = conn_ro.execute("SELECT value_text FROM fact WHERE field_key='birthday'").fetchone()
+        assert row["value_text"] == "3月5日"
+
+
+# ---------------------------------------------------------------- 1.6.1 vector coverage
+
+
+def _good_embed_fn(dim: int = 4, model_name: str = "qwen3-emb") -> Callable[..., Any]:
+    resolved_model = model_name
+
+    async def _embed(
+        text: Optional[str] = None,
+        texts: Optional[Sequence[str]] = None,
+        task_name: str = "",
+        model: str = "",
+        model_name: str = "",
+        max_concurrent: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        del task_name, model, model_name, max_concurrent
+        if text is not None:
+            vec = [0.0] * dim
+            vec[0] = 1.0
+            return {"success": True, "embedding": vec, "model_name": resolved_model}
+        res = []
+        for idx, _t in enumerate(texts or []):
+            vec = [0.0] * dim
+            vec[idx % dim] = 1.0
+            vec[(idx + 1) % dim] = 0.5
+            res.append({"embedding": vec, "model_name": resolved_model})
+        return {"success": True, "results": res}
+
+    return _embed
+
+
+# ---------------------------------------------------------------- 1. validate_staging_faiss 边界
+
+
+def test_validate_staging_faiss_all_boundaries(tmp_path: Path) -> None:
+    dim = 4
+    # 1) 不存在文件
+    with pytest.raises(ValueError, match="不存在"):
+        what_embed.validate_staging_faiss(tmp_path / "missing.faiss", expected_ids={1, 2}, expected_dim=dim)
+
+    # 2) 空文件
+    empty_file = tmp_path / "empty.faiss"
+    empty_file.write_bytes(b"")
+    with pytest.raises(ValueError, match="空文件"):
+        what_embed.validate_staging_faiss(empty_file, expected_ids={1, 2}, expected_dim=dim)
+
+    # 3) 非 FAISS 文件
+    bad_file = tmp_path / "corrupt.faiss"
+    bad_file.write_bytes(b"not a valid faiss index at all")
+    with pytest.raises(ValueError, match="读取失败"):
+        what_embed.validate_staging_faiss(bad_file, expected_ids={1, 2}, expected_dim=dim)
+
+    # 4) 无 id_map 的裸 IndexFlatIP
+    bare_path = tmp_path / "bare.faiss"
+    bare = faiss.IndexFlatIP(dim)
+    bare.add(np.eye(2, dim, dtype=np.float32))
+    faiss.write_index(bare, str(bare_path))
+    with pytest.raises(ValueError, match="id_map"):
+        what_embed.validate_staging_faiss(bare_path, expected_ids={0, 1}, expected_dim=dim)
+
+    # 5) 重复 ID
+    dup_path = tmp_path / "dup.faiss"
+    dup_idx = faiss.IndexIDMap2(faiss.IndexFlatIP(dim))
+    dup_idx.add_with_ids(np.eye(2, dim, dtype=np.float32), np.asarray([10, 10], dtype=np.int64))
+    faiss.write_index(dup_idx, str(dup_path))
+    with pytest.raises(ValueError, match="重复 ID"):
+        what_embed.validate_staging_faiss(dup_path, expected_ids={10}, expected_dim=dim)
+
+    # 6) 合法 IndexIDMap2，测试：同数异集合、缺 ID、多 ID、维度不符、合法通过
+    good_path = tmp_path / "good.faiss"
+    good_idx = faiss.IndexIDMap2(faiss.IndexFlatIP(dim))
+    good_idx.add_with_ids(np.eye(2, dim, dtype=np.float32), np.asarray([101, 102], dtype=np.int64))
+    faiss.write_index(good_idx, str(good_path))
+
+    # 同数异集合 {101, 103} vs {101, 102}
+    with pytest.raises(ValueError, match="ID 集合"):
+        what_embed.validate_staging_faiss(good_path, expected_ids={101, 103}, expected_dim=dim)
+
+    # 缺 ID（索引只有 {101, 102}，期望 {101, 102, 103}）
+    with pytest.raises(ValueError, match="ID 集合"):
+        what_embed.validate_staging_faiss(good_path, expected_ids={101, 102, 103}, expected_dim=dim)
+
+    # 多 ID（索引有 {101, 102}，期望 {101}）
+    with pytest.raises(ValueError, match="ID 集合"):
+        what_embed.validate_staging_faiss(good_path, expected_ids={101}, expected_dim=dim)
+
+    # 维度不符
+    with pytest.raises(ValueError, match="维度不匹配"):
+        what_embed.validate_staging_faiss(good_path, expected_ids={101, 102}, expected_dim=8)
+
+    # 非法 expected_dim
+    with pytest.raises(ValueError, match="正整数"):
+        what_embed.validate_staging_faiss(good_path, expected_ids={101, 102}, expected_dim=0)
+
+    # 合法通过
+    what_embed.validate_staging_faiss(good_path, expected_ids=[102, 101], expected_dim=dim)
+
+
+# ---------------------------------------------------------------- 2. build_faiss_for_staging failure_code & 脱敏
+
+
+@pytest.mark.asyncio
+async def test_build_faiss_failure_codes_and_sanitization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    items = [
+        (1, what_cards.chunk_hash_of("文本A-唯一标识问句"), "文本A-唯一标识问句"),
+        (2, what_cards.chunk_hash_of("文本B-唯一标识内容"), "文本B-唯一标识内容"),
+    ]
+    staging = tmp_path / "staging"
+
+    # 1) 合法环境缺失：failure_code=None
+    out_no_fn = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r1", staging_dir=staging, rag_items=items, embed_fn=None
+    )
+    assert out_no_fn.mode == "lexical_only"
+    assert out_no_fn.degraded_reason == "embed_unavailable"
+    assert out_no_fn.failure_code is None
+
+    out_empty = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r2", staging_dir=staging, rag_items=[], embed_fn=_good_embed_fn()
+    )
+    assert out_empty.mode == "lexical_only"
+    assert out_empty.degraded_reason == "empty_rag_chunks"
+    assert out_empty.failure_code is None
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "numpy", None)
+        out_nonp = await what_embed.build_faiss_for_staging(
+            root=tmp_path / "r3", staging_dir=staging, rag_items=items, embed_fn=_good_embed_fn()
+        )
+    assert out_nonp.mode == "lexical_only"
+    assert out_nonp.degraded_reason == "numpy_unavailable"
+    assert out_nonp.failure_code is None
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "faiss", None)
+        out_nofaiss = await what_embed.build_faiss_for_staging(
+            root=tmp_path / "r4", staging_dir=staging, rag_items=items, embed_fn=_good_embed_fn()
+        )
+    assert out_nofaiss.mode == "lexical_only"
+    assert out_nofaiss.degraded_reason == "faiss_unavailable"
+    assert out_nofaiss.failure_code is None
+
+    # 2) SDK 信封 {success: False, error: ...}（普通错误 & 凭据/长正文脱敏 & 不可靠 4290 不误判为 429）
+    long_body = "模型正文内容" * 40
+
+    async def embed_sdk_fail(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        return {
+            "success": False,
+            "error": f"port 4290 Bearer sk-secret-abc123 api_key=MYKEY token=TOK999 {items[0][2]} {long_body}",
+        }
+
+    out_sdk = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r5", staging_dir=staging, rag_items=items, embed_fn=embed_sdk_fail
+    )
+    assert out_sdk.mode == "lexical_only"
+    assert out_sdk.failure_code == "embed_failed"
+    assert out_sdk.faiss_staging_path is None
+    reason_sdk = out_sdk.degraded_reason or ""
+    assert "sk-secret-abc123" not in reason_sdk
+    assert "MYKEY" not in reason_sdk
+    assert "TOK999" not in reason_sdk
+    assert "唯一标识问句" not in reason_sdk
+    assert len(reason_sdk) < 150
+
+    # 3) 超时：异常 TimeoutError & 信封包含 timeout
+    async def embed_timeout_exc(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        raise asyncio.TimeoutError("rpc timed out")
+
+    out_to1 = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r6", staging_dir=staging, rag_items=items, embed_fn=embed_timeout_exc
+    )
+    assert out_to1.failure_code == "embed_timeout"
+    assert out_to1.faiss_staging_path is None
+
+    async def embed_batch_timeout_env(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        if text is not None:
+            return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "m1"}
+        return {"success": False, "error": "upstream request timeout after 30s"}
+
+    out_to2 = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r7", staging_dir=staging, rag_items=items, embed_fn=embed_batch_timeout_env
+    )
+    assert out_to2.failure_code == "embed_timeout"
+    assert out_to2.faiss_staging_path is None
+
+    # 4) 429 / rate_limit
+    async def embed_429(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        if text is not None:
+            return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "m1"}
+        return {"success": False, "error": "HTTP 429 rate_limit_exceeded token=secret429"}
+
+    out_429 = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r8", staging_dir=staging, rag_items=items, embed_fn=embed_429
+    )
+    assert out_429.failure_code == "embed_rate_limited"
+    assert "secret429" not in (out_429.degraded_reason or "")
+    assert out_429.faiss_staging_path is None
+
+    # 5) 模型漂移 / 缺模型名
+    async def embed_probe_no_model(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0]}
+
+    out_pnom = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r9", staging_dir=staging, rag_items=items, embed_fn=embed_probe_no_model
+    )
+    assert out_pnom.failure_code == "embed_model_drift"
+
+    async def embed_drift(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        if text is not None:
+            return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "m1"}
+        return {"success": True, "results": [{"embedding": [0.0, 1.0, 0.0, 0.0], "model_name": "m2"}]}
+
+    out_drift = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r10", staging_dir=staging, rag_items=items, embed_fn=embed_drift
+    )
+    assert out_drift.failure_code == "embed_model_drift"
+
+    # 6) 非法向量 / 零模 / NaN / 错维 / 条数不符
+    async def embed_nan(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        if text is not None:
+            return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "m1"}
+        return {"success": True, "results": [{"embedding": [float("nan"), 0.0, 0.0, 0.0], "model_name": "m1"}]}
+
+    out_nan = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r11", staging_dir=staging, rag_items=items, embed_fn=embed_nan
+    )
+    assert out_nan.failure_code == "embed_invalid"
+    assert out_nan.faiss_staging_path is None
+
+    async def embed_wrong_dim(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        if text is not None:
+            return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "m1"}
+        return {"success": True, "results": [{"embedding": [1.0, 0.0], "model_name": "m1"}]}
+
+    out_wdim = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r12", staging_dir=staging, rag_items=items, embed_fn=embed_wrong_dim
+    )
+    assert out_wdim.failure_code == "embed_invalid"
+
+    async def embed_bad_count(
+        text=None, texts=None, task_name="", model="", model_name="", max_concurrent=None
+    ):
+        if text is not None:
+            return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "m1"}
+        return {"success": True, "results": []}
+
+    out_bcount = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r13", staging_dir=staging, rag_items=items, embed_fn=embed_bad_count
+    )
+    assert out_bcount.failure_code == "embed_invalid"
+
+    # 7) 缓存 SQLite 写失败 -> embed_cache_write_failed
+    with monkeypatch.context() as mp:
+        def boom_upsert(*_a, **_kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        mp.setattr(what_embed, "_upsert_chunk_vecs", boom_upsert)
+        out_cache_err = await what_embed.build_faiss_for_staging(
+            root=tmp_path / "r14", staging_dir=staging, rag_items=items, embed_fn=_good_embed_fn()
+        )
+    assert out_cache_err.failure_code == "embed_cache_write_failed"
+    assert out_cache_err.faiss_staging_path is None
+
+    # 8) 自检失败 -> faiss_invalid 且清理临时 .faiss 文件
+    staging_fail = tmp_path / "staging_faiss_fail"
+    with monkeypatch.context() as mp:
+        def bad_validate(*_a, **_kw):
+            raise ValueError("injected faiss mismatch")
+
+        mp.setattr(what_embed, "validate_staging_faiss", bad_validate)
+        out_fval = await what_embed.build_faiss_for_staging(
+            root=tmp_path / "r15", staging_dir=staging_fail, rag_items=items, embed_fn=_good_embed_fn()
+        )
+    assert out_fval.failure_code == "faiss_invalid"
+    assert out_fval.faiss_staging_path is None
+    assert list(staging_fail.glob("*.faiss")) == []
+
+    # 9) 取消 -> cancelled
+    ev = threading.Event()
+    ev.set()
+    out_cancel = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r16", staging_dir=staging, rag_items=items, embed_fn=_good_embed_fn(), stop_event=ev
+    )
+    assert out_cancel.failure_code == "cancelled"
+    assert out_cancel.faiss_staging_path is None
+
+    # 10) 正常 hybrid 成功并通过真实 validate_staging_faiss
+    staging_ok = tmp_path / "staging_ok"
+    out_ok = await what_embed.build_faiss_for_staging(
+        root=tmp_path / "r17", staging_dir=staging_ok, rag_items=items, embed_fn=_good_embed_fn()
+    )
+    assert out_ok.mode == "hybrid"
+    assert out_ok.failure_code is None
+    assert out_ok.faiss_staging_path is not None
+    assert out_ok.faiss_staging_path.is_file()
+    what_embed.validate_staging_faiss(out_ok.faiss_staging_path, expected_ids={1, 2}, expected_dim=4)
 
 
 if __name__ == "__main__":

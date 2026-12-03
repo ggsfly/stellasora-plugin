@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import argparse
 import json
 import re
@@ -67,8 +67,13 @@ def open_readonly_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def load_cases(cases_path: Path, *, target_round: int) -> List[Dict[str, Any]]:
-    """读取并校验题目 JSON，按 `round` 过滤；空集或结构错误一律抛异常。"""
+def load_cases(
+    cases_path: Path,
+    *,
+    target_round: int,
+    only_round: bool = False,
+) -> List[Dict[str, Any]]:
+    """读取并校验题目 JSON；默认 `--round 2` 全重跑 Round 1 + Round 2（`only_round=True` 仅跑当轮）。"""
     if not cases_path.is_file():
         raise FileNotFoundError(f"题库文件不存在: {cases_path}")
     raw = json.loads(cases_path.read_text(encoding="utf-8"))
@@ -76,7 +81,7 @@ def load_cases(cases_path: Path, *, target_round: int) -> List[Dict[str, Any]]:
         raise ValueError("题库 JSON 必须是非空数组")
 
     selected: List[Dict[str, Any]] = []
-    seen_ids: set[str] = set()
+    seen_ids: Set[str] = set()
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(f"第 {idx} 题不是 JSON 对象")
@@ -98,10 +103,10 @@ def load_cases(cases_path: Path, *, target_round: int) -> List[Dict[str, Any]]:
         status = expect.get("status")
         if not isinstance(status, str) or not status.strip():
             raise ValueError(f"题目 {cid!r} expect.status 必须为非空字符串")
-        if rnd == target_round:
+        if (rnd == target_round) if only_round else (rnd <= target_round):
             selected.append(item)
 
-    if not selected:
+    if not selected or not any(c["round"] == target_round for c in selected):
         raise ValueError(f"题库中没有 round={target_round} 的题目")
     return selected
 
@@ -132,44 +137,122 @@ def _level_in_text(level: Any, text: str) -> bool:
     return bool(token) and token in text
 
 
+def _split_evidence_sections(evidence: str) -> Tuple[str, List[str], List[str]]:
+    """从 `evidence_text` 拆出 `(subject_line, fact_blocks, note_lines)`，避免跨段/跨行拼凑。"""
+    subject_line = ""
+    fact_blocks: List[str] = []
+    note_lines: List[str] = []
+    for raw_line in evidence.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("状态：") or line.startswith("出处链接："):
+            continue
+        if line.startswith("对象："):
+            subject_line = line
+            continue
+        if line.startswith("注意："):
+            note_lines.append(line)
+            continue
+        if raw_line.startswith("  · ") and fact_blocks:
+            fact_blocks[-1] = f"{fact_blocks[-1]}\n{line}"
+        else:
+            fact_blocks.append(line)
+    return subject_line, fact_blocks, note_lines
+
+
+def _block_matches_rule(rule: Any, block: str) -> bool:
+    if isinstance(rule, list):
+        return all(bool(str(tok)) and str(tok) in block for tok in rule)
+    if not isinstance(rule, dict):
+        return False
+    subjs: List[str] = []
+    if rule.get("subject"):
+        subjs.append(str(rule["subject"]))
+    if isinstance(rule.get("subjects"), list):
+        subjs.extend(str(x) for x in rule["subjects"])
+    for s in subjs:
+        if not s or s not in block:
+            return False
+    for fk in rule.get("fields") or ():
+        token = str(fk)
+        if not token or token not in block:
+            return False
+    for lv in rule.get("levels") or ():
+        if not _level_in_text(lv, block):
+            return False
+    for num in rule.get("numbers") or ():
+        if not _number_in_text(num, block):
+            return False
+    for tok in rule.get("tokens") or ():
+        token = str(tok)
+        if not token or token not in block:
+            return False
+    return True
+
+
 def evaluate_expect(expect: Dict[str, Any], report: what_rag.QueryReport) -> List[str]:
-    """逐项核对 `expect` 声明的所有约束，返回失败原因列表（空列表代表通过）。"""
+    """逐项核对 `expect` 声明的所有约束，支持行级/段级共现与 `matched_cids` 精准约束。"""
     failures: List[str] = []
     evidence = report.evidence_text or report.content or ""
     display = report.content or ""
     urls_list = [str(u) for u in (report.urls or [])]
     all_surfaces = "\n".join([display, evidence, *urls_list])
+    subject_line, fact_blocks, note_lines = _split_evidence_sections(evidence)
+    fact_surface = "\n".join(fact_blocks) if fact_blocks else evidence
 
     expected_status = str(expect["status"])
     if report.status != expected_status:
         failures.append(f"status mismatch: expected {expected_status!r}, got {report.status!r}")
 
+    expected_subjects: List[str] = []
     if "subjects" in expect and expect["subjects"] is not None:
         subjects = expect["subjects"]
         if not isinstance(subjects, list):
             failures.append("expect.subjects must be a list")
         else:
-            for subj in subjects:
-                s = str(subj)
-                if not s or s not in evidence:
+            expected_subjects = [str(s) for s in subjects]
+            subject_surface = "\n".join([subject_line, *fact_blocks]) if (expected_status == "ok" and fact_blocks) else evidence
+            for s in expected_subjects:
+                if not s or s not in subject_surface:
                     failures.append(f"missing subject: {s!r}")
 
+    actual_cids = [int(x) for x in (report.matched_cids or [])]
     if "matched_cids" in expect and expect["matched_cids"] is not None:
         expected_cids = expect["matched_cids"]
         if not isinstance(expected_cids, list):
             failures.append("expect.matched_cids must be a list")
         else:
-            actual_cids = [int(x) for x in (report.matched_cids or [])]
-            if not expected_cids:
+            exp_cid_ints = [int(x) for x in expected_cids]
+            if not exp_cid_ints:
                 if actual_cids:
                     failures.append(f"expected empty matched_cids, got {actual_cids!r}")
             else:
-                for raw_cid in expected_cids:
-                    cid = int(raw_cid)
+                for cid in exp_cid_ints:
                     if cid not in actual_cids:
                         failures.append(
                             f"missing matched_cid: {cid} (actual={actual_cids!r})"
                         )
+                if expect.get("exact_matched_cids") is True and set(actual_cids) != set(exp_cid_ints):
+                    failures.append(
+                        f"matched_cids exact mismatch: expected={sorted(set(exp_cid_ints))}, actual={sorted(set(actual_cids))}"
+                    )
+
+    if "exact_matched_cids" in expect and isinstance(expect["exact_matched_cids"], list):
+        exact_set = {int(x) for x in expect["exact_matched_cids"]}
+        if set(actual_cids) != exact_set:
+            failures.append(
+                f"matched_cids exact mismatch: expected={sorted(exact_set)}, actual={sorted(set(actual_cids))}"
+            )
+
+    if "forbidden_cids" in expect and expect["forbidden_cids"] is not None:
+        forb_cids = expect["forbidden_cids"]
+        if not isinstance(forb_cids, list):
+            failures.append("expect.forbidden_cids must be a list")
+        else:
+            for raw_cid in forb_cids:
+                if int(raw_cid) in actual_cids:
+                    failures.append(f"forbidden matched_cid present: {int(raw_cid)}")
 
     if "fields" in expect and expect["fields"] is not None:
         fields = expect["fields"]
@@ -181,23 +264,60 @@ def evaluate_expect(expect: Dict[str, Any], report: what_rag.QueryReport) -> Lis
                 if not token or token not in evidence:
                     failures.append(f"missing field token: {token!r}")
 
+    expected_levels: List[Any] = []
     if "levels" in expect and expect["levels"] is not None:
         levels = expect["levels"]
         if not isinstance(levels, list):
             failures.append("expect.levels must be a list")
         else:
-            for lv in levels:
-                if not _level_in_text(lv, evidence):
+            expected_levels = list(levels)
+            level_surface = fact_surface if (expected_status == "ok" and fact_blocks) else evidence
+            for lv in expected_levels:
+                if not _level_in_text(lv, level_surface):
                     failures.append(f"missing level: {lv!r}")
 
+    expected_numbers: List[Any] = []
     if "numbers" in expect and expect["numbers"] is not None:
         numbers = expect["numbers"]
         if not isinstance(numbers, list):
             failures.append("expect.numbers must be a list")
         else:
-            for num in numbers:
-                if not _number_in_text(num, evidence):
+            expected_numbers = list(numbers)
+            num_surface = fact_surface if (expected_status == "ok" and fact_blocks) else evidence
+            for num in expected_numbers:
+                if not _number_in_text(num, num_surface):
                     failures.append(f"missing number: {num!r}")
+
+    # 单主体且单档位时，校验目标数值确实落在对应档位的同一条事实块内，防止档位与数字跨行拼凑
+    if (
+        expected_status == "ok"
+        and fact_blocks
+        and len(expected_levels) == 1
+        and len(expected_subjects) <= 1
+        and expected_numbers
+    ):
+        lv0 = expected_levels[0]
+        matching_blocks = [blk for blk in fact_blocks if _level_in_text(lv0, blk)]
+        for num in expected_numbers:
+            if not any(_number_in_text(num, blk) for blk in matching_blocks):
+                failures.append(
+                    f"level/number cooccur failed: number {num!r} not in same fact line as level {lv0!r}"
+                )
+
+    if "cooccur" in expect and expect["cooccur"] is not None:
+        rules = expect["cooccur"]
+        if not isinstance(rules, list):
+            failures.append("expect.cooccur must be a list")
+        else:
+            for rule in rules:
+                if isinstance(rule, dict) and rule.get("in_notes"):
+                    candidates = note_lines
+                elif isinstance(rule, dict) and rule.get("any_line"):
+                    candidates = [*fact_blocks, *note_lines]
+                else:
+                    candidates = fact_blocks if fact_blocks else note_lines
+                if not any(_block_matches_rule(rule, blk) for blk in candidates):
+                    failures.append(f"cooccur failed: {rule!r}")
 
     if "required_urls" in expect and expect["required_urls"] is not None:
         req_urls = expect["required_urls"]
@@ -244,9 +364,10 @@ def run_replay(
     db_path: Path,
     cases_path: Path,
     target_round: int,
+    only_round: bool = False,
 ) -> Tuple[int, Dict[str, Any]]:
     """执行判题重放，返回 `(exit_code, payload_dict)`。"""
-    cases = load_cases(cases_path, target_round=target_round)
+    cases = load_cases(cases_path, target_round=target_round, only_round=only_round)
     what_rag.clear_runtime_caches()
     conn = open_readonly_db(db_path)
     results: List[Dict[str, Any]] = []
@@ -296,7 +417,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="1.6.1 只读判题重放工具")
     parser.add_argument("--db", required=True, help="SQLite 资料库路径（只读打开）")
     parser.add_argument("--cases", required=True, help="题目 JSON 路径")
-    parser.add_argument("--round", required=True, type=int, choices=(1, 2), help="重放轮次（1 或 2）")
+    parser.add_argument("--round", required=True, type=int, choices=(1, 2), help="重放轮次（1 或 2；--round 2 默认含第1轮）")
+    parser.add_argument("--only-round", action="store_true", help="仅运行指定轮次题目（默认第2轮会重跑第1轮）")
     args = parser.parse_args(argv)
 
     try:
@@ -304,6 +426,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             db_path=Path(args.db),
             cases_path=Path(args.cases),
             target_round=int(args.round),
+            only_round=bool(args.only_round),
         )
     except Exception as exc:
         err_payload = {

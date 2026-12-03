@@ -120,11 +120,7 @@ STATUS_PUBLISHED = "published"
 STATUS_FAILED = "failed"
 STATUS_CANCELLED = "cancelled"
 
-PARSE_RETAINED_STATUSES = (
-    what_parse.STATUS_OK,
-    what_parse.STATUS_MEDIA_ONLY,
-    what_parse.STATUS_PARTIAL,
-)
+PARSE_RETAINED_STATUSES = tuple(sorted(what_source_policy.PUBLISHABLE_ARTICLE_AVAILABILITIES))
 
 _GENERATION_FILE_RE = re.compile(r"^kb-[0-9A-Za-z._\-]+\.sqlite3$")
 _FAISS_FILE_RE = re.compile(r"^kb-[0-9A-Za-z._\-]+\.faiss$")
@@ -1900,7 +1896,17 @@ class WhatLibrary:
                 if status in (what_parse.STATUS_EMPTY, what_parse.STATUS_NO_TEXT)
                 else "不可入库结构"
             )
-            raise _Stop("bad_article", f"detail {cid} 解析状态 {status!r}（{kind}），本批不发布", stage=stage, content_id=cid)
+            detail_parts: List[str] = []
+            for note in article.notes or ():
+                if note.code or note.source_path or note.detail:
+                    detail_parts.append(f"[{note.code}@{note.source_path or '/'}] {note.detail}")
+            detail_suffix = f"；原始错误：{' | '.join(detail_parts[:3])}" if detail_parts else ""
+            raise _Stop(
+                "bad_article",
+                f"detail {cid} 解析状态 {status!r}（{kind}），本批不发布{detail_suffix}",
+                stage=stage,
+                content_id=cid,
+            )
         if article.entity_name_source == "missing":
             raise _Stop("missing_identity", f"detail {cid} 既无目录归属也无题名，无法在库里定位", stage=stage, content_id=cid)
 
@@ -2359,20 +2365,6 @@ class WhatLibrary:
         conn = sqlite3.connect(str(path))
         conn.row_factory = sqlite3.Row
         try:
-            for tbl in ("chunk_fts", "rag_fts"):
-                try:
-                    conn.execute(f"INSERT INTO {tbl}({tbl}) VALUES('integrity-check')")
-                except sqlite3.Error as exc:
-                    raise _VerifyFailed(f"{tbl} integrity-check 失败: {exc}") from exc
-
-            integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
-            if integrity != ["ok"]:
-                raise _VerifyFailed(f"integrity_check: {integrity[:3]}")
-
-            foreign = conn.execute("PRAGMA foreign_key_check").fetchall()
-            if foreign:
-                raise _VerifyFailed(f"外键问题 {len(foreign)} 行")
-
             articles = int(conn.execute("SELECT COUNT(*) FROM article").fetchone()[0])
             if articles != expected_articles:
                 raise _VerifyFailed(f"入库篇数 {articles} != 清单 {expected_articles}")

@@ -200,8 +200,8 @@ official = "地"
 
 > **双源范围、向量发布与升级兼容说明**：
 > - **双源分工（策略 `gk-sigil_xw-3000-3004/v1`）**：秘纹资料、主/协/辅三轴效果、音符门槛与面板**仅由 GameKee 提供**；`xtlrwiki` 生产快照仅采集与入库 **旅人（`ns3000`）+ 道具（`ns3004`）** 两族（历史 `ns3002` 不再进入生产采集、合库或检索卡片，也不会自动删除用户既有历史目录）。
-> - **向量发布阻断与分批缓存语义**：`embedding_enabled = true` 且依赖/能力已启用时，Stage B 按批校验响应顺序、模型名、维度与非零模长后以事务写入 `embed_cache.sqlite3`（`max_concurrent` 与 `batch_size` 独立），发布前由同步工作线程执行 `validate_staging_faiss` 校验索引 `id_map` 与维度；若探针、批请求、模型指纹或 FAISS 校验失败，本代将停在向量阶段并阻断发布（保留旧代继续服务，取消时亦须等同步线程收尾再释放写租约）。仅当显式设置 `embedding_enabled = false` 或明确缺少 `numpy`/`faiss-cpu`/宿主 `llm.embed` 时，才以合法的 `lexical_only` 模式运行（可在 `/st_status` 查看 `mode`、`degraded_reason` 与 `source_policy`）。
-> - **v2 / v3 兼容与无策略旧 dev 库拒绝**：从 `1.6.0`（正式 `schema v2`）升级后，重建前 **v2 正式库** 仍可只读兼容查询旧字段；**v1 更早的旧库** 与 **无 `source_policy` 或含三族策略的旧 dev `v3` 库** 均会被 `source_policy_mismatch` 拒绝，不会被静默打开或自动删除。
+> - **向量发布阻断与分批缓存语义**：`embedding_enabled = true` 且依赖/能力已启用时，Stage B 按 batch 返回顺序依赖宿主 SDK 顺序契约（批内每条结果需带一致模型名、维度与有限非零模长）后以事务写入 `embed_cache.sqlite3`（`max_concurrent` 与 `batch_size` 独立），发布前由同步工作线程执行 `validate_staging_faiss` 校验索引 `id_map` 与维度；若探针、批请求、模型指纹或 FAISS 校验失败，本代将停在向量阶段并阻断发布（保留旧代继续服务，取消时亦须等同步线程收尾再释放写租约）。仅当显式设置 `embedding_enabled = false` 或明确缺少 `numpy`/`faiss-cpu`/宿主 `llm.embed` 时，才以合法的 `lexical_only` 模式运行（可在 `/st_status` 查看 `mode`、`degraded_reason` 与 `source_policy`）。
+> - **v1 / v2 / dev v3 升级兼容与拒绝口径**：从 `1.6.0`（**正式 `v2`**）升级后，重建前仍延续旧字段只读兼容；**正式 `v1` 旧库**会返回 `schema_upgrade` 并提示操作员执行 `/st_update` 重建；**无 `source_policy` 或含旧策略的实验 `dev v3` 库**会返回 `source_policy_mismatch` 并提示人工移开后重建，不会被静默打开或自动删除。
 
 ### 回复模式与查询边界
 
@@ -301,11 +301,11 @@ python tools/bili_update.py --dry-run
 # 运行全部单测、集成测试与 1.6.1 第一轮 / 第二轮专题验收
 python -X utf8 -B -m pytest -p no:cacheprovider -q
 
-# 运行 WP10 端到端合成验收与共享回归
-python -X utf8 -B -m pytest -p no:cacheprovider -v tests/test_wp_161_e2e.py tests/test_what.py tests/test_all.py
+# 单独运行插件集成（含向量发布、/st_update、/st_status、取消与租约）
+python -X utf8 -B tests/test_all.py
 
-# 运行 1.6.1 全部专题测试（第一轮 WP1–WP6 + 第二轮 WP7–WP10）
-python -X utf8 -B -m pytest -p no:cacheprovider -v tests/test_wp_sigil_parse.py tests/test_wp_wiki_policy.py tests/test_wp_sigil_query.py tests/test_wp_source_publish.py tests/test_wp_vector_publish.py tests/test_wp_embed_batches.py tests/test_wp_replay_161.py tests/test_wp_conn_assets.py tests/test_wp_conn_query.py tests/test_wp_conn_route.py tests/test_wp_161_e2e.py
+# 定向运行 WHAT 端到端、组合问法和发布闸门测试
+python -X utf8 -B -m pytest -p no:cacheprovider -v tests/test_what.py -k 'e2e or clauses or staging'
 
 # 按节快速回归（可用节：A B G I J K R S E T U V W）
 python -X utf8 -B tests/test_all.py G S E U V W
@@ -314,8 +314,8 @@ python -X utf8 -B tests/test_all.py G S E U V W
 python -X utf8 -B tests/test_what.py
 ```
 
-> - 第一轮专题测试：`test_wp_sigil_parse.py`（GameKee 秘纹分档 C1）、`test_wp_wiki_policy.py`（两族策略 C3）、`test_wp_sigil_query.py`（统一秘纹查档 C2）、`test_wp_source_publish.py`（切源与 staging 闸门）、`test_wp_vector_publish.py` / `test_wp_embed_batches.py`（向量发布安全与分批限并发 C4）、`test_wp_replay_161.py`（只读判题脚本回归）。
-> - 第二轮专题与收官测试：`test_wp_conn_assets.py`（心钥/心链主题配置与 `concept_glossary` C5）、`test_wp_conn_query.py`（结构字段、潜能排序与多形态礼物 C6）、`test_wp_conn_route.py`（统一预检 `prepare_query`、专题与专武二跳）、`test_wp_161_e2e.py`（C1–C6 全链路与 Q01–Q27 端到端合成验收）。
+- `tests/test_what.py` 集中覆盖 WHAT 内核、来源策略、FTS 数据一致性、分批向量缓存、组合问句及 Q01–Q27 合成端到端回归。
+- `tests/test_all.py` 覆盖插件接线、刷新与状态回执、向量流水线、取消及写租约。
 > - 依赖本地离线研究快照（`.zcode/what-research/20261125-full/` 与 `.zcode/what-research/20261125-offline-eval/gold.json`）的全量真实语料回归用例，在干净仓库中缺少该快照时会自动跳过（`SKIP`），其余测试均正常执行。
 
 ---

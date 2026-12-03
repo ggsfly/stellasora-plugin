@@ -1128,12 +1128,13 @@ def parse_note_levels(query: str) -> Dict[str, int]:
     return dict(parse_sigil_note_spans(query).levels)
 
 
-def strip_note_levels(query: str) -> str:
+def strip_note_levels(query: str, *, note_input: Optional[NoteInput] = None) -> str:
     """按精确半开跨度去掉音符等级，仅剥除音符跨度，不误吞书名号、主体名或效果叠层数字。"""
     raw = str(query or "")
     if not raw:
         return ""
-    note_input = parse_sigil_note_spans(raw)
+    if note_input is None:
+        note_input = parse_sigil_note_spans(raw)
     if not note_input.spans:
         return re.sub(r"\s+", " ", raw).strip()
     parts: List[str] = []
@@ -1991,14 +1992,24 @@ class _SigilEffectGroup:
     unleveled_rows: List[sqlite3.Row] = field(default_factory=list)
 
 
-def _extract_structured_conditions(extra: Dict[str, Any]) -> Tuple[Dict[str, Any], ...]:
-    """严格读取 `extra["conditions"]` 结构化门槛，禁止从展示文本重新解析。"""
+def _extract_structured_conditions_checked(
+    extra: Dict[str, Any],
+) -> Tuple[Tuple[Dict[str, Any], ...], Tuple[str, ...]]:
+    """严格读取 `extra["conditions"]` 结构化门槛，禁止从展示文本重新解析。
+
+    遇到损坏/非法的条件项时不再静默跳过，而是返回 `(valid_conds, invalid_reasons)`，
+    由上层拒绝将该档当作完整门槛放行。
+    """
+    if "conditions" not in extra:
+        return (), ()
     raw_conds = extra.get("conditions")
     if not isinstance(raw_conds, list):
-        return ()
+        return (), (f"conditions 结构非法（期望列表，实际为 {type(raw_conds).__name__}）",)
     out: List[Dict[str, Any]] = []
-    for cond in raw_conds:
+    invalid_reasons: List[str] = []
+    for idx, cond in enumerate(raw_conds):
         if not isinstance(cond, dict):
+            invalid_reasons.append(f"conditions[{idx}] 不是对象（{type(cond).__name__}）")
             continue
         note_name = str(cond.get("note_name") or "").strip()
         op = str(cond.get("op") or "").strip()
@@ -2009,6 +2020,9 @@ def _extract_structured_conditions(extra: Dict[str, Any]) -> Tuple[Dict[str, Any
             or isinstance(min_level, bool)
             or not isinstance(min_level, int)
         ):
+            invalid_reasons.append(
+                f"conditions[{idx}] 字段无效（note_name={note_name!r}, op={op!r}, min_level={min_level!r}）"
+            )
             continue
         item: Dict[str, Any] = {
             "note_name": note_name,
@@ -2018,21 +2032,31 @@ def _extract_structured_conditions(extra: Dict[str, Any]) -> Tuple[Dict[str, Any
         if cond.get("source_pointer") is not None:
             item["source_pointer"] = str(cond["source_pointer"])
         out.append(item)
-    return tuple(out)
+    return tuple(out), tuple(invalid_reasons)
+
+
+def _extract_structured_conditions(extra: Dict[str, Any]) -> Tuple[Dict[str, Any], ...]:
+    conds, _invalid = _extract_structured_conditions_checked(extra)
+    return conds
 
 
 def _eval_tier_conditions(
     conditions: Tuple[Dict[str, Any], ...],
     note_input: NoteInput,
+    *,
+    invalid_reasons: Tuple[str, ...] = (),
 ) -> Tuple[str, Tuple[str, ...], Tuple[Dict[str, Any], ...], Tuple[str, ...]]:
     """对单档协奏门槛求值，返回 `(state, missing_notes, unmet_conditions, conflicts)`。
 
     state in ("met", "unmet", "unknown", "conflict"):
     - 任一门槛音符在 `note_input.conflicts` 中 -> conflict
+    - 任一门槛结构无效（`invalid_reasons` 非空） -> unknown（绝不允许残缺条件冒充完整门槛放行）
     - 任一门槛已知不满足（严格区分 `>` 与 `>=`） -> unmet（未知门槛不得当 0）
     - 全部门槛已知且满足 -> met
     - 否则至少缺一个音符 -> unknown
     """
+    if invalid_reasons:
+        return "unknown", (), (), ()
     if not conditions:
         return "unknown", (), (), ()
     conflict_notes: List[str] = []
@@ -2546,16 +2570,31 @@ def lookup_sigil(
                             continue
                         row = grp.rows_by_level[target_lv]
                         extra = _row_extra(row)
-                        conds = _extract_structured_conditions(extra)
+                        conds, invalid_reasons = _extract_structured_conditions_checked(extra)
                         row_url = _sigil_row_url(conn, row, entity_url)
-                        if not note_input.levels and not note_input.conflicts:
+                        if invalid_reasons:
+                            for ir in invalid_reasons:
+                                msg = f"「{grp.effect_name or flabel}」Lv.{target_lv} 门槛结构无效：{ir}"
+                                if msg not in agg_notes:
+                                    agg_notes.append(msg)
+                            diag = "unknown"
+                            missing_n = ()
+                            unmet_c = ()
+                            conflicts_n = ()
+                            diag_reason = (
+                                f"Lv.{target_lv} 激活条件结构无效（{'；'.join(invalid_reasons)}），"
+                                "拒绝将该档当作完整门槛确认激活"
+                            )
+                        elif not note_input.levels and not note_input.conflicts:
                             diag = "overview"
-                            missing_n: Tuple[str, ...] = ()
-                            unmet_c: Tuple[Dict[str, Any], ...] = ()
-                            conflicts_n: Tuple[str, ...] = ()
+                            missing_n = ()
+                            unmet_c = ()
+                            conflicts_n = ()
                             diag_reason = "未提供音符等级，仅展示该档效果与门槛（未作激活判定）"
                         else:
-                            state, missing_n, unmet_c, conflicts_n = _eval_tier_conditions(conds, note_input)
+                            state, missing_n, unmet_c, conflicts_n = _eval_tier_conditions(
+                                conds, note_input, invalid_reasons=invalid_reasons
+                            )
                             if state == "conflict":
                                 diag = "conflict"
                                 diag_reason = (
@@ -2574,6 +2613,8 @@ def lookup_sigil(
                                 diag = "unknown"
                                 diag_reason = (
                                     f"缺少音符 {'、'.join(missing_n)}，无法判定 Lv.{target_lv} 是否可激活"
+                                    if missing_n
+                                    else f"Lv.{target_lv} 门槛条件缺失或为空，无法判定是否可激活"
                                 )
                         items.append(
                             SigilLookupItem(
@@ -2605,7 +2646,7 @@ def lookup_sigil(
                 lv1 = avail[0]
                 row_lv1 = grp.rows_by_level[lv1]
                 extra_lv1 = _row_extra(row_lv1)
-                conds_lv1 = _extract_structured_conditions(extra_lv1)
+                conds_lv1, _lv1_invalid = _extract_structured_conditions_checked(extra_lv1)
                 url_lv1 = _sigil_row_url(conn, row_lv1, entity_url)
 
                 all_group_notes: Set[str] = set()
@@ -2617,15 +2658,23 @@ def lookup_sigil(
                         Tuple[str, ...],
                         Tuple[Dict[str, Any], ...],
                         Tuple[str, ...],
+                        Tuple[str, ...],
                     ],
                 ] = {}
                 for lv in avail:
                     lv_row = grp.rows_by_level[lv]
-                    lv_conds = _extract_structured_conditions(_row_extra(lv_row))
+                    lv_conds, lv_invalid = _extract_structured_conditions_checked(_row_extra(lv_row))
+                    if lv_invalid:
+                        for ir in lv_invalid:
+                            msg = f"「{grp.effect_name or flabel}」Lv.{lv} 门槛结构无效：{ir}"
+                            if msg not in agg_notes:
+                                agg_notes.append(msg)
                     for c in lv_conds:
                         all_group_notes.add(c["note_name"])
-                    st, miss, unmet, conf = _eval_tier_conditions(lv_conds, note_input)
-                    tier_evals[lv] = (st, lv_conds, miss, unmet, conf)
+                    st, miss, unmet, conf = _eval_tier_conditions(
+                        lv_conds, note_input, invalid_reasons=lv_invalid
+                    )
+                    tier_evals[lv] = (st, lv_conds, miss, unmet, conf, lv_invalid)
 
                 relevant_conflicts = tuple(sorted(all_group_notes & note_input.conflicts))
                 if relevant_conflicts:
@@ -2678,7 +2727,13 @@ def lookup_sigil(
                         continue
                     row_def = grp.rows_by_level[default_lv]
                     extra_def = _row_extra(row_def)
-                    conds_def = _extract_structured_conditions(extra_def)
+                    conds_def, conds_def_invalid = _extract_structured_conditions_checked(extra_def)
+                    def_diag = "unknown" if conds_def_invalid else "overview"
+                    def_reason = (
+                        f"Lv.{default_lv} 激活条件结构无效（{'；'.join(conds_def_invalid)}），不可用于激活确认"
+                        if conds_def_invalid
+                        else "未提供音符等级，仅展示 Lv.1 效果与完整门槛（未作激活判定）"
+                    )
                     items.append(
                         SigilLookupItem(
                             field_key=fk,
@@ -2693,8 +2748,8 @@ def lookup_sigil(
                             available_levels=avail_tuple,
                             conditions=conds_def,
                             status="ok",
-                            diagnosis="overview",
-                            reason="未提供音符等级，仅展示 Lv.1 效果与完整门槛（未作激活判定）",
+                            diagnosis=def_diag,
+                            reason=def_reason,
                             ordinal=int(row_def["ordinal"]),
                             qualifier=str(row_def["qualifier"] or ""),
                             extra=extra_def,
@@ -2717,7 +2772,22 @@ def lookup_sigil(
                         missing_higher = tuple(
                             sorted({n for lv in higher_unknown for n in tier_evals[lv][2]})
                         )
+                        invalid_higher = tuple(
+                            ir for lv in higher_unknown for ir in tier_evals[lv][5]
+                        )
                         next_conds = tier_evals[next_lv][1]
+                        if invalid_higher:
+                            higher_reason = (
+                                f"「{grp.effect_name or flabel}」已确认至少可开 Lv.{best_met}；"
+                                f"更高档 Lv.{next_lv} 门槛结构无效（{'；'.join(invalid_higher)}），"
+                                f"暂无法判定更高档 Lv.{next_lv} 是否可激活"
+                            )
+                        else:
+                            higher_reason = (
+                                f"「{grp.effect_name or flabel}」已确认至少可开 Lv.{best_met}；"
+                                f"因缺少音符 {'、'.join(missing_higher)}，"
+                                f"暂无法判定更高档 Lv.{next_lv} 是否可激活"
+                            )
                         items.append(
                             SigilLookupItem(
                                 field_key=fk,
@@ -2734,11 +2804,7 @@ def lookup_sigil(
                                 conditions=conds_best,
                                 status="ok",
                                 diagnosis="confirmed_lower_bound",
-                                reason=(
-                                    f"「{grp.effect_name or flabel}」已确认至少可开 Lv.{best_met}；"
-                                    f"因缺少音符 {'、'.join(missing_higher)}，"
-                                    f"暂无法判定更高档 Lv.{next_lv} 是否可激活"
-                                ),
+                                reason=higher_reason,
                                 confirmed_level=best_met,
                                 next_level=next_lv,
                                 next_conditions=next_conds,
@@ -2775,6 +2841,30 @@ def lookup_sigil(
                     missing_any = tuple(
                         sorted({n for lv in unknown_levels for n in tier_evals[lv][2]})
                     )
+                    invalid_any = tuple(
+                        ir for lv in unknown_levels for ir in tier_evals[lv][5]
+                    )
+                    if invalid_any and not missing_any:
+                        unknown_reason = (
+                            f"「{grp.effect_name or flabel}」激活条件结构无效"
+                            f"（{'；'.join(invalid_any)}），拒绝确认激活"
+                        )
+                    elif invalid_any:
+                        unknown_reason = (
+                            f"「{grp.effect_name or flabel}」激活状态未知：缺少音符 "
+                            f"{'、'.join(missing_any)} 且门槛结构无效（{'；'.join(invalid_any)}），"
+                            f"无法判定能否开启 Lv.{lv1}"
+                        )
+                    elif missing_any:
+                        unknown_reason = (
+                            f"「{grp.effect_name or flabel}」激活状态未知：缺少音符 "
+                            f"{'、'.join(missing_any)}，无法判定能否开启 Lv.{lv1}"
+                            f"（Lv.{lv1} 门槛：{format_sigil_conditions(conds_lv1)}）"
+                        )
+                    else:
+                        unknown_reason = (
+                            f"「{grp.effect_name or flabel}」Lv.{lv1} 门槛条件缺失或为空，无法判定能否开启"
+                        )
                     items.append(
                         SigilLookupItem(
                             field_key=fk,
@@ -2791,11 +2881,7 @@ def lookup_sigil(
                             conditions=conds_lv1,
                             status="not_found",
                             diagnosis="unknown",
-                            reason=(
-                                f"「{grp.effect_name or flabel}」激活状态未知：缺少音符 "
-                                f"{'、'.join(missing_any)}，无法判定能否开启 Lv.{lv1}"
-                                f"（Lv.{lv1} 门槛：{format_sigil_conditions(conds_lv1)}）"
-                            ),
+                            reason=unknown_reason,
                             ordinal=int(row_lv1["ordinal"]),
                             extra=extra_lv1,
                         )

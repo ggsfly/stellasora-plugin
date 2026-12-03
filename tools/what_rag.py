@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -85,6 +85,13 @@ _TALENT_ORD_RE = re.compile(
     r"(?:第\s*([0-9一二三四五六七八九十]+)\s*(?:个|条)?\s*(?:天赋|命|星魂)|"
     r"([0-9一二三四五六七八九十]+)\s*(?:命|星魂|天赋))"
 )
+# 并列写法（「第2和第6天赋」「1、3命」「第1、第2和第3星魂」）：不跨实体/潜能词，保护同主体多序号不分裂。
+_TALENT_COORD_RE = re.compile(
+    r"(?:(?:第\s*[0-9一二三四五六七八九十]+\s*(?:个|条)?|[0-9一二三四五六七八九十]+)"
+    r"\s*(?:[、,，]|和|与|及|以及)\s*)+"
+    r"(?:第\s*)?[0-9一二三四五六七八九十]+\s*(?:个|条)?\s*(?:天赋|命|星魂)"
+)
+_CN_OR_INT_TOKEN_RE = re.compile(r"[0-9一二三四五六七八九十]+")
 # 区间写法（「1命到5命」「1-5命」「1～5命」）：单点正则只能抓到两端，
 # 不展开的话用户明确要的范围会被首点覆盖，只返回第一条。
 _TALENT_ORD_RANGE_RE = re.compile(
@@ -403,6 +410,45 @@ class EntitySpan:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class QueryClause:
+    """子句级主体—意图/序号/字段绑定结果，用于隔离多子问与异构组合查询。"""
+
+    start: int
+    end: int
+    text: str
+    entity_spans: Tuple[EntitySpan, ...] = ()
+    fields_by_kind: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    fields: Tuple[str, ...] = ()
+    levels: Tuple[int, ...] = ()
+    levels_by_axis: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
+    max_axes: Tuple[str, ...] = ()
+    talent_ordinals: Optional[Tuple[int, ...]] = None
+    potential_ordinal: Optional[int] = None
+    potential_kinds: Tuple[str, ...] = ()
+    potential_slots: Tuple[str, ...] = ()
+    asks_potential_class: bool = False
+    notes: what_query.NoteInput = field(default_factory=what_query.NoteInput)
+    stripped_text: str = ""
+    asks_panel: bool = False
+    asks_talent: bool = False
+    asks_potential: bool = False
+    asks_cv: bool = False
+    asks_cv_table: bool = False
+    asks_art: bool = False
+    asks_effect: bool = False
+    asks_sigil_pair: bool = False
+    asks_gift: bool = False
+    asks_heart_key: bool = False
+    asks_heart_link: bool = False
+    asks_heart_library: bool = False
+    asks_dating_ambiguous: bool = False
+    asks_voice: bool = False
+    wants_structured: bool = False
+    topic_id: Optional[str] = None
+    pool_tense: Optional[str] = None
+
+
 @dataclass(slots=True)
 class PreparedQuery:
     """C5 统一预处理上下文：`needs_semantic_search` 与 `query_text` 共用同一分类与查档参数。"""
@@ -449,6 +495,7 @@ class PreparedQuery:
     topic_id: Optional[str] = None
     pool_tense: Optional[str] = None
     range_conflict: bool = False
+    clauses: Tuple[QueryClause, ...] = ()
 
 
 @dataclass
@@ -1122,6 +1169,613 @@ def _detect_topic_id(
     return None
 
 
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[。！？?!；;，,、]+|\s*(?:以及|顺便|还有|并且|另外|同时)\s*|(?<=\S)\s*(?:和|与)\s*(?=\S)"
+)
+_BOOK_OR_QUOTE_RE = re.compile(r"《[^》]+》|「[^」]+」")
+_LEVEL_RANGE_SPAN_RE = re.compile(
+    r"\d{1,3}\s*(?:级|档)?\s*(?:到|至|-|~|～|—|－)\s*\d{1,3}\s*(?:级|档)"
+)
+_PURE_POOL_MODIFIER_RE = re.compile(
+    r"^(?:现在|当前|目前|这期|当期|本期|下期|下一期|下个|下次|未来|以后|之后|往期|上期|上一期|上次|历史|过往|"
+    r"国服|国际服|外服|台服|日服|亚服|韩服|的)+$"
+)
+_CLAUSE_CONTINUATION_HEAD_RE = re.compile(
+    r"^(?:还是|抑或|或者|是不是|是否|属于|算不算|算|能替代|可以代替|能否|可否|能用)"
+)
+_NOTE_LIST_SEP_RE = re.compile(r"^[\s、，,和与及的]{0,6}$")
+_NOTE_TAIL_RE = re.compile(r"^(?:[\s、，,]*(?:协奏|能开|激活|几档|怎么开))")
+
+
+def _spans_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    return a_start < b_end and b_start < a_end
+
+
+def _collect_split_protected_spans(
+    raw: str,
+    *,
+    url_spans: Sequence[Tuple[int, int]],
+    note_spans: Sequence[Tuple[int, int]],
+    entity_spans: Sequence[EntitySpan],
+) -> List[Tuple[int, int]]:
+    protected: List[Tuple[int, int]] = [*url_spans]
+    for sp in entity_spans:
+        if sp.end > sp.start:
+            protected.append((sp.start, sp.end))
+    for rx in (_BOOK_OR_QUOTE_RE, _TALENT_COORD_RE, _TALENT_ORD_RANGE_RE, _LEVEL_RANGE_SPAN_RE):
+        for m in rx.finditer(raw):
+            protected.append((m.start(), m.end()))
+
+    sorted_notes = sorted((s, e) for s, e in note_spans if e > s)
+    if sorted_notes:
+        grp_s, grp_e = sorted_notes[0]
+        for ns, ne in sorted_notes[1:]:
+            if ns <= grp_e or _NOTE_LIST_SEP_RE.fullmatch(raw[grp_e:ns]):
+                grp_e = max(grp_e, ne)
+            else:
+                protected.append((grp_s, grp_e))
+                grp_s, grp_e = ns, ne
+        tail_m = _NOTE_TAIL_RE.match(raw[grp_e:])
+        if tail_m:
+            grp_e += tail_m.end()
+        protected.append((grp_s, grp_e))
+    return protected
+
+
+def _split_raw_clauses(
+    raw: str,
+    *,
+    url_spans: Sequence[Tuple[int, int]],
+    note_spans: Sequence[Tuple[int, int]],
+    entity_spans: Sequence[EntitySpan],
+) -> List[Tuple[int, int, str]]:
+    if not raw:
+        return []
+    protected = _collect_split_protected_spans(
+        raw, url_spans=url_spans, note_spans=note_spans, entity_spans=entity_spans
+    )
+    cuts: List[Tuple[int, int]] = []
+    for m in _CLAUSE_SPLIT_RE.finditer(raw):
+        ms, me = m.start(), m.end()
+        if any(_spans_overlap(ms, me, ps, pe) for ps, pe in protected):
+            continue
+        cuts.append((ms, me))
+
+    out: List[Tuple[int, int, str]] = []
+    pos = 0
+    for cs, ce in (*cuts, (len(raw), len(raw))):
+        seg = raw[pos:cs]
+        lstripped = len(seg) - len(seg.lstrip())
+        rstripped = len(seg) - len(seg.rstrip())
+        ss = pos + lstripped
+        ee = cs - rstripped
+        if ss < ee:
+            out.append((ss, ee, raw[ss:ee]))
+        pos = ce
+    return out
+
+
+def _shift_spans_to_clause(
+    spans: Sequence[Tuple[int, int]],
+    clause_start: int,
+    clause_end: int,
+) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for s, e in spans:
+        if clause_start <= s and e <= clause_end and s < e:
+            out.append((s - clause_start, e - clause_start))
+    return out
+
+
+def _compute_fields_by_kind_for_text(
+    text: str,
+    *,
+    entity_spans: Sequence[EntitySpan],
+    protected_spans: Sequence[Tuple[int, int]],
+    conn_cfg: Mapping[str, Any],
+    asks_sigil_pair: bool,
+    asks_gift: bool,
+) -> Tuple[Dict[str, Tuple[str, ...]], List[str]]:
+    glossary_raw = conn_cfg.get("concept_glossary") or ()
+    fields_by_kind: Dict[str, Tuple[str, ...]] = {}
+    kinds_present = list(dict.fromkeys(sp.kind for sp in entity_spans))
+    for ekind in kinds_present:
+        k_fields = what_query.normalize_query_fields(
+            text,
+            entity_kind=ekind,
+            protected_spans=protected_spans,
+            glossary=glossary_raw,
+        )
+        if ekind == "traveler":
+            if not asks_sigil_pair and not any(sp.kind == "sigil" for sp in entity_spans):
+                for fk in what_query.normalize_query_fields(
+                    text,
+                    entity_kind=None,
+                    protected_spans=protected_spans,
+                    glossary=glossary_raw,
+                ):
+                    if fk.startswith("sigil.") and fk not in k_fields:
+                        k_fields.append(fk)
+            if asks_sigil_pair:
+                k_fields = [fk for fk in k_fields if not fk.startswith("sigil.")]
+                if any(w in text for w in _PAIR_KEYWORDS) and not any(
+                    w in text for w in ("攻击和", "和专武", "自带", "自身", "角色面板", "旅人面板")
+                ):
+                    k_fields = [fk for fk in k_fields if not fk.startswith("stat.")]
+        elif ekind == "item":
+            if asks_gift and not any(
+                w in text for w in ("风味", "用途", "说明", "干什么用", "稀有度")
+            ):
+                k_fields = [fk for fk in k_fields if fk.startswith("item.") and fk != "item.desc"]
+            else:
+                if any(
+                    w in text
+                    for w in ("有什么用", "有啥用", "干什么用", "干嘛", "作用", "用途", "回多少", "恢复多少", "加多少")
+                ) and "item.desc" not in k_fields:
+                    k_fields = ["item.desc", *k_fields]
+                if not k_fields and any(w in text for w in _ITEM_QUERY_WORDS):
+                    k_fields = ["item.desc", "item.literary"]
+        fields_by_kind[ekind] = tuple(k_fields)
+
+    if asks_sigil_pair and "sigil" not in fields_by_kind:
+        pair_sig_fields = what_query.normalize_query_fields(
+            text,
+            entity_kind="sigil",
+            protected_spans=protected_spans,
+            glossary=glossary_raw,
+        )
+        fields_by_kind["sigil"] = tuple(pair_sig_fields)
+
+    general_fields = what_query.normalize_query_fields(
+        text,
+        entity_kind=None,
+        protected_spans=protected_spans,
+        glossary=glossary_raw,
+    )
+    merged_fields: List[str] = []
+    for k_fields in fields_by_kind.values():
+        for fk in k_fields:
+            if fk not in merged_fields:
+                merged_fields.append(fk)
+    if not merged_fields:
+        merged_fields = list(general_fields)
+    return fields_by_kind, merged_fields
+
+
+def _analyze_clause(
+    conn: sqlite3.Connection,
+    raw: str,
+    c_start: int,
+    c_end: int,
+    *,
+    all_entity_spans: Sequence[EntitySpan],
+    url_spans: Sequence[Tuple[int, int]],
+    conn_cfg: Mapping[str, Any],
+    inherited_entities: Sequence[EntitySpan] = (),
+) -> QueryClause:
+    ctext = raw[c_start:c_end].strip()
+    clow = ctext.lower()
+    note_input = what_query.parse_sigil_note_spans(ctext)
+    c_stripped = what_query.strip_note_levels(ctext, note_input=note_input)
+    c_url_spans = _shift_spans_to_clause(url_spans, c_start, c_end)
+    c_note_spans = [(s, e) for s, e, _n, _lv in note_input.spans]
+
+    c_entities = tuple(
+        sp for sp in all_entity_spans if c_start <= sp.start and sp.end <= c_end
+    ) or tuple(
+        replace(sp, start=c_start, end=c_start, explicit=False, matched_text="")
+        for sp in inherited_entities
+    )
+    shifted_entities = tuple(
+        EntitySpan(
+            start=max(0, sp.start - c_start),
+            end=max(0, sp.end - c_start),
+            entity_id=sp.entity_id,
+            content_id=sp.content_id,
+            kind=sp.kind,
+            explicit=sp.explicit,
+            canonical_name=sp.canonical_name,
+            entry_id=sp.entry_id,
+            origin=sp.origin,
+            scope=sp.scope,
+            matched_text=sp.matched_text,
+        )
+        for sp in c_entities
+    )
+
+    c_pool_tense = _detect_pool_tense(ctext)
+    t_ords_list = _detect_talent_ordinals(ctext)
+    t_ords = tuple(t_ords_list) if t_ords_list is not None else None
+    p_ord = _detect_potential_ordinal(ctext)
+    p_kinds, p_slots, asks_p_cls = _detect_potential_filters(ctext)
+    asks_talent = t_ords is not None or any(w in ctext for w in ("天赋", "命座", "星魂"))
+    asks_potential = p_ord is not None or "潜能" in ctext
+    asks_cv = any(w in clow for w in ("声优", "配音", "cv", "中配", "日配"))
+    asks_cv_table = asks_cv and any(
+        w in clow for w in ("配音表", "声优表", "cv表", "配音人员表", "全部cv", "所有声优", "有哪些声优")
+    )
+    asks_art = any(w in ctext for w in ("立绘", "皮肤", "差分", "外观", "图鉴"))
+    asks_effect = any(w in ctext for w in ("特效", "效果"))
+    asks_sigil_pair = _detect_sigil_pair_intent(ctext, asks_effect)
+    asks_gift = _asks_gift(ctext)
+    asks_panel = any(w in c_stripped for w in _PANEL_HINT_WORDS)
+    asks_voice = any(w in ctext for w in ("语音", "台词"))
+
+    c_prot_list: List[Tuple[int, int]] = [*c_url_spans, *c_note_spans]
+    for sp in shifted_entities:
+        if sp.explicit and sp.origin != "glossary_entity" and sp.end > sp.start:
+            c_prot_list.append((sp.start, sp.end))
+    c_prot = tuple(dict.fromkeys(c_prot_list))
+
+    fields_by_kind, merged_fields = _compute_fields_by_kind_for_text(
+        ctext,
+        entity_spans=c_entities,
+        protected_spans=c_prot,
+        conn_cfg=conn_cfg,
+        asks_sigil_pair=asks_sigil_pair,
+        asks_gift=asks_gift,
+    )
+    if "skill.talent" in merged_fields:
+        asks_talent = True
+
+    c_levels = _extract_level_ints(c_stripped)
+    level_plan = what_query.plan_levels(merged_fields, c_levels, c_stripped)
+    levels_by_axis = {ax: tuple(vals) for ax, vals in level_plan.by_axis.items() if vals}
+    max_axes = what_query.plan_max_axes(merged_fields, level_plan.by_axis, c_stripped)
+
+    masked_topics = _mask_spans_for_topics(ctext, shifted_entities)
+    asks_hk, asks_hl, asks_hlib, asks_date = _detect_heart_and_dating_intents(
+        ctext, masked_topics, conn_cfg
+    )
+    has_sigil = any(sp.explicit and sp.kind == "sigil" for sp in c_entities)
+    if has_sigil:
+        asks_date = False
+    topic_id = _detect_topic_id(
+        ctext,
+        conn_cfg,
+        entities=c_entities,
+        asks_dating_ambiguous=asks_date,
+    )
+    sigil_cmp = has_sigil and (
+        asks_hl or any(w in ctext for w in ("是什么", "是啥", "还是秘纹", "是不是秘纹", "算秘纹"))
+    )
+    intents_map = {
+        "talent_ords": t_ords_list,
+        "asks_talent": asks_talent,
+        "asks_cv": asks_cv,
+        "asks_cv_table": asks_cv_table,
+        "asks_art": asks_art,
+        "asks_effect": asks_effect,
+        "asks_sigil_pair": asks_sigil_pair,
+        "asks_gift": asks_gift,
+        "wants_structured": bool(
+            merged_fields
+            or c_levels
+            or asks_talent
+            or asks_potential
+            or asks_panel
+            or asks_cv
+            or asks_sigil_pair
+            or asks_art
+            or asks_effect
+            or asks_gift
+            or sigil_cmp
+        ),
+    }
+    wants_structured = _sigil_wants_structured(
+        conn,
+        ctext,
+        [sp.as_entity_dict() for sp in c_entities],
+        merged_fields,
+        intents_map,
+    )
+
+    return QueryClause(
+        start=c_start,
+        end=c_end,
+        text=ctext,
+        entity_spans=c_entities,
+        fields_by_kind=fields_by_kind,
+        fields=tuple(merged_fields),
+        levels=tuple(c_levels),
+        levels_by_axis=levels_by_axis,
+        max_axes=max_axes,
+        talent_ordinals=t_ords,
+        potential_ordinal=p_ord,
+        potential_kinds=p_kinds,
+        potential_slots=p_slots,
+        asks_potential_class=asks_p_cls,
+        notes=note_input,
+        stripped_text=c_stripped,
+        asks_panel=asks_panel,
+        asks_talent=asks_talent,
+        asks_potential=asks_potential,
+        asks_cv=asks_cv,
+        asks_cv_table=asks_cv_table,
+        asks_art=asks_art,
+        asks_effect=asks_effect,
+        asks_sigil_pair=asks_sigil_pair,
+        asks_gift=asks_gift,
+        asks_heart_key=asks_hk,
+        asks_heart_link=asks_hl,
+        asks_heart_library=asks_hlib,
+        asks_dating_ambiguous=asks_date,
+        asks_voice=asks_voice,
+        wants_structured=wants_structured,
+        topic_id=topic_id,
+        pool_tense=c_pool_tense,
+    )
+
+
+def _clause_has_own_intent(cl: QueryClause) -> bool:
+    return bool(
+        cl.pool_tense is not None
+        or cl.asks_heart_key
+        or cl.asks_heart_link
+        or cl.asks_heart_library
+        or cl.asks_dating_ambiguous
+        or cl.topic_id is not None
+        or cl.wants_structured
+        or cl.fields
+        or cl.levels
+        or cl.asks_talent
+        or cl.asks_potential
+        or cl.asks_cv
+        or cl.asks_art
+        or cl.asks_effect
+        or cl.asks_sigil_pair
+        or cl.asks_gift
+        or cl.asks_panel
+    )
+
+
+def _build_query_clauses(
+    conn: sqlite3.Connection,
+    raw: str,
+    *,
+    entity_spans: Sequence[EntitySpan],
+    url_spans: Sequence[Tuple[int, int]],
+    note_spans: Sequence[Tuple[int, int]],
+    conn_cfg: Mapping[str, Any],
+) -> Tuple[QueryClause, ...]:
+    raw_segs = _split_raw_clauses(
+        raw,
+        url_spans=url_spans,
+        note_spans=note_spans,
+        entity_spans=entity_spans,
+    )
+    if not raw_segs:
+        return ()
+    analyzed: List[QueryClause] = [
+        _analyze_clause(
+            conn,
+            raw,
+            s,
+            e,
+            all_entity_spans=entity_spans,
+            url_spans=url_spans,
+            conn_cfg=conn_cfg,
+        )
+        for s, e, _t in raw_segs
+    ]
+    merged: List[QueryClause] = []
+    for cur in analyzed:
+        if not merged:
+            merged.append(cur)
+            continue
+        prev = merged[-1]
+        cur_has_heart_or_topic = bool(
+            cur.asks_heart_key
+            or cur.asks_heart_link
+            or cur.asks_heart_library
+            or cur.asks_dating_ambiguous
+            or cur.topic_id is not None
+        )
+        prev_has_heart = bool(prev.asks_heart_key or prev.asks_heart_link or prev.asks_heart_library)
+        # 带自身字段与等级的省略主语分句只继承主体，不把两个字段和等级做笛卡尔积。
+        if (
+            not cur.entity_spans and cur.levels and cur.fields
+            and prev.entity_spans and prev.fields and not cur_has_heart_or_topic
+            and cur.pool_tense is None and not cur.asks_gift and not prev.asks_gift
+            and not prev.asks_sigil_pair
+        ):
+            merged.append(_analyze_clause(
+                conn, raw, cur.start, cur.end, all_entity_spans=entity_spans,
+                url_spans=url_spans, conn_cfg=conn_cfg, inherited_entities=prev.entity_spans,
+            ))
+            continue
+        should_merge = False
+        if _CLAUSE_CONTINUATION_HEAD_RE.match(cur.text):
+            should_merge = True
+        elif cur.text.startswith("这") and not cur.entity_spans and prev_has_heart:
+            should_merge = True
+        elif (
+            not cur.entity_spans
+            and cur.pool_tense is None
+            and not cur_has_heart_or_topic
+        ):
+            should_merge = True
+        elif (
+            prev.entity_spans
+            and not _clause_has_own_intent(prev)
+            and cur.entity_spans
+            and _clause_has_own_intent(cur)
+        ):
+            should_merge = True
+        elif (
+            prev.pool_tense is not None
+            and cur.pool_tense is not None
+            and not prev.entity_spans
+            and not cur.entity_spans
+        ):
+            should_merge = True
+        elif (
+            prev.pool_tense is not None
+            and _PURE_POOL_MODIFIER_RE.fullmatch(cur.text)
+            and not cur.entity_spans
+        ):
+            should_merge = True
+        elif (
+            cur.pool_tense is not None
+            and _PURE_POOL_MODIFIER_RE.fullmatch(prev.text)
+            and not prev.entity_spans
+        ):
+            should_merge = True
+
+        if should_merge:
+            merged[-1] = _analyze_clause(
+                conn,
+                raw,
+                prev.start,
+                cur.end,
+                all_entity_spans=entity_spans,
+                url_spans=url_spans,
+                conn_cfg=conn_cfg,
+            )
+        else:
+            merged.append(cur)
+    return tuple(merged)
+
+
+def _has_independent_level_clauses(clauses: Sequence[QueryClause]) -> bool:
+    return len(clauses) > 1 and all(
+        cl.entity_spans and cl.fields and cl.levels and not cl.asks_gift for cl in clauses
+    )
+
+
+def _clause_to_prepared_query(cl: QueryClause, parent: PreparedQuery) -> PreparedQuery:
+    c_entities = tuple(sp.as_entity_dict() for sp in cl.entity_spans)
+    has_sigil = any(sp.explicit and sp.kind == "sigil" for sp in cl.entity_spans)
+    if cl.pool_tense is not None:
+        primary_intent = f"pool_{cl.pool_tense}"
+    elif cl.topic_id in ("emoji_pack", "official_comics"):
+        primary_intent = cl.topic_id
+    elif cl.asks_dating_ambiguous:
+        primary_intent = "dating_clarify"
+    elif cl.asks_gift and (cl.asks_heart_key or not cl.wants_structured):
+        primary_intent = "gift"
+    elif (cl.asks_heart_key or cl.asks_heart_link or cl.asks_heart_library) and not has_sigil:
+        primary_intent = "heart_key_link"
+    elif cl.topic_id is not None:
+        primary_intent = cl.topic_id
+    elif cl.asks_gift:
+        primary_intent = "gift"
+    elif (c_entities and cl.wants_structured) or (not c_entities and cl.asks_cv):
+        primary_intent = "structured"
+    elif c_entities and len(c_entities) == 1 and c_entities[0]["kind"] == "collection":
+        primary_intent = "collection"
+    else:
+        primary_intent = "rag"
+
+    return PreparedQuery(
+        raw_text=cl.text,
+        normalized_text=norm_key(cl.text),
+        entity_spans=cl.entity_spans,
+        entities=c_entities,
+        fuzzy_cands=(),
+        primary_intent=primary_intent,
+        subintents=parent.subintents,
+        fields_by_kind=cl.fields_by_kind,
+        fields=cl.fields,
+        levels=cl.levels,
+        levels_by_axis=cl.levels_by_axis,
+        max_axes=cl.max_axes,
+        talent_ordinals=cl.talent_ordinals,
+        potential_ordinal=cl.potential_ordinal,
+        potential_kinds=cl.potential_kinds,
+        potential_slots=cl.potential_slots,
+        asks_potential_class=cl.asks_potential_class,
+        notes=cl.notes,
+        stripped_text=cl.stripped_text,
+        protected_spans=(),
+        glossary_matches=(),
+        glossary_entity_notes=(),
+        asks_panel=cl.asks_panel,
+        asks_talent=cl.asks_talent,
+        asks_potential=cl.asks_potential,
+        asks_cv=cl.asks_cv,
+        asks_cv_table=cl.asks_cv_table,
+        asks_art=cl.asks_art,
+        asks_effect=cl.asks_effect,
+        asks_sigil_pair=cl.asks_sigil_pair,
+        asks_gift=cl.asks_gift,
+        asks_heart_key=cl.asks_heart_key,
+        asks_heart_link=cl.asks_heart_link,
+        asks_heart_library=cl.asks_heart_library,
+        asks_dating_ambiguous=cl.asks_dating_ambiguous,
+        asks_voice=cl.asks_voice,
+        wants_structured=cl.wants_structured,
+        guardrail_kind=f"pool_{cl.pool_tense}" if cl.pool_tense else None,
+        explicit_article_cid=None,
+        topic_id=cl.topic_id,
+        pool_tense=cl.pool_tense,
+        range_conflict=len(cl.levels) >= 2 and not _is_range_comparison(cl.text, cl.fields),
+        clauses=(cl,),
+    )
+
+
+def _merge_query_reports(
+    reports: Sequence[QueryReport],
+    *,
+    last_verified: str,
+    search_mode: str,
+    degraded_reason: Optional[str],
+    stale_note: str,
+) -> QueryReport:
+    subjects: List[str] = []
+    facts_lines: List[str] = []
+    notes: List[str] = []
+    urls: List[str] = []
+    matched_cids: List[int] = []
+    statuses: List[str] = []
+
+    for rep in reports:
+        statuses.append(rep.status)
+        for u in rep.urls or ():
+            if u and u not in urls:
+                urls.append(u)
+        for cid in rep.matched_cids or ():
+            if cid not in matched_cids:
+                matched_cids.append(cid)
+        text = rep.evidence_text or rep.content or ""
+        for line in text.splitlines():
+            if line.startswith("状态：") or line.startswith("出处链接："):
+                continue
+            if line.startswith("对象："):
+                subj = line[3:].strip()
+                if subj and subj not in subjects:
+                    subjects.append(subj)
+                continue
+            if line.startswith("注意："):
+                note_txt = line[3:].strip()
+                if note_txt and note_txt not in notes:
+                    notes.append(note_txt)
+                continue
+            if line.strip() and line not in facts_lines:
+                facts_lines.append(line)
+
+    if "ok" in statuses:
+        status = "ok"
+    elif "clarify" in statuses:
+        status = "clarify"
+    else:
+        status = statuses[0] if statuses else "not_found"
+
+    return _build_report(
+        status=status,
+        subject=" / ".join(subjects),
+        facts_lines=facts_lines,
+        urls=urls,
+        excerpts=[],
+        notes=notes,
+        last_verified=last_verified,
+        search_mode=search_mode,
+        degraded_reason=degraded_reason,
+        stale_note=stale_note,
+        matched_cids=matched_cids,
+    )
+
+
 def prepare_query(
     conn: sqlite3.Connection,
     text: str,
@@ -1136,7 +1790,7 @@ def prepare_query(
     )
     q_norm = norm_key(raw)
     note_input = what_query.parse_sigil_note_spans(raw)
-    stripped_text = what_query.strip_note_levels(raw)
+    stripped_text = what_query.strip_note_levels(raw, note_input=note_input)
 
     if not raw:
         return PreparedQuery(
@@ -1187,17 +1841,39 @@ def prepare_query(
                     explicit_article_cid=explicit_cid,
                 )
 
+    # 先识别 URL / 音符跨度，再判断卡池时态是否属于纯卡池单问还是多子问组合（A8/C5）
+    url_spans = [(m.start(), m.end()) for m in _URL_STRIP_RE.finditer(raw)]
+    note_spans = [(s, e) for s, e, _n, _lv in note_input.spans]
+
     pool_tense = _detect_pool_tense(raw)
+    pool_only_spans: List[Tuple[int, int]] = []
+    non_pool_text = raw
     if pool_tense is not None and explicit_cid is None:
-        return PreparedQuery(
-            raw_text=raw,
-            normalized_text=q_norm,
-            primary_intent=f"pool_{pool_tense}",
-            guardrail_kind=f"pool_{pool_tense}",
-            pool_tense=pool_tense,
-            notes=note_input,
-            stripped_text=stripped_text,
+        coarse_segs = _split_raw_clauses(
+            raw,
+            url_spans=url_spans,
+            note_spans=note_spans,
+            entity_spans=(),
         )
+        pool_segs: List[Tuple[int, int, str]] = []
+        non_pool_segs: List[Tuple[int, int, str]] = []
+        for s, e, seg_text in coarse_segs:
+            if _detect_pool_tense(seg_text) is not None or _PURE_POOL_MODIFIER_RE.fullmatch(seg_text):
+                pool_segs.append((s, e, seg_text))
+            else:
+                non_pool_segs.append((s, e, seg_text))
+        if not non_pool_segs:
+            return PreparedQuery(
+                raw_text=raw,
+                normalized_text=q_norm,
+                primary_intent=f"pool_{pool_tense}",
+                guardrail_kind=f"pool_{pool_tense}",
+                pool_tense=pool_tense,
+                notes=note_input,
+                stripped_text=stripped_text,
+            )
+        pool_only_spans = [(s, e) for s, e, _t in pool_segs]
+        non_pool_text = " ".join(t for _s, _e, t in non_pool_segs)
 
     if any(w in raw.lower() for w in ("兑换码", "礼包码", "cdk", "福利码", "激活码")) and explicit_cid is None:
         return PreparedQuery(
@@ -1219,33 +1895,40 @@ def prepare_query(
             stripped_text=stripped_text,
         )
 
-    # 先识别具名实体跨度与音符/URL保护跨度，再做术语字段抽取与专题判定（A8）
-    url_spans = [(m.start(), m.end()) for m in _URL_STRIP_RE.finditer(raw)]
-    note_spans = [(s, e) for s, e, _n, _lv in note_input.spans]
-
-    # 基础结构意图信号（不依赖实体）
-    low = raw.lower()
-    talent_ords_list = _detect_talent_ordinals(raw)
+    # 基础结构意图信号（不依赖实体；若含卡池子句，先在非卡池文本上探测以决定 playable_or_pool）
+    intent_probe_text = non_pool_text if pool_only_spans else raw
+    low = intent_probe_text.lower()
+    talent_ords_list = _detect_talent_ordinals(intent_probe_text)
     talent_ords = tuple(talent_ords_list) if talent_ords_list is not None else None
-    potential_ordinal = _detect_potential_ordinal(raw)
-    pot_kinds, pot_slots, asks_pot_class = _detect_potential_filters(raw)
-    asks_talent = talent_ords is not None or any(w in raw for w in ("天赋", "命座", "星魂"))
-    asks_potential = potential_ordinal is not None or "潜能" in raw
+    potential_ordinal = _detect_potential_ordinal(intent_probe_text)
+    pot_kinds, pot_slots, asks_pot_class = _detect_potential_filters(intent_probe_text)
+    asks_talent = talent_ords is not None or any(w in intent_probe_text for w in ("天赋", "命座", "星魂"))
+    asks_potential = potential_ordinal is not None or "潜能" in intent_probe_text
     asks_cv = any(w in low for w in ("声优", "配音", "cv", "中配", "日配"))
     asks_cv_table = asks_cv and any(
         w in low for w in ("配音表", "声优表", "cv表", "配音人员表", "全部cv", "所有声优", "有哪些声优")
     )
-    asks_art = any(w in raw for w in ("立绘", "皮肤", "差分", "外观", "图鉴"))
-    asks_effect = any(w in raw for w in ("特效", "效果"))
-    asks_sigil_pair = _detect_sigil_pair_intent(raw, asks_effect)
-    asks_gift = _asks_gift(raw)
-    asks_panel = any(w in stripped_text for w in _PANEL_HINT_WORDS)
-    asks_voice = any(w in raw for w in ("语音", "台词"))
+    asks_art = any(w in intent_probe_text for w in ("立绘", "皮肤", "差分", "外观", "图鉴"))
+    asks_effect = any(w in intent_probe_text for w in ("特效", "效果"))
+    asks_sigil_pair = _detect_sigil_pair_intent(intent_probe_text, asks_effect)
+    asks_gift = _asks_gift(intent_probe_text)
+    probe_stripped = what_query.strip_note_levels(intent_probe_text)
+    asks_panel = any(w in probe_stripped for w in _PANEL_HINT_WORDS)
+    asks_voice = any(w in intent_probe_text for w in ("语音", "台词"))
+
+    if pool_only_spans:
+        probe_url_spans = [(m.start(), m.end()) for m in _URL_STRIP_RE.finditer(intent_probe_text)]
+        probe_note_spans = [
+            (s, e) for s, e, _n, _lv in what_query.parse_sigil_note_spans(intent_probe_text).spans
+        ]
+        probe_prot_spans: Sequence[Tuple[int, int]] = [*probe_url_spans, *probe_note_spans]
+    else:
+        probe_prot_spans = [*url_spans, *note_spans]
 
     prelim_fields = what_query.normalize_query_fields(
-        raw,
+        intent_probe_text,
         entity_kind=None,
-        protected_spans=[*url_spans, *note_spans],
+        protected_spans=probe_prot_spans,
         glossary=conn_cfg.get("concept_glossary") or (),
     )
     playable_or_pool = bool(
@@ -1267,17 +1950,46 @@ def prepare_query(
         user_aliases=user_aliases,
         note_spans=note_spans,
         url_spans=url_spans,
+        extra_blocked_spans=pool_only_spans,
         playable_or_pool=playable_or_pool,
         asks_effect=asks_effect,
         prelim_fields=prelim_fields,
     )
 
-    # 组装保护跨度（URL + 音符 + 显式识别的实体跨度，避免「后台旧帽」被误拆出「后台」）
-    protected_list: List[Tuple[int, int]] = [*url_spans, *note_spans]
+    # 若混入卡池问句的另一半没有任何可识别实体/字段/主题（如无意义寒暄），退回纯卡池护栏
+    if pool_tense is not None and not entity_spans:
+        probe_hk, probe_hl, probe_hlib, probe_date = _detect_heart_and_dating_intents(
+            non_pool_text, non_pool_text, conn_cfg
+        )
+        probe_topic = _detect_topic_id(
+            non_pool_text, conn_cfg, entities=(), asks_dating_ambiguous=probe_date
+        )
+        if not (probe_hk or probe_hl or probe_hlib or probe_date or probe_topic or asks_cv_table):
+            return PreparedQuery(
+                raw_text=raw,
+                normalized_text=q_norm,
+                primary_intent=f"pool_{pool_tense}",
+                guardrail_kind=f"pool_{pool_tense}",
+                pool_tense=pool_tense,
+                notes=note_input,
+                stripped_text=stripped_text,
+            )
+
+    # 组装保护跨度（URL + 音符 + 卡池子句 + 显式识别的实体跨度，避免「后台旧帽」被误拆出「后台」）
+    protected_list: List[Tuple[int, int]] = [*url_spans, *note_spans, *pool_only_spans]
     for sp in entity_spans:
         if sp.explicit and sp.origin != "glossary_entity" and sp.end > sp.start:
             protected_list.append((sp.start, sp.end))
     protected_spans = tuple(dict.fromkeys(protected_list))
+
+    clauses = _build_query_clauses(
+        conn,
+        raw,
+        entity_spans=entity_spans,
+        url_spans=url_spans,
+        note_spans=note_spans,
+        conn_cfg=conn_cfg,
+    )
 
     glossary_raw = conn_cfg.get("concept_glossary") or ()
     glossary_matches = tuple(
@@ -1289,76 +2001,18 @@ def prepare_query(
         )
     )
 
-    # 按实体类型分别归一结构字段（fields_by_kind），避免旅人与道具/秘纹字段互串
-    fields_by_kind: Dict[str, Tuple[str, ...]] = {}
-    kinds_present = list(dict.fromkeys(sp.kind for sp in entity_spans))
-    for ekind in kinds_present:
-        k_fields = what_query.normalize_query_fields(
-            raw,
-            entity_kind=ekind,
-            protected_spans=protected_spans,
-            glossary=glossary_raw,
-        )
-        if ekind == "traveler":
-            # 保留未加「专武」但直接问某旅人「主位效果/协奏/辅位」的防护（给出「属于旅人，没有秘纹…」）
-            if not asks_sigil_pair and not any(sp.kind == "sigil" for sp in entity_spans):
-                for fk in what_query.normalize_query_fields(
-                    raw,
-                    entity_kind=None,
-                    protected_spans=protected_spans,
-                    glossary=glossary_raw,
-                ):
-                    if fk.startswith("sigil.") and fk not in k_fields:
-                        k_fields.append(fk)
-            if asks_sigil_pair:
-                # 若问句问的是配套秘纹的属性/效果，不在旅人自身再查 sigil.* / stat.*
-                k_fields = [fk for fk in k_fields if not fk.startswith("sigil.")]
-                if any(w in raw for w in _PAIR_KEYWORDS) and not any(
-                    w in raw for w in ("攻击和", "和专武", "自带", "自身", "角色面板", "旅人面板")
-                ):
-                    k_fields = [fk for fk in k_fields if not fk.startswith("stat.")]
-        elif ekind == "item":
-            if asks_gift and not any(
-                w in raw for w in ("风味", "用途", "说明", "干什么用", "稀有度")
-            ):
-                k_fields = [fk for fk in k_fields if fk.startswith("item.") and fk != "item.desc"]
-            else:
-                if any(
-                    w in raw
-                    for w in ("有什么用", "有啥用", "干什么用", "干嘛", "作用", "用途", "回多少", "恢复多少", "加多少")
-                ) and "item.desc" not in k_fields:
-                    k_fields = ["item.desc", *k_fields]
-                if not k_fields and any(w in raw for w in _ITEM_QUERY_WORDS):
-                    k_fields = ["item.desc", "item.literary"]
-        fields_by_kind[ekind] = tuple(k_fields)
-
-    if asks_sigil_pair and "sigil" not in fields_by_kind:
-        pair_sig_fields = what_query.normalize_query_fields(
-            raw,
-            entity_kind="sigil",
-            protected_spans=protected_spans,
-            glossary=glossary_raw,
-        )
-        fields_by_kind["sigil"] = tuple(pair_sig_fields)
-
-    general_fields = what_query.normalize_query_fields(
-        raw,
-        entity_kind=None,
-        protected_spans=protected_spans,
-        glossary=glossary_raw,
+    fields_by_kind, merged_fields = _compute_fields_by_kind_for_text(
+        raw, entity_spans=entity_spans, protected_spans=protected_spans, conn_cfg=conn_cfg,
+        asks_sigil_pair=asks_sigil_pair, asks_gift=asks_gift,
     )
-    merged_fields: List[str] = []
-    for k_fields in fields_by_kind.values():
-        for fk in k_fields:
-            if fk not in merged_fields:
-                merged_fields.append(fk)
-    if not merged_fields:
-        merged_fields = list(general_fields)
     if "skill.talent" in merged_fields:
         asks_talent = True
 
     levels_list = _extract_level_ints(stripped_text)
-    range_conflict = len(levels_list) >= 2 and not _is_range_comparison(raw, merged_fields)
+    range_conflict = (
+        not _has_independent_level_clauses(clauses) and len(levels_list) >= 2
+        and not _is_range_comparison(raw, merged_fields)
+    )
     level_plan = what_query.plan_levels(merged_fields, levels_list, stripped_text)
     levels_by_axis = {ax: tuple(vals) for ax, vals in level_plan.by_axis.items() if vals}
     max_axes = what_query.plan_max_axes(merged_fields, level_plan.by_axis, stripped_text)
@@ -1509,6 +2163,7 @@ def prepare_query(
         topic_id=topic_id,
         pool_tense=pool_tense,
         range_conflict=range_conflict,
+        clauses=clauses,
     )
 
 
@@ -1585,6 +2240,53 @@ def _execute_deterministic(
                     degraded_reason=degraded_reason,
                     stale_note=stale_note,
                 )
+
+    if len(prep.clauses) >= 2 and prep.explicit_article_cid is None:
+        has_pool_clause = any(cl.pool_tense is not None for cl in prep.clauses)
+        has_heart_or_topic = any(
+            cl.asks_heart_key
+            or cl.asks_heart_link
+            or cl.asks_heart_library
+            or cl.asks_dating_ambiguous
+            or cl.topic_id is not None
+            for cl in prep.clauses
+        )
+        has_non_heart_entity = any(
+            cl.entity_spans
+            and not (cl.asks_heart_key or cl.asks_heart_link or cl.asks_heart_library)
+            for cl in prep.clauses
+        )
+        if (
+            has_pool_clause or (has_heart_or_topic and has_non_heart_entity)
+            or _has_independent_level_clauses(prep.clauses)
+        ):
+            sub_reports: List[QueryReport] = []
+            for cl in prep.clauses:
+                sub_prep = _clause_to_prepared_query(cl, prep)
+                sub_rep = _execute_deterministic(
+                    conn,
+                    sub_prep,
+                    now=now,
+                    server_id=server_id,
+                    source_verified=source_verified,
+                    conn_cfg=conn_cfg,
+                    search_mode=search_mode,
+                    degraded_reason=degraded_reason,
+                    last_verified=last_verified,
+                    stale_note=stale_note,
+                )
+                if sub_rep is not None:
+                    sub_reports.append(sub_rep)
+            if len(sub_reports) >= 2:
+                return _merge_query_reports(
+                    sub_reports,
+                    last_verified=wiki_ver,
+                    search_mode=det_mode,
+                    degraded_reason=degraded_reason,
+                    stale_note=stale_note,
+                )
+            if len(sub_reports) == 1:
+                return sub_reports[0]
 
     if prep.pool_tense is not None and prep.explicit_article_cid is None:
         if prep.pool_tense == "future":
@@ -2830,6 +3532,7 @@ def _resolve_entity_spans(
     user_aliases: Optional[Mapping[str, str]] = None,
     note_spans: Sequence[Tuple[int, int]] = (),
     url_spans: Sequence[Tuple[int, int]] = (),
+    extra_blocked_spans: Sequence[Tuple[int, int]] = (),
     playable_or_pool: bool = False,
     asks_effect: bool = False,
     prelim_fields: Sequence[str] = (),
@@ -2905,8 +3608,8 @@ def _resolve_entity_spans(
 
     raw_matches.sort(key=_match_sort_key)
 
-    # 不可被实体跨度吞并的保护跨度（URL）；音符跨度如「水之音」与同名实体分离
-    url_blocked = list(url_spans)
+    # 不可被实体跨度吞并的保护跨度（URL / 卡池子句）；音符跨度如「水之音」与同名实体分离
+    url_blocked = [*url_spans, *extra_blocked_spans]
     note_blocked = list(note_spans)
 
     accepted_regions: List[Tuple[int, int, int, int, List[Dict[str, Any]], str, bool]] = []
@@ -3221,10 +3924,9 @@ def _detect_talent_ordinals(query: str) -> Optional[List[int]]:
     """查询里点名的天赋序号集合；未点名返回 None（调用方按"全部"处理）。
 
     必须返回集合而不是单个序号：`1命到5命` / `1-5命` 这类区间要展开成
-    完整范围，`1命和3命` 这类并列也要两段都给。旧实现只 `.search()` 取
-    第一个命中，把范围问题塌缩成"第 1 命"，是事实丢失的独立成因之一。
+    完整范围，`1命和3命` / `第2和第6天赋` 这类并列也要两段都给。
     """
-    ords: set = set()
+    ords: Set[int] = set()
     for match in _TALENT_ORD_RANGE_RE.finditer(query):
         start = _parse_cn_or_int(match.group(1))
         end = _parse_cn_or_int(match.group(2))
@@ -3233,6 +3935,11 @@ def _detect_talent_ordinals(query: str) -> Optional[List[int]]:
         if start > end:
             start, end = end, start
         ords.update(range(start, end + 1))
+    for match in _TALENT_COORD_RE.finditer(query):
+        for tok_match in _CN_OR_INT_TOKEN_RE.finditer(match.group(0)):
+            value = _parse_cn_or_int(tok_match.group(0))
+            if value is not None:
+                ords.add(value)
     for match in _TALENT_ORD_RE.finditer(query):
         value = _parse_cn_or_int(match.group(1) or match.group(2))
         if value is not None:
@@ -3474,11 +4181,19 @@ def _append_sigil_lookup_lines(
                     f"{item.text}（该档完整门槛：{cond_text}）{url_suffix}"
                 )
             elif item.diagnosis == "unknown":
-                miss_str = "、".join(item.missing_notes)
-                facts_lines.append(
-                    f"- {prefix}{lv_part}协奏效果{title_part}（激活状态未知，缺少音符：{miss_str}）："
-                    f"{item.text}（该档完整门槛：{cond_text}）{url_suffix}"
-                )
+                if item.missing_notes:
+                    miss_str = "、".join(item.missing_notes)
+                    facts_lines.append(
+                        f"- {prefix}{lv_part}协奏效果{title_part}（激活状态未知，缺少音符：{miss_str}）："
+                        f"{item.text}（该档完整门槛：{cond_text}）{url_suffix}"
+                    )
+                else:
+                    reason_str = item.reason or "激活条件缺失或结构无效，拒绝确认"
+                    cond_part = f"（已解析门槛：{cond_text}）" if cond_text else ""
+                    facts_lines.append(
+                        f"- {prefix}{lv_part}协奏效果{title_part}（激活状态未知，{reason_str}）："
+                        f"{item.text}{cond_part}{url_suffix}"
+                    )
             else:
                 has_conflict = True
                 conf_str = "、".join(item.conflicts)
@@ -3489,6 +4204,9 @@ def _append_sigil_lookup_lines(
         else:
             lbl = item.effect_name or _FIELD_DISPLAY_LABELS.get(item.field_key, item.field_key)
             facts_lines.append(f"- {prefix}{lv_part}{lbl}：{item.text}{url_suffix}")
+    for lnote in lookup.notes:
+        if lnote and lnote not in notes:
+            notes.append(lnote)
     return has_conflict
 
 
@@ -3618,7 +4336,18 @@ def _query_structured_on_entities(
     # 若同时命中礼物子问 + 其他结构字段（如「乙叶喜欢什么礼物，她2星魂是什么」），一并执行礼物回答
     gift_handled_here = False
     if prepared is not None and prepared.asks_gift:
-        gift_ans = _build_gift_answer(conn, query, entities=entities)
+        if len(prepared.clauses) >= 2:
+            gift_clauses = [cl for cl in prepared.clauses if cl.asks_gift]
+            gift_entities = [
+                sp.as_entity_dict()
+                for cl in gift_clauses
+                for sp in cl.entity_spans
+            ]
+            gift_query_text = " ".join(cl.text for cl in gift_clauses) if gift_clauses else query
+        else:
+            gift_entities = list(entities)
+            gift_query_text = query
+        gift_ans = _build_gift_answer(conn, gift_query_text, entities=gift_entities or entities)
         if gift_ans is not None:
             gift_handled_here = True
             if len(gift_ans.parts) > 1:
@@ -3637,24 +4366,93 @@ def _query_structured_on_entities(
         cid = ent.get("content_id")
         cname = ent["canonical_name"]
         ekind = ent["kind"]
+
+        ent_clauses: List[QueryClause] = []
+        if prepared is not None and len(prepared.clauses) >= 2:
+            ent_clauses = [
+                cl for cl in prepared.clauses if any(sp.entity_id == eid for sp in cl.entity_spans)
+            ]
+        use_clause_scope = bool(ent_clauses) and len(ent_clauses) < len(prepared.clauses) if prepared is not None else False
+
+        if use_clause_scope:
+            ent_query = " ".join(cl.text for cl in ent_clauses)
+            ent_stripped = " ".join(cl.stripped_text for cl in ent_clauses)
+            ent_asks_panel = any(cl.asks_panel for cl in ent_clauses)
+            ent_asks_potential = any(cl.asks_potential for cl in ent_clauses)
+            ent_asks_cv = any(cl.asks_cv for cl in ent_clauses)
+            ent_asks_sigil_pair = any(cl.asks_sigil_pair for cl in ent_clauses)
+            ent_asks_art = any(cl.asks_art for cl in ent_clauses)
+            ent_asks_effect = any(cl.asks_effect for cl in ent_clauses)
+            ent_talent_requested = any(cl.asks_talent for cl in ent_clauses)
+            ent_ord_list: List[int] = []
+            for cl in ent_clauses:
+                if cl.talent_ordinals is not None:
+                    for o in cl.talent_ordinals:
+                        if o not in ent_ord_list:
+                            ent_ord_list.append(o)
+            ent_talent_ords: Optional[List[int]] = sorted(ent_ord_list) if ent_ord_list else None
+            ent_levels_list: List[int] = []
+            for cl in ent_clauses:
+                for lv in cl.levels:
+                    if lv not in ent_levels_list:
+                        ent_levels_list.append(lv)
+            ent_levels: Sequence[int] = ent_levels_list
+            ent_fields = []
+            for cl in ent_clauses:
+                for fk in cl.fields_by_kind.get(ekind, ()):
+                    if fk not in ent_fields:
+                        ent_fields.append(fk)
+            ent_sigil_ctx_fields: List[str] = []
+            for cl in ent_clauses:
+                for fk in cl.fields_by_kind.get("sigil", ()):
+                    if fk not in ent_sigil_ctx_fields:
+                        ent_sigil_ctx_fields.append(fk)
+            ent_note_input = what_query.parse_sigil_note_spans(ent_query)
+            ent_item_fields_present = bool(ent_fields)
+        else:
+            ent_query = query
+            ent_stripped = stripped_query
+            ent_asks_panel = asks_panel
+            ent_asks_potential = asks_potential
+            ent_asks_cv = asks_cv
+            ent_asks_sigil_pair = asks_sigil_pair
+            ent_asks_art = asks_art
+            ent_asks_effect = asks_effect
+            ent_talent_requested = talent_requested
+            ent_talent_ords = list(talent_ords) if talent_ords is not None else None
+            ent_levels = levels
+            ent_fields = (
+                list(prepared.fields_by_kind.get(ekind, ()))
+                if prepared is not None
+                else list(fields)
+            )
+            ent_sigil_ctx_fields = (
+                list(prepared.fields_by_kind.get("sigil", ()))
+                if prepared is not None
+                else list(fields)
+            )
+            ent_note_input = note_input
+            ent_item_fields_present = bool(prepared.fields_by_kind.get("item")) if prepared is not None else False
+
         if (
             prepared is not None
             and ekind == "item"
             and gift_handled_here
-            and not prepared.fields_by_kind.get("item")
+            and not ent_item_fields_present
         ):
             # 已由礼物 bond/preference 消费该道具，不再重复当空白主体挂入
             continue
 
         subjects.append(cname)
+        if (
+            ekind == "monster" and "秘纹" in ent_query and "monster.weakness" not in ent_fields
+            and (ent_asks_effect or any(fk.startswith("sigil.") for fk in ent_fields))
+        ):
+            notes.append(f"同名《{cname}》属于魔物，不是秘纹；暂未收录该名称的秘纹资料")
+            continue
         if cid and cid not in cids:
             cids.append(cid)
 
-        ent_fields = (
-            list(prepared.fields_by_kind.get(ekind, ()))
-            if prepared is not None
-            else list(fields)
-        )
         # 展开能力伞名 traveler.ability → 四槽（普攻/主控技/援护技/绝招）
         if ekind == "traveler" and "traveler.ability" in ent_fields:
             ent_fields = what_query.expand_fields(ent_fields)
@@ -3664,7 +4462,7 @@ def _query_structured_on_entities(
             matched_eff_names, matched_owning_fields = what_query.match_sigil_effect_names(
                 conn,
                 int(eid),
-                stripped_query,
+                ent_stripped,
                 entity_name=cname,
             )
             sigil_fields: List[str] = []
@@ -3674,7 +4472,7 @@ def _query_structured_on_entities(
                     continue
                 if fk not in what_query.GIFT_FIELDS and fk not in sigil_fields:
                     sigil_fields.append(fk)
-            if asks_panel and not any(fk.startswith("stat.") for fk in sigil_fields):
+            if ent_asks_panel and not any(fk.startswith("stat.") for fk in sigil_fields):
                 panel_fks = what_query.panel_fields_for_entity(conn, int(eid), "sigil")
                 if panel_fks:
                     for pfk in panel_fks:
@@ -3687,8 +4485,8 @@ def _query_structured_on_entities(
                     for ofk in matched_owning_fields:
                         if ofk not in sigil_fields:
                             sigil_fields.append(ofk)
-                elif asks_effect or not sigil_fields:
-                    if asks_effect:
+                elif ent_asks_effect or not sigil_fields:
+                    if ent_asks_effect:
                         for efk in (
                             what_sigil_contract.FIELD_MAIN_EFFECT,
                             what_sigil_contract.FIELD_SECONDARY_EFFECT,
@@ -3696,11 +4494,11 @@ def _query_structured_on_entities(
                         ):
                             if efk not in sigil_fields:
                                 sigil_fields.append(efk)
-                    elif note_input.spans or note_input.conflicts or any(
-                        w in stripped_query for w in ("激活", "能开", "几档")
+                    elif ent_note_input.spans or ent_note_input.conflicts or any(
+                        w in ent_stripped for w in ("激活", "能开", "几档")
                     ):
                         sigil_fields.append(what_sigil_contract.FIELD_SECONDARY_EFFECT)
-                    elif any(w in stripped_query for w in ("满叠", "满级", "最高档", "最高级", "顶档")):
+                    elif any(w in ent_stripped for w in ("满叠", "满级", "最高档", "最高级", "顶档")):
                         sigil_fields.extend(
                             (
                                 what_sigil_contract.FIELD_MAIN_EFFECT,
@@ -3711,8 +4509,9 @@ def _query_structured_on_entities(
             sigil_compare_or_identity = (
                 not sigil_fields
                 and (
-                    (prepared is not None and (prepared.asks_heart_link or prepared.asks_heart_library))
-                    or any(w in query for w in ("是什么", "是啥", "还是秘纹", "是不是秘纹", "算秘纹"))
+                    (prepared is not None and (prepared.asks_heart_link or prepared.asks_heart_library) and not use_clause_scope)
+                    or (use_clause_scope and any(cl.asks_heart_link or cl.asks_heart_library for cl in ent_clauses))
+                    or any(w in ent_query for w in ("是什么", "是啥", "还是秘纹", "是不是秘纹", "算秘纹"))
                 )
             )
             if sigil_compare_or_identity:
@@ -3731,7 +4530,10 @@ def _query_structured_on_entities(
                             what_sigil_contract.FIELD_SUB_EFFECT,
                         )
                     )
-                if prepared is not None and (prepared.asks_heart_link or prepared.asks_heart_library):
+                if (
+                    (prepared is not None and (prepared.asks_heart_link or prepared.asks_heart_library) and not use_clause_scope)
+                    or (use_clause_scope and any(cl.asks_heart_link or cl.asks_heart_library for cl in ent_clauses))
+                ):
                     hl_topic = what_cards.find_topic(conn_cfg or {}, "heart_link") or {}
                     hl_note = str(
                         hl_topic.get("mechanism_note")
@@ -3740,8 +4542,8 @@ def _query_structured_on_entities(
                     hl_ev = str(hl_topic.get("mechanism_evidence") or "product_confirmed")
                     facts_lines.append(f"- 心链系统区别（{hl_ev}）：{hl_note}")
             if sigil_fields:
-                level_plan = what_query.plan_levels(sigil_fields, levels, stripped_query)
-                max_axes = what_query.plan_max_axes(sigil_fields, level_plan.by_axis, stripped_query)
+                level_plan = what_query.plan_levels(sigil_fields, ent_levels, ent_stripped)
+                max_axes = what_query.plan_max_axes(sigil_fields, level_plan.by_axis, ent_stripped)
                 lookup = what_query.lookup_sigil(
                     conn,
                     entity_id=int(eid),
@@ -3749,7 +4551,7 @@ def _query_structured_on_entities(
                     levels_by_axis=level_plan.by_axis,
                     max_axes=max_axes,
                     effect_names=matched_eff_names,
-                    notes=note_input,
+                    notes=ent_note_input,
                 )
                 if _append_sigil_lookup_lines(
                     conn,
@@ -3761,7 +4563,7 @@ def _query_structured_on_entities(
                     cids=cids,
                 ):
                     has_conflict = True
-            if asks_art and cid is not None:
+            if ent_asks_art and cid is not None:
                 ac_rows = conn.execute(
                     "SELECT group_label, image_count, total_unique_images FROM art_catalog "
                     "WHERE entity_id=? AND content_id=? AND role='character_art' ORDER BY group_order",
@@ -3779,14 +4581,14 @@ def _query_structured_on_entities(
             continue
 
         # 1) TQ12 第 N 天赋（N 命 / 天赋 / 命座 / 星魂）
-        if talent_requested and ekind in ("traveler", "npc"):
-            if talent_ords is not None:
-                placeholders = ", ".join("?" * len(talent_ords))
+        if ent_talent_requested and ekind in ("traveler", "npc"):
+            if ent_talent_ords is not None:
+                placeholders = ", ".join("?" * len(ent_talent_ords))
                 rows = conn.execute(
                     "SELECT ordinal, value_text, extra_json, content_id FROM fact "
                     f"WHERE entity_id=? AND field_key='skill.talent' AND ordinal IN ({placeholders}) "
                     "ORDER BY ordinal",
-                    (eid, *talent_ords),
+                    (eid, *ent_talent_ords),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -3794,7 +4596,9 @@ def _query_structured_on_entities(
                     "WHERE entity_id=? AND field_key='skill.talent' ORDER BY ordinal",
                     (eid,),
                 ).fetchall()
+            found_ords: Set[int] = set()
             for r in rows:
+                found_ords.add(int(r["ordinal"]))
                 ex = json.loads(r["extra_json"]) if r["extra_json"] else {}
                 tname = ex.get("name") or ""
                 u = _url_for_cid(conn, r["content_id"])
@@ -3802,10 +4606,15 @@ def _query_structured_on_entities(
                 facts_lines.append(
                     f"- {cname} 第{r['ordinal']}天赋" + (f"「{tname}」" if tname else "") + f"：{r['value_text']}（{u}）"
                 )
-            if not rows:
+            missing_ords = (
+                [int(o) for o in ent_talent_ords if int(o) not in found_ords]
+                if ent_talent_ords is not None
+                else []
+            )
+            if not rows or missing_ords:
                 if cid:
                     urls.append(_url_for_cid(conn, cid))
-                if talent_ords is not None:
+                if ent_talent_ords is not None:
                     avail_rows = conn.execute(
                         "SELECT DISTINCT ordinal FROM fact "
                         "WHERE entity_id=? AND field_key='skill.talent' ORDER BY ordinal",
@@ -3813,9 +4622,11 @@ def _query_structured_on_entities(
                     ).fetchall()
                     avail_ords = [str(ar["ordinal"]) for ar in avail_rows]
                     if avail_ords:
-                        asked = "、".join(str(n) for n in talent_ords)
+                        missing_list = missing_ords if missing_ords else [int(o) for o in ent_talent_ords]
+                        asked = "、".join(str(n) for n in missing_list)
+                        missing_labels = "、".join(f"第{n}天赋" for n in missing_list)
                         notes.append(
-                            f"{cname} 没有第{asked}天赋（共收录 {len(avail_ords)} 个天赋：{', '.join(avail_ords)}）"
+                            f"{cname} 没有第{asked}天赋（{missing_labels}未收录；共收录 {len(avail_ords)} 个天赋：{', '.join(avail_ords)}）"
                         )
                     else:
                         notes.append(f"{cname} 暂未收录天赋/命座数据")
@@ -3823,7 +4634,7 @@ def _query_structured_on_entities(
                     notes.append(f"{cname} 暂未收录天赋/命座数据")
 
         # 2) TQ11 声优（CV）
-        if asks_cv and ekind in ("traveler", "npc"):
+        if ent_asks_cv and ekind in ("traveler", "npc"):
             cv_rows = conn.execute(
                 "SELECT field_key, value_text, content_id FROM fact "
                 "WHERE entity_id=? AND field_key IN ('cv.zh','cv.ja') ORDER BY field_key DESC",
@@ -3845,7 +4656,7 @@ def _query_structured_on_entities(
         # 3) TQ6/TQ7 & Q05/Q27 专武 / 卡池配套秘纹二跳：
         #    712509 pool_pair 只找配套关系，再按 sigil_cid 严格查 kind='sigil' 的 GameKee 秘纹，
         #    直接调用 C2 lookup_sigil；绝不在角色行查 sigil.*，绝不以同名魔物替代秘纹。
-        if asks_sigil_pair and cid is not None and ekind in ("traveler", "npc"):
+        if ent_asks_sigil_pair and cid is not None and ekind in ("traveler", "npc"):
             pairs = conn.execute(
                 "SELECT DISTINCT sigil_name, sigil_cid, raw_period, source_cid FROM pool_pair "
                 "WHERE character_cid=? ORDER BY pair_id",
@@ -3855,20 +4666,17 @@ def _query_structured_on_entities(
                 any_paired_sigil = True
                 if cid:
                     urls.append(_url_for_cid(conn, cid))
-                sigil_ctx_fields = (
-                    list(prepared.fields_by_kind.get("sigil", ()))
-                    if prepared is not None
-                    else list(fields)
-                )
+                sigil_ctx_fields = ent_sigil_ctx_fields
                 pair_sigil_fields = [
                     fk for fk in sigil_ctx_fields if fk.startswith("sigil.") or fk.startswith("stat.")
                 ]
-                if not pair_sigil_fields and not asks_panel:
+                if not pair_sigil_fields and not ent_asks_panel:
                     pair_sigil_fields = [
                         what_sigil_contract.FIELD_MAIN_EFFECT,
                         what_sigil_contract.FIELD_SECONDARY_EFFECT,
                         what_sigil_contract.FIELD_SUB_EFFECT,
                     ]
+                schema_ver = what_query.schema_version(conn)
                 for pr in pairs:
                     p_url = _url_for_cid(conn, pr["source_cid"])
                     urls.append(p_url)
@@ -3894,31 +4702,32 @@ def _query_structured_on_entities(
                         if int(pr["sigil_cid"]) not in cids:
                             cids.append(int(pr["sigil_cid"]))
                         target_sigil_fields = list(pair_sigil_fields)
-                        if asks_panel and not any(fk.startswith("stat.") for fk in target_sigil_fields):
+                        if ent_asks_panel and not any(fk.startswith("stat.") for fk in target_sigil_fields):
                             pfks = what_query.panel_fields_for_entity(conn, sig_eid, "sigil")
                             target_sigil_fields.extend(pfks or ["stat.attack"])
-                        pair_level_plan = what_query.plan_levels(target_sigil_fields, levels, stripped_query)
+                        pair_level_plan = what_query.plan_levels(target_sigil_fields, ent_levels, ent_stripped)
                         pair_max_axes = what_query.plan_max_axes(
-                            target_sigil_fields, pair_level_plan.by_axis, stripped_query
+                            target_sigil_fields, pair_level_plan.by_axis, ent_stripped
                         )
                         explicit_pair_request = bool(
-                            levels
+                            ent_levels
                             or pair_level_plan.by_axis
                             or pair_max_axes
-                            or note_input.spans
-                            or note_input.conflicts
-                            or asks_panel
+                            or ent_note_input.spans
+                            or ent_note_input.conflicts
+                            or ent_asks_panel
                             or any(fk.startswith(("sigil.", "stat.")) for fk in sigil_ctx_fields)
                         )
                         has_c1_leveled = conn.execute(
                             "SELECT 1 FROM fact WHERE entity_id=? AND qualifier LIKE 'effect:%' LIMIT 1",
                             (sig_eid,),
                         ).fetchone()
-                        if has_c1_leveled is not None or explicit_pair_request:
+                        # 新 v3 库禁用旧无档 helper，一律走 C2 lookup_sigil；仅正式 v2 旧库在无 C1 分档且未指定级别时兼容旧只读格式
+                        if schema_ver >= 3 or has_c1_leveled is not None or explicit_pair_request:
                             paired_eff_names, _ = what_query.match_sigil_effect_names(
                                 conn,
                                 sig_eid,
-                                stripped_query,
+                                ent_stripped,
                                 entity_name=str(sig_eid_row["canonical_name"] or pr["sigil_name"]),
                             )
                             sig_lookup = what_query.lookup_sigil(
@@ -3928,7 +4737,7 @@ def _query_structured_on_entities(
                                 levels_by_axis=pair_level_plan.by_axis,
                                 max_axes=pair_max_axes,
                                 effect_names=paired_eff_names,
-                                notes=note_input,
+                                notes=ent_note_input,
                             )
                             if _append_sigil_lookup_lines(
                                 conn,
@@ -3949,11 +4758,11 @@ def _query_structured_on_entities(
                                 facts_lines=facts_lines,
                                 notes=notes,
                             )
-            elif ekind == "traveler" or any(w in query for w in _PAIR_KEYWORDS):
+            elif ekind == "traveler" or any(w in ent_query for w in _PAIR_KEYWORDS):
                 notes.append(f"{cname} 在《角色卡池一览》（712509）中暂无配套UP秘纹记录")
 
         # 4) 立绘 / 图鉴入口（715262 等）
-        if asks_art and cid is not None and ekind in ("traveler", "npc", "monster"):
+        if ent_asks_art and cid is not None and ekind in ("traveler", "npc", "monster"):
             ac_rows = conn.execute(
                 "SELECT group_label, image_count, total_unique_images FROM art_catalog "
                 "WHERE entity_id=? AND content_id=? AND role='character_art' ORDER BY group_order",
@@ -3973,11 +4782,11 @@ def _query_structured_on_entities(
                 notes.append(f"{cname} 暂未收录立绘图鉴分组信息")
 
         # 5) 非秘纹实体被询问特效/效果（道具/共存配套秘纹/天赋除外）
-        if asks_effect and not ent_fields and ekind != "item":
+        if ent_asks_effect and not ent_fields and ekind != "item":
             if (
                 not any_paired_sigil
                 and not has_sigil_entity
-                and not talent_requested
+                and not ent_talent_requested
             ):
                 kind_lbl = _KIND_CN.get(ekind, ekind)
                 notes.append(f"{cname} 属于{kind_lbl}，不是秘纹；若询问的是秘纹或魔物信息请核对名称")
@@ -3985,9 +4794,9 @@ def _query_structured_on_entities(
         # 若询问旅人面板但未点名具体属性，展开其拥有的 stat.*
         if (
             ekind == "traveler"
-            and asks_panel
+            and ent_asks_panel
             and not any(fk.startswith("stat.") for fk in ent_fields)
-            and not (asks_sigil_pair and any(w in query for w in _PAIR_KEYWORDS))
+            and not (ent_asks_sigil_pair and any(w in ent_query for w in _PAIR_KEYWORDS))
         ):
             t_panel_fks = what_query.panel_fields_for_entity(conn, int(eid), "traveler")
             if t_panel_fks:
@@ -3998,15 +4807,20 @@ def _query_structured_on_entities(
                 notes.append(f"{cname} 暂未收录面板属性信息")
 
         # 若问了潜能并带潜能筛选/顺序词，确保 traveler.potential 在字段列表
-        if ekind == "traveler" and asks_potential and "traveler.potential" not in ent_fields:
+        if ekind == "traveler" and ent_asks_potential and "traveler.potential" not in ent_fields:
             ent_fields.append("traveler.potential")
 
         # 6) 明确字段 / 面板 / 潜能 / 道具字段查询
         level_plan = what_query.plan_levels(
-            ent_fields, levels, stripped_query
+            ent_fields, ent_levels, ent_stripped
         )
-        max_tier = any(word in query for word in ("满叠", "满级", "最高档", "最高级"))
-        note_levels = dict(note_input.levels)
+        max_tier = any(word in ent_query for word in ("满叠", "满级", "最高档", "最高级"))
+        note_levels = dict(ent_note_input.levels)
+        ent_prep_for_pot = (
+            _clause_to_prepared_query(ent_clauses[0], prepared)
+            if (use_clause_scope and len(ent_clauses) == 1 and prepared is not None)
+            else prepared
+        )
         for fk in ent_fields:
             if fk == "age":
                 notes.append("该板块未标注年龄字段；生日不能当年龄使用")
@@ -4018,7 +4832,7 @@ def _query_structured_on_entities(
                 if gift_handled_here:
                     continue
                 gift = what_query.answer_gift_question(
-                    conn, query, subject=cname, polarity="hate" if fk.endswith("hate") else "prefer"
+                    conn, ent_query, subject=cname, polarity="hate" if fk.endswith("hate") else "prefer"
                 )
                 if gift is None:
                     notes.append(f"{cname} 的礼物喜好没有可答的具体道具")
@@ -4059,10 +4873,14 @@ def _query_structured_on_entities(
                         urls.append(_url_for_cid(conn, cid))
                     continue
                 selected_pot, order_note, ord_failed = _select_entity_potentials(
-                    pot_rows, query=query, prep=prepared
+                    pot_rows, query=ent_query, prep=ent_prep_for_pot
                 )
                 if ord_failed:
-                    pot_ord_val = prepared.potential_ordinal if prepared is not None else _detect_potential_ordinal(query)
+                    pot_ord_val = (
+                        ent_prep_for_pot.potential_ordinal
+                        if ent_prep_for_pot is not None
+                        else _detect_potential_ordinal(ent_query)
+                    )
                     notes.append(
                         f"{cname} 第{pot_ord_val}个潜能无法按可靠图鉴顺序定位（来源未提供可靠排序或超出收录数量），"
                         "请提供具体的潜能名称（不按无序列表猜测）。"
@@ -4089,7 +4907,7 @@ def _query_structured_on_entities(
                     notes=notes,
                     potential_order_note=order_note,
                 )
-                if talent_requested:
+                if ent_talent_requested:
                     notes.append(
                         "潜能（流派/构筑强化词条）与天赋（玩家常称星魂/命座，通过重复抽取旅人获得心钥解锁）"
                         "属于两套独立系统，不是同一个东西。"

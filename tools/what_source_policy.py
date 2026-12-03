@@ -25,6 +25,7 @@ ALLOWED_SOURCE_MODES: FrozenSet[str] = frozenset({SOURCE_MODE_DUAL, SOURCE_MODE_
 SOURCE_GAMEKEE: str = "gamekee"
 SOURCE_XTLRWIKI: str = "xtlrwiki"
 ALLOWED_SOURCES: FrozenSet[str] = frozenset({SOURCE_GAMEKEE, SOURCE_XTLRWIKI})
+PUBLISHABLE_ARTICLE_AVAILABILITIES: FrozenSet[str] = frozenset({"ok", "media_only"})
 
 WIKI_CONTENT_ID_BASE: int = 9_000_000_000
 WIKI_CONTENT_ID_NS_SPAN: int = 10_000_000
@@ -450,9 +451,9 @@ def validate_wiki_snapshot(load: Any) -> List[WikiIssue]:
 
 def _check_sqlite_and_fts(conn: sqlite3.Connection) -> None:
     try:
-        integrity_rows = conn.execute("PRAGMA quick_check").fetchall()
+        integrity_rows = conn.execute("PRAGMA integrity_check").fetchall()
     except sqlite3.Error as exc:
-        raise SourcePolicyError(ERR_STAGING_INTEGRITY_FAILED, f"PRAGMA quick_check failed: {exc}") from exc
+        raise SourcePolicyError(ERR_STAGING_INTEGRITY_FAILED, f"PRAGMA integrity_check failed: {exc}") from exc
     if len(integrity_rows) != 1 or integrity_rows[0][0] != "ok":
         raise SourcePolicyError(
             ERR_STAGING_INTEGRITY_FAILED,
@@ -471,17 +472,6 @@ def _check_sqlite_and_fts(conn: sqlite3.Connection) -> None:
         )
 
     try:
-        missing_chunk = conn.execute(
-            "SELECT chunk_id FROM chunk EXCEPT SELECT rowid FROM chunk_fts LIMIT 5"
-        ).fetchall()
-        extra_chunk = conn.execute(
-            "SELECT rowid FROM chunk_fts EXCEPT SELECT chunk_id FROM chunk LIMIT 5"
-        ).fetchall()
-        if missing_chunk or extra_chunk:
-            raise SourcePolicyError(
-                ERR_STAGING_INTEGRITY_FAILED,
-                f"chunk_fts out of sync with chunk (missing={[r[0] for r in missing_chunk]}, extra={[r[0] for r in extra_chunk]})",
-            )
         missing_rag = conn.execute(
             "SELECT chunk_id FROM rag_chunk EXCEPT SELECT chunk_id FROM rag_fts LIMIT 5"
         ).fetchall()
@@ -493,8 +483,37 @@ def _check_sqlite_and_fts(conn: sqlite3.Connection) -> None:
                 ERR_STAGING_INTEGRITY_FAILED,
                 f"rag_fts out of sync with rag_chunk (missing={[r[0] for r in missing_rag]}, extra={[r[0] for r in extra_rag]})",
             )
-        conn.execute("SELECT count(*) FROM chunk_fts WHERE chunk_fts MATCH 'a'").fetchone()
-        conn.execute("SELECT count(*) FROM rag_fts WHERE rag_fts MATCH 'a'").fetchone()
+        dup_rag = conn.execute(
+            "SELECT chunk_id FROM rag_fts GROUP BY chunk_id HAVING COUNT(*) > 1 LIMIT 5"
+        ).fetchall()
+        if dup_rag:
+            raise SourcePolicyError(
+                ERR_STAGING_INTEGRITY_FAILED,
+                f"rag_fts has duplicate chunk_id entries: {[r[0] for r in dup_rag]}",
+            )
+        mismatch_rag = conn.execute(
+            """
+            SELECT rc.chunk_id
+            FROM rag_chunk rc
+            JOIN rag_fts rf ON rf.chunk_id = rc.chunk_id
+            WHERE COALESCE(rf.body_seg, '') != COALESCE(rc.seg_tokens, '')
+            LIMIT 5
+            """
+        ).fetchall()
+        if mismatch_rag:
+            raise SourcePolicyError(
+                ERR_STAGING_INTEGRITY_FAILED,
+                f"rag_fts body_seg content mismatch with rag_chunk.seg_tokens: chunk_ids={[r[0] for r in mismatch_rag]}",
+            )
+        # rank=1 checks the external content table as well as the token index.
+        for tbl in ("chunk_fts", "rag_fts"):
+            try:
+                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('integrity-check', 1)")
+            except sqlite3.Error as exc:
+                raise SourcePolicyError(
+                    ERR_STAGING_INTEGRITY_FAILED,
+                    f"{tbl} full integrity-check failed (a writable staging connection is required): {exc}",
+                ) from exc
     except sqlite3.Error as exc:
         raise SourcePolicyError(ERR_STAGING_INTEGRITY_FAILED, f"FTS integrity check failed: {exc}") from exc
 
@@ -569,6 +588,42 @@ def _check_article_and_entity(conn: sqlite3.Connection, *, source_mode: str) -> 
         raise SourcePolicyError(
             ERR_STAGING_INTEGRITY_FAILED,
             f"article contains unknown source: {tuple(bad_sources[0])}",
+        )
+
+    avail_placeholders = ", ".join("?" for _ in PUBLISHABLE_ARTICLE_AVAILABILITIES)
+    bad_avail = conn.execute(
+        f"""
+        SELECT content_id, source, availability, title, notes_json
+        FROM article
+        WHERE availability NOT IN ({avail_placeholders})
+        LIMIT 5
+        """,
+        tuple(sorted(PUBLISHABLE_ARTICLE_AVAILABILITIES)),
+    ).fetchall()
+    if bad_avail:
+        cid_val, src_val, avail_val, title_val, notes_raw = (
+            bad_avail[0][0],
+            bad_avail[0][1],
+            bad_avail[0][2],
+            bad_avail[0][3],
+            bad_avail[0][4],
+        )
+        note_detail = ""
+        if notes_raw:
+            try:
+                parsed_notes = json.loads(notes_raw)
+                if isinstance(parsed_notes, list) and parsed_notes and isinstance(parsed_notes[0], dict):
+                    first_note = parsed_notes[0]
+                    note_detail = (
+                        f" note=({first_note.get('code') or ''}"
+                        f"@{first_note.get('path') or '/'}: {first_note.get('detail') or ''})"
+                    )
+            except (TypeError, json.JSONDecodeError):
+                pass
+        raise SourcePolicyError(
+            ERR_STAGING_INTEGRITY_FAILED,
+            f"article contains non-publishable availability: cid={cid_val} source={src_val!r} "
+            f"availability={avail_val!r} title={title_val!r}{note_detail}",
         )
 
     if source_mode == SOURCE_MODE_GAMEKEE_ONLY:
@@ -950,7 +1005,7 @@ def _check_rag_and_chunks(conn: sqlite3.Connection, *, source_mode: str) -> None
 
 
 def validate_staging(conn: sqlite3.Connection, *, source_mode: str) -> None:
-    """校验 staging SQLite 库的策略标识、完整性、外键、FTS 与无跨源/秘纹污染。"""
+    """用可写 staging 连接校验策略、完整性、外键、FTS 与无跨源/秘纹污染。"""
     if source_mode not in ALLOWED_SOURCE_MODES:
         raise SourcePolicyError(
             ERR_SOURCE_POLICY_MISMATCH,

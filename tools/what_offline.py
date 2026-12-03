@@ -152,6 +152,8 @@ def parse_snapshot(
     articles: List[Any] = []
     missing: List[Dict[str, Any]] = []
     id_mismatch: List[Dict[str, Any]] = []
+    bad_articles: List[Dict[str, Any]] = []
+    allowed_statuses = what_source_policy.PUBLISHABLE_ARTICLE_AVAILABILITIES
     for cid in dict.fromkeys(targets):
         path = detail_dir / f"{cid}.json"
         if not path.exists():
@@ -171,12 +173,31 @@ def parse_snapshot(
                 {"expected": cid, "actual": art.content_id, "file": str(path.name)}
             )
             continue
+        if art.status not in allowed_statuses:
+            bad_articles.append(
+                {
+                    "content_id": cid,
+                    "title": art.title,
+                    "status": art.status,
+                    "tree_path": art.tree_path,
+                    "notes": [
+                        {
+                            "code": n.code,
+                            "path": n.source_path,
+                            "detail": n.detail,
+                        }
+                        for n in (art.notes or ())
+                    ],
+                }
+            )
         articles.append(art)
 
     if missing:
         manifest_errors.append({"code": "detail_files_missing", "items": missing})
     if id_mismatch:
         manifest_errors.append({"code": "content_id_mismatch", "items": id_mismatch})
+    if bad_articles:
+        manifest_errors.append({"code": "bad_article_status", "items": bad_articles})
 
     entries: List[Dict[str, Any]] = []
     for idx, row in enumerate(meta["tree_rows"]):
@@ -208,9 +229,10 @@ def parse_snapshot(
         "missing_detail_files": missing,
         "duplicate_ids": sorted(set(duplicates)),
         "id_mismatch": id_mismatch,
+        "bad_articles": bad_articles,
         "extra_detail_files": extras,
         "manifest_errors": manifest_errors,
-        "blocking": bool(missing or id_mismatch or duplicates),
+        "blocking": bool(missing or id_mismatch or duplicates or bad_articles),
     }
     return articles, entries, report
 
@@ -601,20 +623,6 @@ def _verify_staging_db(path: Path, *, source_mode: Optional[str] = None) -> Opti
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     try:
-        for tbl in ("chunk_fts", "rag_fts"):
-            try:
-                conn.execute(f"INSERT INTO {tbl}({tbl}) VALUES('integrity-check')")
-            except sqlite3.Error as exc:
-                return f"{tbl} integrity-check 失败: {exc}"
-
-        integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
-        if integrity != ["ok"]:
-            return f"integrity_check: {integrity[:3]}"
-
-        foreign = conn.execute("PRAGMA foreign_key_check").fetchall()
-        if foreign:
-            return f"外键问题 {len(foreign)} 行"
-
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version != what_db.SCHEMA_VERSION:
             return f"user_version {version} != {what_db.SCHEMA_VERSION}"

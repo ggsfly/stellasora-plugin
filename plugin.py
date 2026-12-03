@@ -2371,15 +2371,11 @@ class StellaSoraPlugin(MaiBotPlugin):
             if prep is None:
                 return early
 
-            old_ready = (
-                prep.previous_pointer is not None
-                if hasattr(prep, "previous_pointer")
-                else prep.result.old_generation_ready
-            )
+            old_ready = prep.previous_pointer is not None
             prev_last_ver = (
-                (prep.previous_pointer or {}).get("last_verified")
-                if hasattr(prep, "previous_pointer")
-                else prep.result.previous_last_verified
+                prep.previous_pointer.get("last_verified")
+                if prep.previous_pointer is not None
+                else None
             )
             if stop_event.is_set():
                 # 阶段 A 已产出 staging，但取消已置位：不进入 Stage B（不消耗 embedding）
@@ -2412,16 +2408,6 @@ class StellaSoraPlugin(MaiBotPlugin):
                             old_generation_ready=old_ready,
                             previous_last_verified=prev_last_ver,
                         )
-                    if hasattr(prep.result, "source_policy"):
-                        return what_library.RefreshResult(
-                            status=what_library.STATUS_FAILED,
-                            stage="embed",
-                            error=vec_out.degraded_reason or vec_out.failure_code,
-                            error_code=vec_out.failure_code,
-                            old_generation_ready=old_ready,
-                            previous_last_verified=prev_last_ver,
-                            source_policy=prep.result.source_policy,
-                        )
                     return what_library.RefreshResult(
                         status=what_library.STATUS_FAILED,
                         stage="embed",
@@ -2429,6 +2415,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                         error_code=vec_out.failure_code,
                         old_generation_ready=old_ready,
                         previous_last_verified=prev_last_ver,
+                        source_policy=prep.result.source_policy,
                     )
                 fp_dict = vec_out.fingerprint.as_dict() if vec_out.fingerprint else {}
                 commit_kwargs: Dict[str, Any] = {
@@ -2467,15 +2454,26 @@ class StellaSoraPlugin(MaiBotPlugin):
             stop_event.set()
             raise
         finally:
+            logged_active_exc = False
             if active_fut is not None and not active_fut.done():
                 stop_event.set()
                 while not active_fut.done():
                     try:
                         await asyncio.shield(active_fut)
-                    except asyncio.CancelledError:
-                        pass
+                    except BaseException as exc:
+                        if isinstance(exc, asyncio.CancelledError) and not active_fut.done():
+                            continue
+                        logged_active_exc = True
+                        self.ctx.logger.error(
+                            "资料同步工作线程收尾异常: %s: %s", type(exc).__name__, exc
+                        )
+                        break
             if active_fut is not None and active_fut.done() and not active_fut.cancelled():
-                _ = active_fut.exception()
+                worker_exc = active_fut.exception()
+                if worker_exc is not None and not logged_active_exc:
+                    self.ctx.logger.error(
+                        "资料同步工作线程失败: %s: %s", type(worker_exc).__name__, worker_exc
+                    )
             if (
                 not acquired
                 and acquire_fut is not None
@@ -3388,7 +3386,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 fresh_str = f"新鲜（约 {age_h:.1f}h）"
             else:
                 fresh_str = "时效未知"
-            source_policy = gen.source_policy if hasattr(gen, "source_policy") else None
+            source_policy = gen.source_policy
             policy_part = (
                 f"，策略={source_policy or '未知'}"
                 if (source_policy or gen.schema_version >= 3)
