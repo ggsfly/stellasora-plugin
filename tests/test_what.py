@@ -36,17 +36,18 @@ test_wiki_integration.py：统一 fixture、共享合成记录与 v2 DDL，保�
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from unittest import mock
 import asyncio
 import copy
 import email.utils
 import hashlib
+import inspect
 import json
 import math
-import inspect
 import sqlite3
 import statistics
 import subprocess
@@ -82,6 +83,10 @@ BASE_TIME = datetime(2026, 11, 26, 3, 0, 0, tzinfo=timezone.utc)
 SNAPSHOT = ROOT / ".zcode" / "what-research" / "20261125-full"
 
 _SNAPSHOT_PARSE_CACHE: Optional[Tuple[List[Any], List[Any], Dict[str, Any]]] = None
+
+
+def _load_test_connections() -> Dict[str, Any]:
+    return what_cards.load_connections(ROOT / "assets" / "what_connections.json")
 
 
 # ---------------------------------------------------------------- 内容 fixture
@@ -1202,67 +1207,25 @@ def _wiki_db_traveler_doc(
     dating: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """42 名旅人共有键 + 1/90 两档面板 + 可选礼物。"""
-    return {
-        "id": game_id,
-        "name": name,
-        "star": "5",
-        "element": "水",
-        "elementId": "1",
-        "faction": ["自由旅人"],
-        "position": ["先锋"],
-        "distance": "近战",
-        "archive": {
-            "name": name,
-            "skill": "衣物缝纫",
-            "reason": "孩子们需要我的照顾。",
-            "salary": "委托就先不接啦",
-            "weapon": "柴刀与晾衣杆",
-            "address": "米拉什小镇-雏菊孤儿院",
-            "birthday": "3月21日",
-            "experience": "██",
-            "affiliation": "自由旅人",
-        },
-        "talents": [
-            {
-                "icon": "",
-                "name": "特殊清扫工具",
-                "background": "1",
-                "description": "艾蕾技能暴击率提升<color=#0abec5>15%</color>。",
-            }
-        ],
-        "abilities": [
-            {
-                "name": "家务用重斩",
-                "icons": [],
-                "effect": "普",
-                "levels": [
-                    {"level": 1, "description": "三段：攻击力<color=#fb8037>6.8%x2</color>水系普攻伤害"},
-                    {"level": 2, "description": "三段：攻击力<color=#fb8037>7.8%x2</color>水系普攻伤害"},
-                ],
-            }
-        ],
-        "potentials": [
-            {
-                "tag": "核心潜能",
-                "name": "快速清扫",
-                "Build": "艾蕾主控流派1",
-                "icons": [],
-                "effect": "主控",
-                "levels": [{"level": 1, "description": "固定描述，不分级。"}],
-                "cornericon": "",
-                "image_name": "",
-            }
-        ],
-        "advanceMaterials": [],
-        "skillUpgradeMaterials": [],
-        "gifts": gifts if gifts is not None else {"hate": [], "prefer": []},
-        "dating": dating if dating is not None else [],
-        "levelMap": {
-            "1": {"Hp": hp_level1, "Atk": "100", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
-            "90": {"Hp": hp_level90, "Atk": "999", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
-        },
-        "customAttrs": {},
-    }
+    doc = _wiki_parse_traveler_doc(id=game_id, name=name, levelMap={
+        "1": _traveler_stats(hp_level1, "100", "190"),
+        "90": _traveler_stats(hp_level90, "999", "190"),
+    })
+    doc["archive"].update(name=name, skill="衣物缝纫")
+    doc["abilities"][0]["icons"] = []
+    if gifts is not None:
+        doc["gifts"] = gifts
+    if dating is not None:
+        doc["dating"] = dating
+    return doc
+
+
+def _traveler_stats(hp: Any, atk: Any, defense: Any) -> Dict[str, Any]:
+    return {"Hp": hp, "Atk": atk, "Def": defense, "CritRate": "5%", "CritPower": "150%"}
+
+
+def _level_descriptions(levels: Sequence[Tuple[Any, str]]) -> List[Dict[str, Any]]:
+    return [{"level": level, "description": text} for level, text in levels]
 
 
 def _wiki_db_item_doc(
@@ -1272,49 +1235,19 @@ def _wiki_db_item_doc(
     desc: str = "用于赠礼，可提升旅人2000点默契。",
     literary: str = "",
     rarity: int = 1,
+    icon: Optional[str] = None,
 ) -> Dict[str, Any]:
     return {
-        "id": game_id,
-        "name": name,
-        "desc": desc,
-        "icon": f"https://example.invalid/Icon/Item/item_{game_id}.png",
-        "rarity": rarity,
-        "literary": literary,
+        "id": game_id, "name": name, "desc": desc,
+        "icon": f"https://example.invalid/Icon/Item/item_{game_id}.png" if icon is None else icon,
+        "rarity": rarity, "literary": literary,
     }
 
 
 def _wiki_db_sigil_doc(*, game_id: str = "212008", name: str = "泡沫") -> Dict[str, Any]:
-    return {
-        "id": game_id,
-        "name": name,
-        "note": ["水之音"],
-        "star": "3",
-        "tags": ["801"],
-        "avatar": "avatar.png",
-        "noteId": ["90018"],
-        "poster": "poster.png",
-        "element": "水",
-        "levelMap": {
-            "1": {"sub_attname": "生命", "main_attname": "攻击力", "sub_attvalue": "50", "main_attvalue": "5"}
-        },
-        "position": ["元素"],
-        "elementId": "1",
-        "subEffects": [
-            {"id": "90018", "icon": "note.png", "name": "水之音", "level": "8", "description": "每个提升0.3%水系伤害"}
-        ],
-        "mainEffects": [
-            {
-                "name": "涌水泡沫",
-                "icons": [],
-                "levels": [
-                    {"level": str(level), "description": f"全队水系伤害提升<color=#ec6d21>{step}%</color>。"}
-                    for level, step in ((1, "6"), (2, "12"))
-                ],
-            }
-        ],
-        "secondaryEffects": [],
-        "customAttrs": {},
-    }
+    return _wiki_query_sigil_doc(game_id=game_id, name=name, panel_levels=(1,), main_levels=[
+        (str(level), f"全队水系伤害提升<color=#ec6d21>{step}%</color>。") for level, step in ((1, "6"), (2, "12"))
+    ])
 
 
 def _parse_wiki_db_page(doc: Dict[str, Any], *, namespace: int, pageid: int, title: str, revid: int = 7) -> Any:
@@ -1358,68 +1291,23 @@ def _wiki_query_traveler_doc(
 ) -> Dict[str, Any]:
     """42 名旅人共有键 + 可指定档位覆盖的面板/能力/潜能。"""
     level_map = {
-        str(level): {
-            "Hp": hp_level90 if level == 90 else "100",
-            "Atk": attack_level90 if level == 90 else "10",
-            "Def": "190",
-            "CritRate": "5%",
-            "CritPower": "150%",
-        }
+        str(level): _traveler_stats(hp_level90 if level == 90 else "100", attack_level90 if level == 90 else "10", "190")
         for level in panel_levels
     }
-    return {
-        "id": game_id,
-        "name": name,
-        "star": "5",
-        "element": "水",
-        "elementId": "1",
-        "faction": ["自由旅人"],
-        "position": ["先锋"],
-        "distance": "近战",
-        "archive": {
-            "name": name,
-            "skill": "衣物缝纫",
-            "reason": "孩子们需要我的照顾。",
-            "salary": "委托就先不接啦",
-            "weapon": "柴刀与晾衣杆",
-            "address": "米拉什小镇-雏菊孤儿院",
-            "birthday": "3月21日",
-            "experience": "██",
-            "affiliation": "自由旅人",
-        },
-        "talents": talents
-        if talents is not None
-        else [
-            {
-                "icon": "",
-                "name": "特殊清扫工具",
-                "background": "1",
-                "description": "艾蕾技能暴击率提升15%。",
-            }
-        ],
-        "abilities": [
-            {
-                "name": "家务用重斩",
-                "icons": [],
-                "effect": "普",
-                "levels": [
-                    {"level": level, "description": description}
-                    for level, description in (
-                        ability_levels
-                        or (
-                            (1, "三段：攻击力6.8%x2水系普攻伤害"),
-                            (10, "三段：攻击力11.9%x2水系普攻伤害"),
-                        )
-                    )
-                ],
-            }
-        ],
-        "potentials": potentials if potentials is not None else [],
-        "gifts": gifts if gifts is not None else {"hate": [], "prefer": []},
-        "dating": [],
-        "levelMap": level_map,
-        "customAttrs": {},
-    }
+    doc = _wiki_db_traveler_doc(game_id=game_id, name=name, gifts=gifts)
+    doc["levelMap"] = level_map
+    doc["potentials"] = [] if potentials is None else potentials
+    if talents is None:
+        doc["talents"][0]["description"] = "艾蕾技能暴击率提升15%。"
+    else:
+        doc["talents"] = talents
+    levels = ability_levels if ability_levels else (
+        (1, "三段：攻击力6.8%x2水系普攻伤害"), (10, "三段：攻击力11.9%x2水系普攻伤害"),
+    )
+    doc["abilities"][0]["levels"] = _level_descriptions(levels)
+    for key in ("advanceMaterials", "skillUpgradeMaterials"):
+        del doc[key]
+    return doc
 
 
 def _wiki_query_potential_doc(
@@ -1446,7 +1334,7 @@ def _wiki_query_sigil_doc(
     *,
     game_id: str = "212008",
     name: str = "泡沫",
-    main_levels: Sequence[Tuple[int, str]] = ((1, "全队水系伤害提升6%。"), (6, "全队水系伤害提升12%。")),
+    main_levels: Sequence[Tuple[Union[int, str], str]] = ((1, "全队水系伤害提升6%。"), (6, "全队水系伤害提升12%。")),
     secondary: Optional[List[Dict[str, Any]]] = None,
     sub_effects: Optional[List[Dict[str, Any]]] = None,
     panel_levels: Sequence[int] = (1, 90),
@@ -1497,17 +1385,6 @@ def _wiki_query_sigil_doc(
     }
 
 
-def _wiki_query_item_doc(*, game_id: str, name: str, desc: str = "用于赠礼，可提升旅人2000点默契。") -> Dict[str, Any]:
-    return {
-        "id": game_id,
-        "name": name,
-        "desc": desc,
-        "icon": f"https://example.invalid/Icon/Item/item_{game_id}.png",
-        "rarity": 1,
-        "literary": "",
-    }
-
-
 def _parse_wiki_query_page(doc: Dict[str, Any], *, namespace: int, pageid: int, title: str, revid: int = 700):
     return what_parse.parse_wiki_page(
         doc, namespace=namespace, pageid=pageid, title=title, revid=revid
@@ -1545,7 +1422,7 @@ def _wiki_query_gift_items(names: Sequence[str], *, pageid_base: int) -> Tuple[L
     """道具页 + 礼物关系项（`name` 是类别，故意用一个和道具名不同的类别词）。"""
     item_pages = [
         _parse_wiki_query_page(
-            _wiki_query_item_doc(game_id=GIFTS[name], name=name),
+            _wiki_db_item_doc(game_id=GIFTS[name], name=name),
             namespace=what_parse.WIKI_NS_ITEM,
             pageid=pageid_base + index,
             title=f"道具详情:{name}",
@@ -1557,6 +1434,34 @@ def _wiki_query_gift_items(names: Sequence[str], *, pageid_base: int) -> Tuple[L
         for name in names
     ]
     return item_pages, relations
+
+
+def _plain_sigil_effects(
+    *,
+    main: Tuple[str, str, str, Sequence[Tuple[int, str]]],
+    secondary: Tuple[str, str, str, Sequence[Tuple[int, str, Sequence[Tuple[str, str]]]]],
+    sub: Tuple[str, str, str, Sequence[Tuple[int, str]]],
+    condition_label: str = "激活条件：",
+) -> List[Dict[str, Any]]:
+    """上游没有富文本标记的另一种合法秘纹排版。"""
+    def entry(name: str, key: str, summary: str, lines: Sequence[str]) -> Dict[str, Any]:
+        return {"key": key, "name": simple_editor(name), "desc": simple_editor(summary), "moreInfo": _publish_editor(lines)}
+
+    main_name, main_key, main_desc, main_tiers = main
+    sec_name, sec_key, sec_desc, sec_tiers = secondary
+    sub_name, sub_key, sub_desc, sub_tiers = sub
+    return [
+        _skill_block("主位效果", [
+            entry(main_name, main_key, main_desc, [line for lv, desc in main_tiers for line in (f"Lv{lv}", desc)]),
+            entry(sec_name, sec_key, sec_desc, [
+                line for lv, desc, conditions in sec_tiers
+                for line in (f"Lv{lv}", desc, condition_label, *(name + expr for name, expr in conditions))
+            ]),
+        ]),
+        _skill_block("辅位效果", [
+            entry(sub_name, sub_key, sub_desc, [line for lv, desc in sub_tiers for line in (f"Lv{lv}", desc)]),
+        ]),
+    ]
 
 
 def _wiki_query_gamekee_sigil_article(
@@ -1572,109 +1477,16 @@ def _wiki_query_gamekee_sigil_article(
     sub_key: str,
     sub_levels: Sequence[Tuple[int, str]],
     panel_levels: Sequence[Tuple[int, str, str]] = ((1, "5", "50"), (90, "500", "5000")),
-) -> Any:
-    """构造 GameKee 秘纹 C1 分档测试夹具（秘纹只来自 GameKee，不入 xtlrwiki ns3002）。"""
-
-    def _ed(lines: Sequence[str]) -> Dict[str, Any]:
-        return {"type": "simpleEditor", "data": [{"type": "paragraph", "children": [{"text": ln}]} for ln in lines]}
-
-    main_lines: List[str] = []
-    for lv, desc in main_levels:
-        main_lines.extend([f"Lv{lv}", desc])
-    sec_lines: List[str] = []
-    for lv, desc, conds in sec_levels:
-        sec_lines.extend([f"Lv{lv}", desc, "激活条件："])
-        for note_name, cond_expr in conds:
-            sec_lines.append(f"{note_name}{cond_expr}")
-    sub_lines: List[str] = []
-    for lv, desc in sub_levels:
-        sub_lines.extend([f"Lv{lv}", desc])
-
-    blocks = [
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "fight-info",
-                    "data": {
-                        "title": "属性",
-                        "levelList": [
-                            {
-                                "level": lv,
-                                "levelInfoList": [
-                                    {"title": _ed(["攻击"]), "content": _ed([atk])},
-                                    {"title": _ed(["生命"]), "content": _ed([hp])},
-                                ],
-                            }
-                            for lv, atk, hp in panel_levels
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "skill-info",
-                    "data": {
-                        "title": "主位效果",
-                        "isShowTabs": False,
-                        "tabs": [],
-                        "skillList": [
-                            {
-                                "key": f"eff_{cid}_main",
-                                "name": _ed([main_name]),
-                                "desc": _ed([main_levels[0][1]]),
-                                "moreInfo": _ed(main_lines),
-                            },
-                            {
-                                "key": sec_key,
-                                "name": _ed([sec_name]),
-                                "desc": _ed([sec_levels[0][1]]),
-                                "moreInfo": _ed(sec_lines),
-                            },
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "skill-info",
-                    "data": {
-                        "title": "辅位效果",
-                        "isShowTabs": False,
-                        "tabs": [],
-                        "skillList": [
-                            {
-                                "key": sub_key,
-                                "name": _ed([sub_name]),
-                                "desc": _ed([sub_levels[0][1]]),
-                                "moreInfo": _ed(sub_lines),
-                            }
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-    ]
-    payload = {
-        "id": cid,
-        "content_id": cid,
-        "type": 4,
-        "title": name,
-        "image_num": 0,
-        "word_count": 200,
-        "updated_at": 1795000000,
-        "content_json": json.dumps(blocks, ensure_ascii=False),
-    }
-    return what_parse.parse_detail(payload, tree_path=f"/秘纹图鉴/{name}")
+) -> what_parse.ParsedArticle:
+    """GameKee C1 分档夹具（秘纹不入 xtlrwiki ns3002）。"""
+    return _sigil_article(cid, name, [
+        _panel_block([(lv, [("攻击", atk), ("生命", hp)]) for lv, atk, hp in panel_levels]),
+        *_plain_sigil_effects(
+            main=(main_name, f"eff_{cid}_main", main_levels[0][1], main_levels),
+            secondary=(sec_name, sec_key, sec_levels[0][1], sec_levels),
+            sub=(sub_name, sub_key, sub_levels[0][1], sub_levels),
+        ),
+    ], section="/秘纹图鉴")
 
 
 def _wiki_query_build_library(tmp_path: Path, *, name: str = "p4.sqlite3") -> Tuple[Path, Any]:
@@ -1890,19 +1702,15 @@ _WIKI_INTEGRATION_BASE_TIME = datetime(2026, 12, 3, 3, 0, 0, tzinfo=timezone.utc
 
 
 
-_WIKI_INTEGRATION_TRAVELER_NODES = [
-    profile_block([("生日", "3月5日"), ("所属", "地理协会")]),
-    fight_info([(1, 100, 700), ("90", 7484, 51179)]),
-]
+_WIKI_INTEGRATION_TRAVELER_NODES = TRAVELER_NODES
 _WIKI_INTEGRATION_SIGIL_NODES = [rich_paragraph({"text": "泡沫正文：全队水系伤害提升6%。"})]
 
-class _WikiIntegrationGameKee:
+class _WikiIntegrationGameKee(Game):
     """注入式传输层：只回四类必需响应，并记录每次调用（用于断言零网络/请求次数）。"""
 
     def __init__(self) -> None:
-        self.articles: Dict[int, Dict[str, Any]] = {}
+        super().__init__()
         self.calls: List[str] = []
-        self.page_size = 100
 
     def add(
         self,
@@ -1914,72 +1722,13 @@ class _WikiIntegrationGameKee:
         updated_at: int = 1795000000,
         nodes: Optional[List[Any]] = None,
     ) -> None:
-        self.articles[cid] = {
-            "cid": cid,
-            "name": name,
-            "section": section,
-            "type": type_,
-            "updated_at": updated_at,
-            "nodes": nodes if nodes is not None else [rich_paragraph({"text": f"{name}正文"})],
-        }
-
-    def tree_payload(self) -> Dict[str, Any]:
-        groups: Dict[str, List[Tuple[int, str]]] = {}
-        for cid, art in self.articles.items():
-            if art["section"] is None:
-                continue
-            groups.setdefault(art["section"], []).append((cid, art["name"]))
-        data = []
-        for index, (section, items) in enumerate(groups.items()):
-            node_id = 2000 + index
-            data.append(
-                {
-                    "id": node_id,
-                    "name": section,
-                    "type": 1,
-                    "child": [
-                        {
-                            "id": 3000 + offset,
-                            "name": name,
-                            "pid": node_id,
-                            "content_id": cid,
-                            "type": 1,
-                            "child": None,
-                        }
-                        for offset, (cid, name) in enumerate(items)
-                    ],
-                }
-            )
-        return {"code": 0, "msg": "成功", "data": data}
+        super().add(cid, name, section=section, type=type_, updated_at=updated_at, nodes=nodes)
 
     def list_payload(self) -> Dict[str, Any]:
-        rows = [
-            {
-                "id": cid,
-                "type": art["type"],
-                "title": art["name"],
-                "updated_at": art["updated_at"],
-                "entry_id": 9000 + cid,
-                "summary": "",
-                "image_num": 0,
-                "word_count": 10,
-            }
-            for cid, art in self.articles.items()
-        ]
-        rows.sort(key=lambda row: row["id"])
-        return {
-            "code": 0,
-            "msg": "",
-            "data": rows,
-            "meta": {
-                "pagination": {
-                    "page_no": 1,
-                    "limit": self.page_size,
-                    "page_total": 1,
-                    "total": len(rows),
-                }
-            },
-        }
+        rows = self.list_rows()
+        return {"code": 0, "msg": "", "data": rows, "meta": {"pagination": {
+            "page_no": 1, "limit": self.page_size, "page_total": 1, "total": len(rows),
+        }}}
 
     def index_v2_payload(self) -> Dict[str, Any]:
         return {
@@ -1992,27 +1741,6 @@ class _WikiIntegrationGameKee:
                 },
                 {"module": {"id": 16575, "type": 6, "name": "公告"}, "list": {"132": []}},
             ],
-        }
-
-    def detail_payload(self, cid: int) -> Optional[Dict[str, Any]]:
-        art = self.articles.get(cid)
-        if art is None:
-            return None
-        return {
-            "code": 0,
-            "msg": "成功",
-            "data": {
-                "id": cid,
-                "content_id": cid,
-                "type": art["type"],
-                "title": art["name"],
-                "summary": "",
-                "entry_id": 9000 + cid,
-                "image_num": 0,
-                "word_count": 10,
-                "updated_at": art["updated_at"],
-                "content_json": json.dumps(art["nodes"], ensure_ascii=False),
-            },
         }
 
     def fetch(self, url: str, *, max_bytes: int, timeout: float) -> Any:
@@ -2060,91 +1788,89 @@ class _WikiIntegrationClock:
 
 
 def _wiki_integration_traveler_doc(*, game_id: str = "139", name: str = "艾蕾") -> Dict[str, Any]:
-    return {
-        "id": game_id,
-        "name": name,
-        "star": "5",
-        "element": "水",
-        "faction": ["自由旅人"],
-        "position": ["先锋"],
-        "distance": "近战",
-        "archive": {
-            "name": name,
-            "skill": "衣物缝纫",
-            "birthday": "3月21日",
-            "affiliation": "自由旅人",
-        },
-        "talents": [{"name": "特殊清扫工具", "description": "暴击率提升15%。"}],
-        "abilities": [
-            {
-                "name": "家务用重斩",
-                "effect": "普",
-                "levels": [{"level": 1, "description": "三段：攻击力6.8%x2水系普攻伤害"}],
-            }
-        ],
-        "potentials": [
-            {
-                "tag": "核心潜能",
-                "name": "快速清扫",
-                "Build": "艾蕾主控流派1",
-                "effect": "主控",
-                "levels": [{"level": 1, "description": "固定描述，不分级。"}],
-            }
-        ],
-        "gifts": {"hate": [], "prefer": []},
-        "dating": [],
-        "levelMap": {
-            "1": {"Hp": "100", "Atk": "100", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
-            "90": {"Hp": "7484", "Atk": "999", "Def": "190", "CritRate": "5%", "CritPower": "150%"},
-        },
-        "customAttrs": {},
-    }
+    doc = _wiki_query_traveler_doc(game_id=game_id, name=name)
+    del doc["elementId"]
+    doc["archive"] = {key: doc["archive"][key] for key in ("name", "skill", "birthday", "affiliation")}
+    doc["talents"] = [{"name": "特殊清扫工具", "description": "暴击率提升15%。"}]
+    doc["abilities"][0]["levels"] = _level_descriptions([(1, "三段：攻击力6.8%x2水系普攻伤害")])
+    del doc["abilities"][0]["icons"]
+    doc["potentials"] = [{"tag": "核心潜能", "name": "快速清扫", "Build": "艾蕾主控流派1",
+                          "effect": "主控", "levels": _level_descriptions([(1, "固定描述，不分级。")])}]
+    doc["levelMap"]["1"]["Atk"] = "100"
+    return doc
 
 
 def _wiki_integration_sigil_doc(*, game_id: str = "212008", name: str = "泡沫") -> Dict[str, Any]:
-    return {
-        "id": game_id,
-        "name": name,
-        "note": ["水之音"],
-        "noteId": ["90018"],
-        "star": "3",
-        "tags": ["801"],
-        "avatar": "avatar.png",
-        "poster": "poster.png",
-        "element": "水",
-        "elementId": "1",
-        "position": ["元素"],
-        "levelMap": {
-            "1": {"main_attname": "攻击力", "main_attvalue": "5", "sub_attname": "生命", "sub_attvalue": "50"}
-        },
-        "mainEffects": [
-            {
-                "name": "涌水泡沫",
-                "levels": [{"level": "1", "description": "全队水系伤害提升6%。"}],
-            }
-        ],
-        "secondaryEffects": [],
-        "subEffects": [
-            {
-                "id": "90018",
-                "name": "水之音",
-                "level": "8",
-                "description": "每个提升0.3%水系伤害",
-            }
-        ],
-        "customAttrs": {},
-    }
+    doc = _wiki_query_sigil_doc(game_id=game_id, name=name, panel_levels=(1,),
+                               main_levels=(("1", "全队水系伤害提升6%。"),))
+    del doc["mainEffects"][0]["icons"]
+    del doc["subEffects"][0]["icon"]
+    return doc
 
 
 def _wiki_integration_item_doc(*, game_id: str = "33033", name: str = "奢豪风枪") -> Dict[str, Any]:
-    return {
-        "id": game_id,
-        "name": name,
-        "desc": "用于赠礼，可提升旅人2000点默契。",
-        "icon": f"https://example.invalid/Icon/Item/item_{game_id}.png",
-        "rarity": 2,
-        "literary": "装点门面的利器。",
+    return _wiki_db_item_doc(game_id=game_id, name=name, rarity=2, literary="装点门面的利器。")
+
+
+_WikiSnapshotPage = Tuple[int, int, str, int, Dict[str, Any]]
+_WIKI_FETCHED_AT = "2026-12-03T00:00:00+08:00"
+
+
+def _dump_json(path: Path, data: Any, *, indent: Optional[int] = None) -> None:
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=indent), encoding="utf-8")
+
+
+def _write_wiki_pages(
+    root: Path,
+    pages: Sequence[_WikiSnapshotPage],
+    *,
+    source_policy: Optional[str] = what_source_policy.SOURCE_POLICY,
+    partial: bool = False,
+    bare_namespaces: bool = False,
+    labels: Optional[Mapping[int, str]] = None,
+    scanned_override: Optional[Mapping[int, int]] = None,
+    totals_pages_override: Optional[int] = None,
+) -> Path:
+    """生成可离线消费的页面与哈希；可显式构造缺族、旧策略和错误计数。"""
+    root.mkdir(parents=True, exist_ok=True)
+    metadata = []
+    totals: Dict[int, int] = {}
+    for ns, pageid, title, revid, doc in pages:
+        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
+        destination = root / rel
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(raw)
+        totals[ns] = totals.get(ns, 0) + 1
+        metadata.append({
+            "ns": ns, "pageid": pageid, "title": title, "revid": revid,
+            "rev_timestamp": "2026-12-03T00:00:00Z", "body_sha256": hashlib.sha256(raw).hexdigest(),
+            "body_bytes": len(raw), "body_path": rel, "fetched_at": _WIKI_FETCHED_AT,
+        })
+    namespaces = []
+    for ns in sorted(totals) if labels is None else labels:
+        count = totals[ns]
+        row = {"ns": ns, "removed": [], "scanned": count}
+        if not bare_namespaces:
+            row["label"] = ""
+        if labels is not None:
+            label = labels[ns]
+            scanned = count if scanned_override is None else scanned_override.get(ns, count)
+            row = {"ns": ns, "label": label, "title_prefix": f"{label}:",
+                   "content_batch": 8 if ns == 3000 else 50, "scanned": scanned,
+                   "reused": 0, "fetched": count, "removed": []}
+        namespaces.append(row)
+    manifest = {
+        "schema": "what-wiki-snapshot/1", "source": "xtlrwiki", "api_base": "https://www.xtlrwiki.cc/api.php",
+        "generated_at": _WIKI_FETCHED_AT, "partial": partial, "namespaces": namespaces,
+        "totals": {"pages": len(metadata) if totals_pages_override is None else totals_pages_override,
+                   "reused": 0, "fetched": len(metadata), "removed": 0},
+        "anomalies": [], "pages": metadata,
     }
+    if source_policy is not None:
+        manifest["source_policy"] = source_policy
+    _dump_json(root / "manifest.json", manifest, indent=1)
+    return root
 
 
 def _wiki_integration_write_wiki_snapshot(
@@ -2156,73 +1882,14 @@ def _wiki_integration_write_wiki_snapshot(
     partial: bool = False,
     omit: Sequence[int] = (),
 ) -> Path:
-    """写一份生产两族快照（manifest + `pages/ns*/<pageid>.r<revid>.json`）。
-
-    `omit` 用来模拟「清单少一族」；`partial` 标记成缩水快照。
-    """
-    root.mkdir(parents=True, exist_ok=True)
-    cases: List[Tuple[int, int, str, Dict[str, Any], int]] = []
-    if what_parse.WIKI_NS_TRAVELER not in omit:
-        cases.append(
-            (
-                what_parse.WIKI_NS_TRAVELER,
-                5001,
-                "旅人详情:艾蕾",
-                traveler or _wiki_integration_traveler_doc(),
-                traveler_revid,
-            )
-        )
-    if what_parse.WIKI_NS_ITEM not in omit:
-        cases.append(
-            (what_parse.WIKI_NS_ITEM, 5002, "道具详情:奢豪风枪", item or _wiki_integration_item_doc(), 5102)
-        )
-
-    items: List[Dict[str, Any]] = []
-    ns_totals: Dict[int, int] = {}
-    for ns, pageid, title, doc, revid in cases:
-        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
-        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
-        path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-        ns_totals[ns] = ns_totals.get(ns, 0) + 1
-        items.append(
-            {
-                "ns": ns,
-                "pageid": pageid,
-                "title": title,
-                "revid": revid,
-                "rev_timestamp": "2026-12-03T00:00:00Z",
-                "body_sha256": hashlib.sha256(raw).hexdigest(),
-                "body_bytes": len(raw),
-                "body_path": rel,
-                "fetched_at": "2026-12-03T00:00:00+08:00",
-            }
-        )
-
-    manifest = {
-        "schema": "what-wiki-snapshot/1",
-        "source": "xtlrwiki",
-        "source_policy": what_source_policy.SOURCE_POLICY,
-        "api_base": "https://www.xtlrwiki.cc/api.php",
-        "generated_at": "2026-12-03T00:00:00+08:00",
-        "partial": partial,
-        "namespaces": [
-            {"ns": ns, "label": "", "removed": [], "scanned": n} for ns, n in sorted(ns_totals.items())
-        ],
-        "totals": {
-            "pages": len(items),
-            "reused": 0,
-            "fetched": len(items),
-            "removed": 0,
-        },
-        "anomalies": [],
-        "pages": items,
-    }
-    (root / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
-    return root
+    """生产两族快照；omit 模拟「清单少一族」，partial 模拟缩水快照。"""
+    specs = [
+        (what_parse.WIKI_NS_TRAVELER, 5001, "旅人详情:艾蕾", traveler_revid,
+         _wiki_integration_traveler_doc() if traveler is None else traveler),
+        (what_parse.WIKI_NS_ITEM, 5002, "道具详情:奢豪风枪", 5102,
+         _wiki_integration_item_doc() if item is None else item),
+    ]
+    return _write_wiki_pages(root, [row for row in specs if row[0] not in omit], partial=partial)
 
 
 # ---------------------------------------------------------------- 假 MediaWiki 上游
@@ -2342,6 +2009,63 @@ def _wiki_integration_wiki_client_for(upstream: _WikiIntegrationFakeWikiUpstream
 # ---------------------------------------------------------------- GameKee 离线快照
 
 
+_GameKeeSnapshotEntry = Tuple[int, str, Optional[str], int, Sequence[Dict[str, Any]]]
+
+
+def _write_gamekee_entries(
+    root: Path,
+    entries: Sequence[_GameKeeSnapshotEntry],
+    *,
+    updated_at: int,
+    word_count: int,
+    list_page: bool = False,
+    group_per_entry: bool = False,
+    parent_id: int = 2000,
+    child_id: int = 3000,
+    generated_at: Optional[str] = None,
+) -> Path:
+    """写入详情、分类树和清单；矩阵另带原始列表页，集成允许无树。"""
+    raw = root / "raw"
+    detail_dir = raw / "detail"
+    detail_dir.mkdir(parents=True, exist_ok=True)
+    (raw / "list").mkdir(parents=True, exist_ok=True)
+    tree_nodes: List[Dict[str, Any]] = []
+    groups: Dict[str, Dict[str, Any]] = {}
+    list_rows: List[Dict[str, Any]] = []
+    for i, (cid, title, section, article_type, blocks) in enumerate(entries):
+        node_id = child_id + i
+        if section is not None:
+            if group_per_entry or section not in groups:
+                group = {"id": parent_id + len(tree_nodes), "name": section, "type": 1, "child": []}
+                groups[section] = group
+                tree_nodes.append(group)
+            group = groups[section]
+            if not list_page and generated_at is not None:
+                node_id = child_id + (group["id"] - parent_id) * 100 + len(group["child"])
+            group["child"].append({"id": node_id, "name": title, "pid": group["id"],
+                                   "content_id": cid, "type": 1, "child": None})
+        detail = {"id": cid, "content_id": cid, "type": article_type, "title": title}
+        if not list_page:
+            detail.update(summary="", entry_id=9000 + cid)
+        detail.update(image_num=0, word_count=word_count, updated_at=updated_at,
+                      content_json=json.dumps(list(blocks), ensure_ascii=False))
+        _dump_json(detail_dir / f"{cid}.json", {"code": 0, "msg": "成功", "data": detail})
+        if list_page:
+            list_rows.append({"id": cid, "title": title, "type": article_type,
+                              "entry_id": node_id, "updated_at": updated_at})
+    tree = {"code": 0, "data": tree_nodes}
+    if not list_page:
+        tree["msg"] = "成功"
+    _dump_json(raw / "tree.json", tree)
+    if list_page:
+        _dump_json(raw / "list" / "page_001.json", {"code": 0, "data": list_rows})
+    manifest = {"targets": [cid for cid, *_ in entries]}
+    if generated_at is not None:
+        manifest["generated_at"] = generated_at
+    _dump_json(root / "manifest.json", manifest)
+    return root
+
+
 def _wiki_integration_write_gamekee_snapshot(
     root: Path,
     cids: Sequence[int],
@@ -2349,136 +2073,97 @@ def _wiki_integration_write_gamekee_snapshot(
     names: Optional[Dict[int, str]] = None,
     section: Optional[str] = "旅人图鉴",
 ) -> Path:
-    """写一份最小 GameKee 快照（manifest + raw/tree.json + raw/detail/<cid>.json）。
-
-    树的形状与 20261125-full 一致（`{data:[{id,name,type,child:[...]}]}`）：解析器按目录树
-    判定实体类型，没有树就只有 `article` 一种，跨源同类型匹配也就无从发生。
-    """
-    detail_dir = root / "raw" / "detail"
-    detail_dir.mkdir(parents=True, exist_ok=True)
-    (root / "raw" / "list").mkdir(parents=True, exist_ok=True)
-    names = names or {}
-    children = []
-    for offset, cid in enumerate(cids):
-        nodes = _WIKI_INTEGRATION_TRAVELER_NODES if cid % 2 else _WIKI_INTEGRATION_SIGIL_NODES
-        payload = {
-            "code": 0,
-            "msg": "成功",
-            "data": {
-                "id": cid,
-                "content_id": cid,
-                "type": 4,
-                "title": names.get(cid, f"条目{cid}"),
-                "summary": "",
-                "entry_id": 9000 + cid,
-                "image_num": 0,
-                "word_count": 10,
-                "updated_at": 1795000000,
-                "content_json": json.dumps(nodes, ensure_ascii=False),
-            },
-        }
-        (detail_dir / f"{cid}.json").write_text(
-            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-        )
-        children.append(
-            {
-                "id": 3000 + offset,
-                "pid": 2000,
-                "name": names.get(cid, f"条目{cid}"),
-                "content_id": cid,
-                "type": 1,
-                "child": None,
-            }
-        )
-    tree = (
-        {"code": 0, "msg": "成功", "data": [{"id": 2000, "name": section, "type": 1, "child": children}]}
-        if section is not None
-        else {"code": 0, "msg": "成功", "data": []}
-    )
-    (root / "raw" / "tree.json").write_text(
-        json.dumps(tree, ensure_ascii=False), encoding="utf-8"
-    )
-    (root / "manifest.json").write_text(
-        json.dumps({"targets": list(cids)}, ensure_ascii=False), encoding="utf-8"
-    )
-    return root
+    """分类树决定实体类型；无树才会只产生 article 实体。"""
+    names = {} if names is None else names
+    entries = [
+        (cid, names.get(cid, f"条目{cid}"), section, 4,
+         _WIKI_INTEGRATION_TRAVELER_NODES if cid % 2 else _WIKI_INTEGRATION_SIGIL_NODES)
+        for cid in cids
+    ]
+    return _write_gamekee_entries(root, entries, updated_at=1795000000, word_count=10)
 
 
 # ---------------------------------------------------------------- 旧 v2 代构造
 
 
-def _write_wiki_integration_v2_generation(root: Path, *, articles: int = 1) -> Tuple[str, bytes]:
-    """构造一个真实的 user_version=2 旧代（v2 的 article/fact/chunk 表 + 指针）。
-
-    形状取自 1.6.0 实际发布的 schema（`git show HEAD:tools/what_db.py`）：v2 的 `fact`
-    是复合主键、没有 `fact_id`，`article` 没有 `source/source_key` 等列。v3 的只读侧
-    要能照常读它，靠的是「v3 只新增表与列」，所以这里按 v2 原样建表，不补 v3 的列。
-    """
-    root.mkdir(parents=True, exist_ok=True)
-    name = "kb-20261125T000000Z"
-    db_name = f"{name}.sqlite3"
-    db_path = root / db_name
+@contextmanager
+def _new_v2_db(db_path: Path, *, search_tables: bool = False, minimal: bool = False) -> Iterator[sqlite3.Connection]:
+    """1.6.0 旧代只读样本；完整 fact 为复合主键，没有 v3 的 fact_id/source。"""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
-        conn.executescript(
-            "PRAGMA journal_mode = DELETE;\n"
-            "PRAGMA user_version = 2;\n" + _WIKI_V2_CORE_SCHEMA
-        )
-        conn.execute(
-            "INSERT INTO article(content_id,title,availability,source_url,entity_kind,"
-            "entity_name,entity_name_src,raw_sha256,raw_gzip,doc_role)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                713800,
-                "薇洛(盛夏)",
-                "ok",
-                "https://www.gamekee.com/stellasora/713800.html",
-                "traveler",
-                "薇洛(盛夏)",
-                "title",
-                "0" * 64,
-                b"",
-                "traveler",
-            ),
-        )
-        conn.execute(
-            "INSERT INTO entity(source_key,kind,canonical_name,content_id,entry_id,source_path)"
-            " VALUES(?,?,?,?,?,?)",
-            ("traveler:713800", "traveler", "薇洛(盛夏)", 713800, 9000, "/"),
-        )
-        conn.execute(
-            "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
-            ("薇洛(盛夏)", "薇洛(盛夏)", 1, "title", "global"),
-        )
-        # v2 形态的面板事实：复合主键、没有 fact_id/source 列
-        conn.executemany(
-            "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,"
-            "value_text,extra_json) VALUES(?,?,?,?,?,?,?,?)",
-            [
-                (1, "stat.attack", "level:90", 1, 713800, "/levelList/1/attack", "8888", None),
-                (1, "birthday", "", 1, 713800, "/attrList/0/content", "7月7日", None),
-            ],
-        )
+        schema = _WIKI_V2_CORE_SCHEMA
+        if minimal:
+            # A5 另保留仅含最小旧表的样本：旧事实没有 content_id，也没有 alias 表。
+            schema = schema.split("CREATE TABLE alias(", 1)[0].replace(" REFERENCES article(content_id)", "") + """
+                CREATE TABLE fact(
+                    entity_id INTEGER NOT NULL, field_key TEXT NOT NULL, qualifier TEXT NOT NULL DEFAULT '',
+                    ordinal INTEGER NOT NULL, source_path TEXT NOT NULL, value_text TEXT NOT NULL, extra_json TEXT
+                );
+            """
+        if search_tables:
+            schema += _WIKI_V2_QUERY_SCHEMA
+        conn.executescript("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2;" + schema)
+        yield conn
         conn.commit()
     finally:
         conn.close()
 
-    pointer = {
-        "schema": what_library.POINTER_SCHEMA,
-        "generation": name,
-        "db_file": db_name,
-        "built_at": "2026-11-25T00:00:00+00:00",
-        "last_verified": "2026-11-25T00:00:00+00:00",
-        "articles": articles,
-        "listed": articles,
-        "coverage": {},
-        "schema_version": 2,
-    }
-    (root / what_library.POINTER_NAME).write_text(
-        json.dumps(pointer, ensure_ascii=False, indent=1), encoding="utf-8"
+
+def _insert_v2_article(
+    conn: sqlite3.Connection, cid: int, title: str, kind: str, *, minimal: bool = False,
+) -> None:
+    sql = "INSERT INTO article(content_id,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256"
+    values = (cid, title, "ok", _gamekee_article_url(cid), kind, title, "title", ("a" if minimal else "0") * 64)
+    if not minimal:
+        sql += ",raw_gzip,doc_role"
+        values += (b"", kind)
+    conn.execute(f"{sql}) VALUES({','.join('?' for _ in values)})", values)
+
+
+def _insert_v2_traveler(
+    conn: sqlite3.Connection, cid: int, name: str, *, entry_id: Optional[int], minimal: bool = False,
+) -> None:
+    _insert_v2_article(conn, cid, name, "traveler", minimal=minimal)
+    conn.execute(
+        "INSERT INTO entity(source_key,kind,canonical_name,content_id,entry_id,source_path) VALUES(?,?,?,?,?,?)",
+        (f"traveler:{cid}", "traveler", name, cid, entry_id, "/"),
     )
-    return name, (root / what_library.POINTER_NAME).read_bytes()
+    if not minimal:
+        conn.execute("INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
+                     (name, name, 1, "title", "global"))
+
+
+def _write_v2_pointer(root: Path, generation: str, day: int, *, articles: int = 1,
+                      mode: Optional[str] = None) -> Tuple[str, bytes]:
+    stamp = f"2026-11-{day:02}T00:00:00+00:00"
+    pointer = {"schema": what_library.POINTER_SCHEMA, "generation": generation, "db_file": f"{generation}.sqlite3",
+               "built_at": stamp, "last_verified": stamp, "articles": articles, "listed": articles, "coverage": {}}
+    if mode is not None:
+        pointer["mode"] = mode
+    pointer["schema_version"] = 2
+    raw = json.dumps(pointer, ensure_ascii=False, indent=1).encode("utf-8")
+    (root / what_library.POINTER_NAME).write_bytes(raw)
+    return generation, raw
+
+
+_V2_FACT_INSERT = (
+    "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,value_text,extra_json)"
+    " VALUES(?,?,?,?,?,?,?,?)"
+)
+
+
+def _write_wiki_integration_v2_generation(root: Path, *, articles: int = 1) -> Tuple[str, bytes]:
+    """生成旧代指针和含复合主键面板事实的 v2 库，不补 v3 的列。"""
+    name = "kb-20261125T000000Z"
+    with _new_v2_db(root / f"{name}.sqlite3") as conn:
+        _insert_v2_traveler(conn, 713800, "薇洛(盛夏)", entry_id=9000)
+        conn.executemany(_V2_FACT_INSERT, [
+            (1, "stat.attack", "level:90", 1, 713800, "/levelList/1/attack", "8888", None),
+            (1, "birthday", "", 1, 713800, "/attrList/0/content", "7月7日", None),
+        ])
+    return _write_v2_pointer(root, name, 25, articles=articles)
 
 
 def _wiki_integration_pointer_of(root: Path) -> Dict[str, Any]:
@@ -8366,30 +8051,27 @@ def test_wiki_query_luming_resonance_keeps_full_note_thresholds(wiki_v3_library)
     assert "地之音≥Lv.10" in report.content
 
 
-def test_wiki_query_luming_resonance_takes_highest_satisfied_tier(wiki_v3_library):
-    """报齐音符等级时取满足全部门槛的最高档。"""
-    report = _wiki_query_natural(wiki_v3_library, "鹿鸣的协奏 技巧之音30级 地之音30级")
-    assert report.status == "ok", report.content
-    assert "鹿鸣协奏 Lv.2 描述" in report.content
-    assert "鹿鸣协奏 Lv.1 描述" not in report.content
-
-
-def test_wiki_query_luming_resonance_reports_inactive_when_gate_not_met(wiki_v3_library):
-    """都不满足门槛时答未激活，不拿 Lv.1 顶替。"""
-    report = _wiki_query_natural(wiki_v3_library, "鹿鸣的协奏 技巧之音5级 地之音5级")
-    assert report.status == "not_found", report.content
-    assert "未激活" in report.content
-    assert "鹿鸣协奏 Lv." not in report.content
-
-
-def test_wiki_query_luming_resonance_partial_note_levels_do_not_infer(wiki_v3_library):
-    """没报齐音符等级时不能推断实际激活：不得拿 Lv.1 描述冒充已激活，必须明示未知并给出 Lv.1 完整门槛。"""
-    report = _wiki_query_natural(wiki_v3_library, "鹿鸣的协奏 技巧之音30级")
-    assert report.status == "not_found", report.content
-    assert "未知" in report.content
-    assert "地之音" in report.content
-    assert "Lv.1 门槛" in report.content
-    assert "鹿鸣协奏 Lv.1 描述" not in report.content
+@pytest.mark.parametrize(
+    "notes, status, required, forbidden",
+    [
+        pytest.param("技巧之音30级 地之音30级", "ok", ("鹿鸣协奏 Lv.2 描述",), ("鹿鸣协奏 Lv.1 描述",),
+                     id="takes_highest_satisfied_tier"),
+        pytest.param("技巧之音5级 地之音5级", "not_found", ("未激活",), ("鹿鸣协奏 Lv.",),
+                     id="reports_inactive_when_gate_not_met"),
+        pytest.param("技巧之音30级", "not_found", ("未知", "地之音", "Lv.1 门槛"), ("鹿鸣协奏 Lv.1 描述",),
+                     id="partial_note_levels_do_not_infer"),
+    ],
+)
+def test_wiki_query_luming_resonance(
+    wiki_v3_library: sqlite3.Connection, notes: str, status: str, required: Sequence[str], forbidden: Sequence[str],
+) -> None:
+    """取最高满足档；无满足档或音符不全时不能冒充已激活。"""
+    report = _wiki_query_natural(wiki_v3_library, f"鹿鸣的协奏 {notes}")
+    assert report.status == status, report.content
+    for token in required:
+        assert token in report.content
+    for token in forbidden:
+        assert token not in report.content
 
 
 # ---------------------------------------------------------------- 5. 混问不同等级轴
@@ -8657,49 +8339,18 @@ def test_wiki_query_existing_gamekee_archive_cv_and_media_still_query(tmp_path):
 # 礼物关联走的是事实表而不是 v3 的 `gift_relation`。库层已把 v2 列进只读白名单，
 # 这里证明查询链按版本分支、不引用 v3 才有的列，旧代仍能答 GameKee 档案 / CV / 媒体。
 
-def _build_wiki_query_v2_library(tmp_path: Path) -> Tuple[Path, Any]:
+def _build_wiki_query_v2_library(tmp_path: Path) -> Tuple[Path, sqlite3.Connection]:
     """按 v2 原样建表并写入优叶的档案 / CV / 媒体：不补任何 v3 列。
     """
     db_path = tmp_path / "kb-v2.sqlite3"
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.executescript("PRAGMA user_version = 2;" + _WIKI_V2_CORE_SCHEMA + _WIKI_V2_QUERY_SCHEMA)
-        conn.executemany(
-            "INSERT INTO article(content_id,title,availability,source_url,entity_kind,"
-            "entity_name,entity_name_src,raw_sha256,raw_gzip,doc_role)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            [
-                (
-                    727328, "各角色配音人员表", "ok",
-                    "https://www.gamekee.com/stellasora/727328.html", "article",
-                    "各角色配音人员表", "title", "0" * 64, b"", "article",
-                ),
-                (
-                    715315, "优叶", "ok",
-                    "https://www.gamekee.com/stellasora/715315.html", "traveler",
-                    "优叶", "title", "0" * 64, b"", "traveler",
-                ),
-            ],
-        )
-        conn.execute(
-            "INSERT INTO entity(source_key,kind,canonical_name,content_id,entry_id,source_path)"
-            " VALUES(?,?,?,?,?,?)",
-            ("traveler:715315", "traveler", "优叶", 715315, 9001, "/"),
-        )
-        conn.execute(
-            "INSERT INTO alias(alias_norm,alias_raw,entity_id,origin,scope) VALUES(?,?,?,?,?)",
-            ("优叶", "优叶", 1, "title", "global"),
-        )
-        conn.executemany(
-            "INSERT INTO fact(entity_id,field_key,qualifier,ordinal,content_id,source_path,"
-            "value_text,extra_json) VALUES(?,?,?,?,?,?,?,?)",
-            [
-                (1, "birthday", "", 1, 715315, "/attrList/0/content", "3月5日", None),
-                (1, "cv.zh", "", 1, 715315, "/cv/zh", "瑞比", None),
-                (1, "cv.ja", "", 1, 715315, "/cv/ja", "佐倉綾音", None),
-            ],
-        )
+    with _new_v2_db(db_path, search_tables=True) as conn:
+        _insert_v2_article(conn, 727328, "各角色配音人员表", "article")
+        _insert_v2_traveler(conn, 715315, "优叶", entry_id=9001)
+        conn.executemany(_V2_FACT_INSERT, [
+            (1, "birthday", "", 1, 715315, "/attrList/0/content", "3月5日", None),
+            (1, "cv.zh", "", 1, 715315, "/cv/zh", "瑞比", None),
+            (1, "cv.ja", "", 1, 715315, "/cv/ja", "佐倉綾音", None),
+        ])
         conn.execute(
             "INSERT INTO media_ref(content_id,source_path,ordinal,entity_id,kind,group_label,"
             "locale,label,url,role,role_evidence,role_status,node_path,side,equivalent_text)"
@@ -8715,9 +8366,6 @@ def _build_wiki_query_v2_library(tmp_path: Path) -> Tuple[Path, Any]:
             " VALUES(?,?,?,?,?,?,?)",
             (727328, "/cv", "wiki", "配音", "paragraph", "优叶 中配：瑞比", "优叶 中配 瑞比"),
         )
-        conn.commit()
-    finally:
-        conn.close()
     return db_path, what_db.open_db(str(db_path), readonly=True)
 
 
@@ -8821,7 +8469,7 @@ def test_wiki_query_ability_multiplier_question_is_not_a_material_question(wiki_
 def test_wiki_query_round2_glossary_talent_and_gift_regression(wiki_v3_library):
     """第二轮回归：星魂/命座不泄露未指定天赋、黑话术语词界与礼物复合子问共存。"""
     # 1) 乙叶无天赋数据时问 2 星魂：不出错也不泄 1 命；有天赋时仅出指定序位
-    conn_cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    conn_cfg = _load_test_connections()
     prep = what_rag.prepare_query(
         wiki_v3_library,
         "艾蕾的Q、E和Rei和圣遗物",
@@ -9674,80 +9322,43 @@ def _skill_entry(
     return entry
 
 
+def _book_block(kind: str, **data: Any) -> Dict[str, Any]:
+    return {**illustrated(kind, data), "children": [{"text": ""}]}
+
+
 def _skill_block(title: str, entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "skill-info",
-                "data": {
-                    "title": title,
-                    "isShowTabs": False,
-                    "tabs": [],
-                    "skillList": list(entries),
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
+    return _book_block("skill-info", title=title, isShowTabs=False, tabs=[], skillList=list(entries))
 
 
 def _fight_block(levels: Sequence[Tuple[Any, int, int]]) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "fight-info",
-                "data": {
-                    "title": "属性",
-                    "levelList": [
-                        {
-                            "level": lv,
-                            "levelInfoList": [
-                                {"title": _editor([_para("攻击")]), "content": _editor([_para(str(atk))])},
-                                {"title": _editor([_para("生命")]), "content": _editor([_para(str(hp))])},
-                            ],
-                        }
-                        for lv, atk, hp in levels
-                    ],
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
+    return _panel_block([(lv, [("攻击", str(atk)), ("生命", str(hp))]) for lv, atk, hp in levels])
 
 
 def _tab_block(url: str) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "tab-info",
-                "data": {
-                    "title": "",
-                    "tabList": [{"title": "秘纹立绘", "type": "image", "content": [url]}],
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
+    return _book_block("tab-info", title="", tabList=[
+        {"title": "秘纹立绘", "type": "image", "content": [url]},
+    ])
+
+
+_SigilTiers = Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]]
 
 
 def _build_leveled_paras(
-    tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
+    tiers: _SigilTiers,
     *,
     lv_prefix: str = "Lv",
     with_blank_between: bool = True,
+    bold_headers: bool = True,
 ) -> List[Dict[str, Any]]:
     paras: List[Dict[str, Any]] = []
     for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
         if idx > 0 and with_blank_between:
             paras.append(_para(""))
-        paras.append(_para(f"{lv_prefix}{lv}", bold=True))
+        paras.append(_para(f"{lv_prefix}{lv}", bold=bold_headers))
         for line in body_lines:
             paras.append(_para(line))
         if cond_lines:
-            paras.append(_para("激活条件：", bold=True))
+            paras.append(_para("激活条件：", bold=bold_headers))
             for ctext, cimg in cond_lines:
                 paras.append(_para(ctext, inline_image=cimg))
     return paras
@@ -9759,6 +9370,7 @@ def _sigil_detail(
     blocks: Sequence[Dict[str, Any]],
     *,
     code: int = 0,
+    image_num: int = 1,
 ) -> Dict[str, Any]:
     return {
         "code": code,
@@ -9768,7 +9380,7 @@ def _sigil_detail(
             "content_id": cid,
             "type": 4,
             "title": title,
-            "image_num": 1,
+            "image_num": image_num,
             "word_count": 200,
             "updated_at": 1795000000,
             "content_json": json.dumps(list(blocks), ensure_ascii=False),
@@ -9776,113 +9388,91 @@ def _sigil_detail(
     }
 
 
-def _make_713854_fixture() -> Dict[str, Any]:
-    """冻结真实形状夹具：713854《浮光掠影》（主位1-6 + 两协奏1-5 + 辅位0-8 + 面板10档）。"""
-    main_tiers = [
-        (
-            lv,
-            [
-                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
-                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
-                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
-            ],
-            [],
-        )
-        for lv in range(1, 7)
+def _fuguang_nodes(variant: str) -> List[Dict[str, Any]]:
+    """浮光掠影：共享档位和原文，保留各场景的键、条件排版、立绘与面板差异。"""
+    if variant not in {"parser", "parity", "route", "matrix"}:
+        raise ValueError(variant)
+
+    def note(name: str, threshold: int, image: str) -> Tuple[str, Optional[str]]:
+        spacing = "" if variant == "matrix" else " "
+        icon = f"//cdnimg-v2.gamekee.com/note_{image}.png" if variant in {"parser", "parity"} else None
+        return f"{name}{spacing}≥Lv.{threshold}", icon
+
+    main = [
+        (lv, [
+            f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
+            f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
+            f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
+        ], []) for lv in range(1, 7)
     ]
-    sec1_tiers = [
-        (
-            lv,
-            [
-                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
-                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
-            ],
-            [
-                (f"强攻之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_atk.png"),
-                (f"水之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_water.png"),
-            ],
-        )
+    sec1 = [
+        (lv, [
+            f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
+            f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
+        ], [note("强攻之音", 10 + 15 * (lv - 1), "atk"), note("水之音", 10 + 15 * (lv - 1), "water")])
         for lv in range(1, 6)
     ]
-    sec2_tiers = [
-        (
-            lv,
-            [
-                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
-                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
-            ],
-            [
-                (f"强攻之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_atk.png"),
-                (f"幸运之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_luck.png"),
-                (f"水之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_water.png"),
-            ],
+    sec2 = []
+    for lv in range(1, 6):
+        text = (
+            f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
+            f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
         )
-        for lv in range(1, 6)
+        if variant == "matrix":
+            cap = 5 + 15 * lv if lv <= 2 else 40 + 15 * (lv - 2)
+            text += (
+                f"水系辅助角色施放绝招后，附带的每层「潮絮」为自身获得最大能量的{1.5 * lv:g}%的能量，"
+                f"最多获得{cap}点。"
+            )
+        sec2.append((lv, [text], [
+            note("强攻之音", 15 * lv, "atk"), note("幸运之音", 15 * lv, "luck"), note("水之音", 15 * lv, "water"),
+        ]))
+    sub1 = [(lv, [f"进入星塔时，获得幸运之音{count}个，每个提升0.1%暴击率。"], [])
+            for lv, count in enumerate((2, 2, 2, 3, 3, 3, 4, 4, 4))]
+    sub2 = [(lv, [f"进入星塔时，获得水之音{count}个，每个提升0.3%水系伤害。"], [])
+            for lv, count in enumerate((4, 5, 6, 6, 7, 8, 8, 9, 10))]
+    panel90 = [("攻击", "981"), ("生命", "11730")]
+    if variant in {"route", "matrix"}:
+        panel90.extend(_FUGUANG_DAMAGE_STATS)
+    rows = [
+        (1, [("攻击", "134"), ("生命", "1500")]),
+        *((lv, [("攻击", str(134 + lv * 9)), ("生命", str(1500 + lv * 100))]) for lv in range(10, 90, 10)),
+        (90, panel90),
     ]
-    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
-    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
-    sub1_tiers = [
-        (lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], [])
-        for lv in range(9)
-    ]
-    sub2_tiers = [
-        (lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], [])
-        for lv in range(9)
-    ]
-    panel_levels = [(1, 134, 1500), *((lv, 134 + lv * 9, 1500 + lv * 100) for lv in range(10, 90, 10)), (90, 981, 11730)]
-    return _sigil_detail(
-        713854,
-        "浮光掠影",
-        [
-            _tab_block("//cdnimg-v2.gamekee.com/713854_art.png"),
-            _fight_block(panel_levels),
-            _skill_block(
-                "主位效果",
-                [
-                    _skill_entry(
-                        name="浮光掠影",
-                        key="0.834439955ea7",
-                        desc_paras=[_para(main_tiers[0][1][0])],
-                        more_paras=_build_leveled_paras(main_tiers),
-                    ),
-                    _skill_entry(
-                        name="碧海回音",
-                        key="0.5bb50e40757df8",
-                        desc_paras=[_para(sec1_tiers[0][1][0]), _para("激活条件："), _para("强攻之音 ≥Lv.10")],
-                        more_paras=_build_leveled_paras(sec1_tiers),
-                    ),
-                    _skill_entry(
-                        name="白沙映日",
-                        key="0.ca77d61165d8f",
-                        desc_paras=[_para(sec2_tiers[0][1][0]), _para("激活条件："), _para("水之音 ≥Lv.15")],
-                        more_paras=_build_leveled_paras(sec2_tiers),
-                    ),
-                ],
-            ),
-            _skill_block(
-                "辅位效果",
-                [
-                    # 与主位共用同一 key '0.834439955ea7'：跨轴不报错
-                    _skill_entry(
-                        name="幸运之音",
-                        key="0.834439955ea7",
-                        desc_paras=[_para(sub1_tiers[0][1][0])],
-                        more_paras=_build_leveled_paras(sub1_tiers),
-                    ),
-                    _skill_entry(
-                        name="水之音",
-                        key="0.61b99323c81a5",
-                        desc_paras=[_para(sub2_tiers[0][1][0])],
-                        more_paras=_build_leveled_paras(sub2_tiers),
-                    ),
-                ],
-            ),
-            _skill_block(
-                "秘纹故事",
-                [_skill_entry(name="技能名称", desc_paras=[_para("这是属于艾蕾的特别秘纹故事~")], include_more_key=False)],
-            ),
-        ],
+    # 原始主位和第一个辅位共用 key；合成路由的 key 则各自唯一。
+    keys = (
+        ("0.834439955ea7", "0.5bb50e40757df8", "0.ca77d61165d8f", "0.834439955ea7", "0.61b99323c81a5")
+        if variant in {"parser", "parity"} else tuple(f"k_fg_{part}" for part in ("main", "sec1", "sec2", "sub1", "sub2"))
     )
+    entries = []
+    for name, key, tiers in zip(("浮光掠影", "碧海回音", "白沙映日", "幸运之音", "水之音"), keys, (main, sec1, sec2, sub1, sub2)):
+        summary = [f"{name}简述" if variant == "matrix" else tiers[0][1][0]]
+        if variant == "parser" and name in {"碧海回音", "白沙映日"}:
+            summary.extend(("激活条件：", "强攻之音 ≥Lv.10" if name == "碧海回音" else "水之音 ≥Lv.15"))
+        paragraphs = _build_leveled_paras(tiers)
+        if variant == "matrix":
+            entries.append(_summary_sigil_entry(name=name, key=key, more_paras=paragraphs))
+        else:
+            entries.append(_skill_entry(name=name, key=key, desc_paras=[_para(line) for line in summary],
+                                        more_paras=paragraphs))
+    nodes = [_panel_block(rows), _skill_block("主位效果", entries[:3]), _skill_block("辅位效果", entries[3:])]
+    if variant in {"parser", "parity"}:
+        story_name, story_text = (("技能名称", "这是属于艾蕾的特别秘纹故事~") if variant == "parser"
+                                 else ("故事", "这是属于薇洛(盛夏)的特别秘纹故事~"))
+        nodes.append(_skill_block("秘纹故事", [
+            _skill_entry(name=story_name, desc_paras=[_para(story_text)], include_more_key=False),
+        ]))
+    if variant == "parser":
+        nodes.insert(0, _tab_block("//cdnimg-v2.gamekee.com/713854_art.png"))
+    return nodes
+
+
+_FUGUANG_DAMAGE_STATS = [("普攻伤害", "35%"), ("技能伤害", "24%"), ("绝招伤害", "30%")]
+
+
+def _make_713854_fixture() -> Dict[str, Any]:
+    """冻结真实形状夹具：主位1–6、两协奏1–5、辅位0–8、面板10档。"""
+    return _sigil_detail(713854, "浮光掠影", _fuguang_nodes("parser"))
 
 
 def _std_main_entry(key: str = "k_main", name: str = "主位示例", *, lv_prefix: str = "Lv") -> Dict[str, Any]:
@@ -10752,218 +10342,8 @@ def test_frozen_snapshot_all_106_sigils_readonly() -> None:
 # ---------------------------------------------------------------- 合成 C1 夹具构造器
 
 
-def _sigil_para(text: str = "", *, bold: bool = False, inline_image: Optional[str] = None) -> Dict[str, Any]:
-    children: List[Dict[str, Any]] = []
-    if inline_image is not None:
-        children.append({"text": ""})
-        children.append(
-            {
-                "type": "image",
-                "src": inline_image,
-                "href": "",
-                "alt": "",
-                "children": [{"text": ""}],
-            }
-        )
-    leaf: Dict[str, Any] = {"text": text}
-    if bold:
-        leaf["bold"] = True
-    children.append(leaf)
-    return {"type": "paragraph", "children": children}
-
-
-def _sigil_build_leveled_paras(
-    tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
-) -> List[Dict[str, Any]]:
-    paras: List[Dict[str, Any]] = []
-    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
-        if idx > 0:
-            paras.append(_sigil_para(""))
-        paras.append(_sigil_para(f"Lv{lv}", bold=True))
-        for line in body_lines:
-            paras.append(_sigil_para(line))
-        if cond_lines:
-            paras.append(_sigil_para("激活条件：", bold=True))
-            for ctext, cimg in cond_lines:
-                paras.append(_sigil_para(ctext, inline_image=cimg))
-    return paras
-
-
-def _sigil_skill_entry(
-    *,
-    name: str,
-    desc_paras: Sequence[Dict[str, Any]],
-    more_paras: Optional[Sequence[Dict[str, Any]]] = None,
-    key: Optional[str] = None,
-    include_more_key: bool = True,
-) -> Dict[str, Any]:
-    entry: Dict[str, Any] = {
-        "name": _editor([_sigil_para(name)]) if name else {"type": "simpleEditor", "data": []},
-        "desc": _editor(desc_paras),
-    }
-    if key is not None:
-        entry["key"] = key
-    if include_more_key:
-        entry["moreInfo"] = _editor(more_paras or [])
-    return entry
-
-
-def _sigil_fight_block(levels: Sequence[Tuple[Any, int, int]]) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "fight-info",
-                "data": {
-                    "title": "属性",
-                    "levelList": [
-                        {
-                            "level": lv,
-                            "levelInfoList": [
-                                {"title": _editor([_sigil_para("攻击")]), "content": _editor([_sigil_para(str(atk))])},
-                                {"title": _editor([_sigil_para("生命")]), "content": _editor([_sigil_para(str(hp))])},
-                            ],
-                        }
-                        for lv, atk, hp in levels
-                    ],
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
-
-
-def _sigil_payload(
-    cid: int,
-    title: str,
-    blocks: Sequence[Dict[str, Any]],
-) -> Dict[str, Any]:
-    return {
-        "code": 0,
-        "msg": "成功",
-        "data": {
-            "id": cid,
-            "content_id": cid,
-            "type": 4,
-            "title": title,
-            "image_num": 0,
-            "word_count": 200,
-            "updated_at": 1795000000,
-            "content_json": json.dumps(list(blocks), ensure_ascii=False),
-        },
-    }
-
-
 def _make_713854_article() -> what_parse.ParsedArticle:
-    """713854《浮光掠影》：主位1-6（Lv6: 40%/30%）+ 两协奏1-5 + 辅位0-8 + 面板10档（90级攻击981）。"""
-    main_tiers = [
-        (
-            lv,
-            [
-                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
-                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
-                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
-            ],
-            [],
-        )
-        for lv in range(1, 7)
-    ]
-    sec1_tiers = [
-        (
-            lv,
-            [
-                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
-                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
-            ],
-            [
-                (f"强攻之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_atk.png"),
-                (f"水之音 ≥Lv.{10 + 15 * (lv - 1)}", "//cdnimg-v2.gamekee.com/note_water.png"),
-            ],
-        )
-        for lv in range(1, 6)
-    ]
-    sec2_tiers = [
-        (
-            lv,
-            [
-                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
-                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
-            ],
-            [
-                (f"强攻之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_atk.png"),
-                (f"幸运之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_luck.png"),
-                (f"水之音 ≥Lv.{15 * lv}", "//cdnimg-v2.gamekee.com/note_water.png"),
-            ],
-        )
-        for lv in range(1, 6)
-    ]
-    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
-    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
-    sub1_tiers = [
-        (lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], [])
-        for lv in range(9)
-    ]
-    sub2_tiers = [
-        (lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], [])
-        for lv in range(9)
-    ]
-    panel_levels = [
-        (1, 134, 1500),
-        *((lv, 134 + lv * 9, 1500 + lv * 100) for lv in range(10, 90, 10)),
-        (90, 981, 11730),
-    ]
-    payload = _sigil_payload(
-        713854,
-        "浮光掠影",
-        [
-            _sigil_fight_block(panel_levels),
-            _skill_block(
-                "主位效果",
-                [
-                    _sigil_skill_entry(
-                        name="浮光掠影",
-                        key="0.834439955ea7",
-                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(main_tiers),
-                    ),
-                    _sigil_skill_entry(
-                        name="碧海回音",
-                        key="0.5bb50e40757df8",
-                        desc_paras=[_sigil_para(sec1_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sec1_tiers),
-                    ),
-                    _sigil_skill_entry(
-                        name="白沙映日",
-                        key="0.ca77d61165d8f",
-                        desc_paras=[_sigil_para(sec2_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sec2_tiers),
-                    ),
-                ],
-            ),
-            _skill_block(
-                "辅位效果",
-                [
-                    _sigil_skill_entry(
-                        name="幸运之音",
-                        key="0.834439955ea7",
-                        desc_paras=[_sigil_para(sub1_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sub1_tiers),
-                    ),
-                    _sigil_skill_entry(
-                        name="水之音",
-                        key="0.61b99323c81a5",
-                        desc_paras=[_sigil_para(sub2_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sub2_tiers),
-                    ),
-                ],
-            ),
-            _skill_block(
-                "秘纹故事",
-                [_sigil_skill_entry(name="故事", desc_paras=[_sigil_para("这是属于薇洛(盛夏)的特别秘纹故事~")], include_more_key=False)],
-            ),
-        ],
-    )
-    return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/浮光掠影")
+    return _sigil_article(713854, "浮光掠影", _fuguang_nodes("parity"))
 
 
 def _make_729250_article() -> what_parse.ParsedArticle:
@@ -10992,46 +10372,47 @@ def _make_729250_article() -> what_parse.ParsedArticle:
         (lv, [f"进入星塔时，获得地之音{lv + 2}个，每个提升0.3%地系伤害。"], [])
         for lv in range(9)
     ]
-    payload = _sigil_payload(
+    payload = _sigil_detail(
         729250,
         "帐幕下的酣梦",
         [
-            _sigil_fight_block([(1, 120, 1400), (90, 950, 11000)]),
+            _fight_block([(1, 120, 1400), (90, 950, 11000)]),
             _skill_block(
                 "主位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="帐幕下的酣梦",
                         key="k_zm_main",
-                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                        desc_paras=[_para(main_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(main_tiers),
                     ),
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="觅迹之击",
                         key="k_zm_sec1",
-                        desc_paras=[_sigil_para(sec1_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sec1_tiers),
+                        desc_paras=[_para(sec1_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sec1_tiers),
                     ),
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="巡途之击",
                         key="k_zm_sec2",
-                        desc_paras=[_sigil_para(sec2_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sec2_tiers),
+                        desc_paras=[_para(sec2_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sec2_tiers),
                     ),
                 ],
             ),
             _skill_block(
                 "辅位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="地之音",
                         key="k_zm_sub",
-                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                        desc_paras=[_para(sub_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sub_tiers),
                     ),
                 ],
             ),
         ],
+        image_num=0,
     )
     return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/帐幕下的酣梦")
 
@@ -11040,33 +10421,34 @@ def _make_710004_no_panel_article() -> what_parse.ParsedArticle:
     """710004《诅咒爱河》：无 fight-info 面板块、无协奏。"""
     main_tiers = [(lv, [f"全队暗系伤害提升{10 + 2 * lv}%。"], []) for lv in range(1, 7)]
     sub_tiers = [(lv, [f"进入星塔时，获得暗之音{lv + 1}个。"], []) for lv in range(9)]
-    payload = _sigil_payload(
+    payload = _sigil_detail(
         710004,
         "诅咒爱河",
         [
             _skill_block(
                 "主位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="诅咒爱河",
                         key="k_zz_main",
-                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                        desc_paras=[_para(main_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(main_tiers),
                     )
                 ],
             ),
             _skill_block(
                 "辅位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="暗之音",
                         key="k_zz_sub",
-                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                        desc_paras=[_para(sub_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sub_tiers),
                     )
                 ],
             ),
         ],
+        image_num=0,
     )
     return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/诅咒爱河")
 
@@ -11075,41 +10457,42 @@ def _make_708469_cuihuang_sigil() -> what_parse.ParsedArticle:
     """708469《翠煌之刃》（秘纹）。"""
     main_tiers = [(lv, [f"全队风系伤害提升{15 + 5 * lv}%。"], []) for lv in range(1, 7)]
     sub_tiers = [(lv, [f"进入星塔时，获得风之音{lv + 2}个。"], []) for lv in range(9)]
-    payload = _sigil_payload(
+    payload = _sigil_detail(
         708469,
         "翠煌之刃",
         [
-            _sigil_fight_block([(1, 100, 1200), (90, 880, 10200)]),
+            _fight_block([(1, 100, 1200), (90, 880, 10200)]),
             _skill_block(
                 "主位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="翠煌之刃",
                         key="k_ch_main",
-                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                        desc_paras=[_para(main_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(main_tiers),
                     )
                 ],
             ),
             _skill_block(
                 "辅位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="风之音",
                         key="k_ch_sub",
-                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                        desc_paras=[_para(sub_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sub_tiers),
                     )
                 ],
             ),
         ],
+        image_num=0,
     )
     return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/翠煌之刃")
 
 
 def _make_711586_cuihuang_monster() -> what_parse.ParsedArticle:
     """711586《翠煌之刃》（魔物，与秘纹同名但 kind 不同）。"""
-    payload = _sigil_payload(
+    payload = _sigil_detail(
         711586,
         "翠煌之刃",
         [
@@ -11119,10 +10502,10 @@ def _make_711586_cuihuang_monster() -> what_parse.ParsedArticle:
                     {
                         "type": "character-profile",
                         "data": {
-                            "name": _editor([_sigil_para("翠煌之刃")]),
-                            "desc": _editor([_sigil_para("盘踞在星塔中的风属性魔物。")]),
+                            "name": _editor([_para("翠煌之刃")]),
+                            "desc": _editor([_para("盘踞在星塔中的风属性魔物。")]),
                             "attrList": [
-                                {"title": _editor([_sigil_para("弱点")]), "content": _editor([_sigil_para("火系")])}
+                                {"title": _editor([_para("弱点")]), "content": _editor([_para("火系")])}
                             ],
                         },
                     }
@@ -11130,6 +10513,7 @@ def _make_711586_cuihuang_monster() -> what_parse.ParsedArticle:
                 "children": [{"text": ""}],
             }
         ],
+        image_num=0,
     )
     payload["data"]["type"] = 3
     return what_parse.parse_detail(payload["data"], tree_path="/怪物图鉴/翠煌之刃")
@@ -11152,46 +10536,47 @@ def _make_strict_gt_and_lower_bound_sigil() -> what_parse.ParsedArticle:
     ]
     main_tiers = [(lv, [f"主位增伤{lv * 5}%。"], []) for lv in range(1, 7)]
     sub_tiers = [(lv, [f"获得强攻之音{lv + 1}个。"], []) for lv in range(9)]
-    payload = _sigil_payload(
+    payload = _sigil_detail(
         799001,
         "试炼回响",
         [
-            _sigil_fight_block([(1, 100, 1000), (90, 900, 9000)]),
+            _fight_block([(1, 100, 1000), (90, 900, 9000)]),
             _skill_block(
                 "主位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="试炼回响",
                         key="k_test_main",
-                        desc_paras=[_sigil_para(main_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(main_tiers),
+                        desc_paras=[_para(main_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(main_tiers),
                     ),
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="阶梯共鸣",
                         key="k_test_lb",
-                        desc_paras=[_sigil_para(tiers_sec1[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(tiers_sec1),
+                        desc_paras=[_para(tiers_sec1[0][1][0])],
+                        more_paras=_build_leveled_paras(tiers_sec1),
                     ),
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="严格大于",
                         key="k_test_gt",
-                        desc_paras=[_sigil_para(tiers_sec2[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(tiers_sec2),
+                        desc_paras=[_para(tiers_sec2[0][1][0])],
+                        more_paras=_build_leveled_paras(tiers_sec2),
                     ),
                 ],
             ),
             _skill_block(
                 "辅位效果",
                 [
-                    _sigil_skill_entry(
+                    _skill_entry(
                         name="强攻之音",
                         key="k_test_sub",
-                        desc_paras=[_sigil_para(sub_tiers[0][1][0])],
-                        more_paras=_sigil_build_leveled_paras(sub_tiers),
+                        desc_paras=[_para(sub_tiers[0][1][0])],
+                        more_paras=_build_leveled_paras(sub_tiers),
                     ),
                 ],
             ),
         ],
+        image_num=0,
     )
     return what_parse.parse_detail(payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/试炼回响")
 
@@ -11726,7 +11111,7 @@ class TestMissingFieldsAndSourceIsolation:
     def test_pool_pair_explicit_level_never_returns_fake_default_numbers(self, tmp_path: Path) -> None:
         # 角色 + pool_pair 指向 713854（C1 分档）与一个无分档旧夹具：显式 6 级不得由旧 helper 返回假数字
         db_path = tmp_path / "pair_sigil.sqlite3"
-        traveler_payload = _sigil_payload(
+        traveler_payload = _sigil_detail(
             713800,
             "薇洛(盛夏)",
             [
@@ -11736,9 +11121,9 @@ class TestMissingFieldsAndSourceIsolation:
                         {
                             "type": "character-profile",
                             "data": {
-                                "name": _editor([_sigil_para("薇洛(盛夏)")]),
+                                "name": _editor([_para("薇洛(盛夏)")]),
                                 "attrList": [
-                                    {"title": _editor([_sigil_para("武器")]), "content": _editor([_sigil_para("微笑警告")])}
+                                    {"title": _editor([_para("武器")]), "content": _editor([_para("微笑警告")])}
                                 ],
                             },
                         }
@@ -11746,10 +11131,11 @@ class TestMissingFieldsAndSourceIsolation:
                     "children": [{"text": ""}],
                 }
             ],
+            image_num=0,
         )
         traveler_payload["data"]["type"] = 1
         traveler_art = what_parse.parse_detail(traveler_payload["data"], tree_path="/旅人图鉴/薇洛(盛夏)")
-        pool_payload = _sigil_payload(712509, "角色卡池一览", [])
+        pool_payload = _sigil_detail(712509, "角色卡池一览", [], image_num=0)
         pool_art = what_parse.parse_detail(pool_payload["data"], tree_path="/游戏攻略/角色卡池一览")
         what_db.build_from_articles(db_path, [traveler_art, _make_713854_article(), pool_art])
         conn = what_db.open_db(str(db_path))
@@ -11777,22 +11163,23 @@ class TestMissingFieldsAndSourceIsolation:
 
     def test_legacy_unleveled_pool_pair_explicit_level_refuses_fake_desc(self, tmp_path: Path) -> None:
         # 缺 moreInfo 的秘纹在生产解析必须阻断；正式 v2 旧库即使有旧无档行，显式 6 级也不得拿无档 desc 冒充 Lv.6
-        legacy_sigil_payload = _sigil_payload(
+        legacy_sigil_payload = _sigil_detail(
             729250,
             "帐幕下的酣梦",
             [
                 _skill_block(
                     "主位效果",
-                    [_sigil_skill_entry(name="帐幕下的酣梦", desc_paras=[_sigil_para("印记伤害提升30%。")], include_more_key=False)],
+                    [_skill_entry(name="帐幕下的酣梦", desc_paras=[_para("印记伤害提升30%。")], include_more_key=False)],
                 ),
             ],
+            image_num=0,
         )
         with pytest.raises(what_parse.SigilParseError) as exc_info:
             what_parse.parse_detail(legacy_sigil_payload["data"], tree_path="/秘纹图鉴/秘纹图鉴/帐幕下的酣梦")
         assert exc_info.value.code == what_sigil_contract.SIGIL_ERR_MISSING_LEVEL
 
         db_path = tmp_path / "legacy_pair.sqlite3"
-        traveler_payload = _sigil_payload(
+        traveler_payload = _sigil_detail(
             715315,
             "优叶",
             [
@@ -11801,16 +11188,17 @@ class TestMissingFieldsAndSourceIsolation:
                     "data": [
                         {
                             "type": "character-profile",
-                            "data": {"name": _editor([_sigil_para("优叶")])},
+                            "data": {"name": _editor([_para("优叶")])},
                         }
                     ],
                     "children": [{"text": ""}],
                 }
             ],
+            image_num=0,
         )
         traveler_payload["data"]["type"] = 1
         traveler_art = what_parse.parse_detail(traveler_payload["data"], tree_path="/旅人图鉴/优叶")
-        pool_payload = _sigil_payload(712509, "角色卡池一览", [])
+        pool_payload = _sigil_detail(712509, "角色卡池一览", [], image_num=0)
         pool_art = what_parse.parse_detail(pool_payload["data"], tree_path="/游戏攻略/角色卡池一览")
         what_db.build_from_articles(db_path, [traveler_art, pool_art])
         conn = what_db.open_db(str(db_path))
@@ -12965,131 +12353,22 @@ def _traveler_nodes(name: str = "优叶") -> List[Dict[str, Any]]:
     ]
 
 
-def _full_sigil_nodes(name: str = "浮光") -> List[Dict[str, Any]]:
-    main_lines: List[str] = []
-    for lv in range(1, 7):
-        main_lines.extend([f"Lv{lv}", f"主位伤害提升{10 + lv * 5}%。"])
-    sec_lines: List[str] = []
-    for lv in range(1, 6):
-        sec_lines.extend(
-            [
-                f"Lv{lv}",
-                f"协奏爆发提升{5 * lv}%。",
-                "激活条件",
-                f"专注之音 ≥ Lv.{lv}",
-                f"技巧之音 ≥ Lv.{lv + 1}",
-            ]
-        )
-    sub_lines: List[str] = []
-    for lv in range(0, 9):
-        sub_lines.extend([f"Lv{lv}", f"进入星塔时，获得水之音{lv + 2}个，每个提升0.5%水系伤害。"])
-
+def _full_sigil_nodes() -> List[Dict[str, Any]]:
+    """发布闸门的不同简化样本：覆盖立绘、故事与坏 moreInfo 注入。"""
+    main = [(lv, f"主位伤害提升{10 + lv * 5}%。") for lv in range(1, 7)]
+    sec = [(lv, f"协奏爆发提升{5 * lv}%。", [("专注之音", f" ≥ Lv.{lv}"), ("技巧之音", f" ≥ Lv.{lv + 1}")])
+           for lv in range(1, 6)]
+    sub = [(lv, f"进入星塔时，获得水之音{lv + 2}个，每个提升0.5%水系伤害。") for lv in range(9)]
     return [
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "tab-info",
-                    "data": {
-                        "title": "",
-                        "tabList": [
-                            {"title": "秘纹立绘", "type": "image", "content": ["https://example.invalid/sigil_art.png"]}
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "skill-info",
-                    "data": {
-                        "title": "主位效果",
-                        "isShowTabs": False,
-                        "tabs": [],
-                        "skillList": [
-                            {
-                                "key": "k_main_1",
-                                "name": _publish_editor(["潮汐涌动"]),
-                                "desc": _publish_editor(["主位摘要"]),
-                                "moreInfo": _publish_editor(main_lines),
-                            },
-                            {
-                                "key": "k_sec_1",
-                                "name": _publish_editor(["三音共鸣"]),
-                                "desc": _publish_editor(["协奏摘要"]),
-                                "moreInfo": _publish_editor(sec_lines),
-                            },
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "skill-info",
-                    "data": {
-                        "title": "辅位效果",
-                        "isShowTabs": False,
-                        "tabs": [],
-                        "skillList": [
-                            {
-                                "key": "k_sub_1",
-                                "name": _publish_editor(["水之音"]),
-                                "desc": _publish_editor(["辅位摘要"]),
-                                "moreInfo": _publish_editor(sub_lines),
-                            }
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "fight-info",
-                    "data": {
-                        "title": "属性",
-                        "levelList": [
-                            {
-                                "level": 90,
-                                "levelInfoList": [
-                                    {"title": _publish_editor(["攻击"]), "content": _publish_editor(["981"])},
-                                ],
-                            }
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "skill-info",
-                    "data": {
-                        "title": "秘纹故事",
-                        "isShowTabs": False,
-                        "tabs": [],
-                        "skillList": [
-                            {
-                                "name": _publish_editor(["故事"]),
-                                "desc": _publish_editor(["这是浮光的秘纹故事正文，保留在独立秘纹故事卡片块中。"]),
-                            }
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
+        _tab_block("https://example.invalid/sigil_art.png"),
+        *_plain_sigil_effects(
+            main=("潮汐涌动", "k_main_1", "主位摘要", main),
+            secondary=("三音共鸣", "k_sec_1", "协奏摘要", sec),
+            sub=("水之音", "k_sub_1", "辅位摘要", sub), condition_label="激活条件",
+        ),
+        _panel_block([(90, [("攻击", "981")])]),
+        _skill_block("秘纹故事", [{"name": simple_editor("故事"),
+                                   "desc": simple_editor("这是浮光的秘纹故事正文，保留在独立秘纹故事卡片块中。")}]),
     ]
 
 
@@ -13242,125 +12521,34 @@ def _write_gamekee_snapshot(
     root: Path,
     entries: Sequence[Tuple[int, str, Optional[str], List[Dict[str, Any]]]],
 ) -> Path:
-    detail_dir = root / "raw" / "detail"
-    detail_dir.mkdir(parents=True, exist_ok=True)
-    (root / "raw" / "list").mkdir(parents=True, exist_ok=True)
-    groups: Dict[str, List[Tuple[int, str]]] = {}
-    targets: List[int] = []
-    for cid, name, section, nodes in entries:
-        targets.append(cid)
-        if section is not None:
-            groups.setdefault(section, []).append((cid, name))
-        detail_payload = {
-            "code": 0,
-            "msg": "成功",
-            "data": {
-                "id": cid,
-                "content_id": cid,
-                "type": 2,
-                "title": name,
-                "summary": "",
-                "entry_id": 9000 + cid,
-                "image_num": 0,
-                "word_count": 10,
-                "updated_at": 1000,
-                "content_json": json.dumps(nodes, ensure_ascii=False),
-            },
-        }
-        (detail_dir / f"{cid}.json").write_text(json.dumps(detail_payload, ensure_ascii=False), encoding="utf-8")
-
-    tree_data = []
-    for idx, (sec, items) in enumerate(groups.items()):
-        pid = 2000 + idx
-        tree_data.append(
-            {
-                "id": pid,
-                "name": sec,
-                "type": 1,
-                "child": [
-                    {
-                        "id": 3000 + idx * 100 + off,
-                        "name": name,
-                        "pid": pid,
-                        "content_id": cid,
-                        "type": 1,
-                        "child": None,
-                    }
-                    for off, (cid, name) in enumerate(items)
-                ],
-            }
-        )
-    (root / "raw" / "tree.json").write_text(
-        json.dumps({"code": 0, "msg": "成功", "data": tree_data}, ensure_ascii=False), encoding="utf-8"
+    return _write_gamekee_entries(
+        root, [(cid, name, section, 2, nodes) for cid, name, section, nodes in entries],
+        updated_at=1000, word_count=10, generated_at=_WIKI_FETCHED_AT,
     )
-    (root / "manifest.json").write_text(
-        json.dumps({"targets": targets, "generated_at": "2026-12-03T00:00:00+08:00"}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    return root
 
 
 def _wiki_traveler_doc(name: str = "优叶") -> Dict[str, Any]:
-    return {
-        "id": "139",
-        "name": name,
-        "star": "5",
-        "element": "水",
-        "faction": ["自由旅人"],
-        "position": ["先锋"],
-        "distance": "近战",
-        "archive": {"name": name, "birthday": "7月7日", "affiliation": "自由旅人"},
-        "talents": [{"name": "天赋一", "description": "水系伤害提升15%。"}],
-        "abilities": [{"name": "普攻", "effect": "普", "levels": [{"level": 1, "description": "造成100%水系伤害"}]}],
-        "potentials": [
-            {
-                "tag": "核心潜能",
-                "name": "潜能一",
-                "Build": f"{name}流派1",
-                "effect": "主控",
-                "levels": [{"level": 1, "description": "固定描述。"}],
-            }
-        ],
-        "gifts": {"hate": [], "prefer": []},
-        "dating": [],
-        "levelMap": {
-            "1": {"Hp": "100", "Atk": "100", "Def": "50", "CritRate": "5%", "CritPower": "150%"},
-            "90": {"Hp": "12000", "Atk": "7484", "Def": "300", "CritRate": "5%", "CritPower": "150%"},
-        },
-        "customAttrs": {},
-    }
+    doc = _wiki_integration_traveler_doc(name=name)
+    doc.update(
+        archive={"name": name, "birthday": "7月7日", "affiliation": "自由旅人"},
+        talents=[{"name": "天赋一", "description": "水系伤害提升15%。"}],
+        abilities=[{"name": "普攻", "effect": "普", "levels": _level_descriptions([(1, "造成100%水系伤害")])}],
+        potentials=[{"tag": "核心潜能", "name": "潜能一", "Build": f"{name}流派1", "effect": "主控",
+                     "levels": _level_descriptions([(1, "固定描述。")])}],
+        levelMap={"1": _traveler_stats("100", "100", "50"), "90": _traveler_stats("12000", "7484", "300")},
+    )
+    return doc
 
 
 def _wiki_item_doc(name: str = "奢豪风枪") -> Dict[str, Any]:
-    return {
-        "id": "33033",
-        "name": name,
-        "desc": "用于赠礼，可提升旅人2000点默契。",
-        "icon": "https://example.invalid/item_33033.png",
-        "rarity": 2,
-        "literary": "装点门面的利器。",
-    }
+    return _wiki_db_item_doc(game_id="33033", name=name, rarity=2, literary="装点门面的利器。",
+                             icon="https://example.invalid/item_33033.png")
 
 
 def _wiki_sigil_doc(name: str = "泡沫") -> Dict[str, Any]:
-    return {
-        "id": "212008",
-        "name": name,
-        "note": ["水之音"],
-        "noteId": ["90018"],
-        "star": "3",
-        "tags": ["801"],
-        "avatar": "avatar.png",
-        "poster": "poster.png",
-        "element": "水",
-        "elementId": "1",
-        "position": ["元素"],
-        "levelMap": {"1": {"main_attname": "攻击力", "main_attvalue": "5", "sub_attname": "生命", "sub_attvalue": "50"}},
-        "mainEffects": [{"name": "涌水泡沫", "levels": [{"level": "1", "description": "水伤提升6%。"}]}],
-        "secondaryEffects": [],
-        "subEffects": [],
-        "customAttrs": {},
-    }
+    doc = _wiki_query_sigil_doc(name=name, panel_levels=(1,), main_levels=(("1", "水伤提升6%。"),), sub_effects=[])
+    del doc["mainEffects"][0]["icons"]
+    return doc
 
 
 def _write_wiki_snapshot(
@@ -13373,79 +12561,28 @@ def _write_wiki_snapshot(
     totals_pages_override: Optional[int] = None,
     traveler_revid: int = 5101,
 ) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
     specs = {
-        3000: (5001, "旅人详情:优叶", "旅人详情", _wiki_traveler_doc("优叶"), traveler_revid),
-        3002: (5003, "秘纹详情:泡沫", "秘纹详情", _wiki_sigil_doc("泡沫"), 5103),
-        3004: (5002, "道具详情:奢豪风枪", "道具详情", _wiki_item_doc("奢豪风枪"), 5102),
+        3000: (5001, "旅人详情", _wiki_traveler_doc("优叶"), traveler_revid),
+        3002: (5003, "秘纹详情", _wiki_sigil_doc("泡沫"), 5103),
+        3004: (5002, "道具详情", _wiki_item_doc("奢豪风枪"), 5102),
     }
-    pages_meta: List[Dict[str, Any]] = []
-    ns_counts: Dict[int, int] = {}
+    pages = []
+    labels = {}
     for ns in namespaces:
-        pageid, title, _label, doc, revid = specs[ns]
-        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
-        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
-        dest = root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(raw)
-        ns_counts[ns] = ns_counts.get(ns, 0) + 1
-        pages_meta.append(
-            {
-                "ns": ns,
-                "pageid": pageid,
-                "title": title,
-                "revid": revid,
-                "rev_timestamp": "2026-12-03T00:00:00Z",
-                "body_sha256": hashlib.sha256(raw).hexdigest(),
-                "body_bytes": len(raw),
-                "body_path": rel,
-                "fetched_at": "2026-12-03T00:00:00+08:00",
-            }
-        )
-
-    ns_rows = []
-    for ns in namespaces:
-        scanned = (scanned_override or {}).get(ns, ns_counts.get(ns, 0))
-        ns_rows.append(
-            {
-                "ns": ns,
-                "label": specs[ns][2],
-                "title_prefix": f"{specs[ns][2]}:",
-                "content_batch": 8 if ns == 3000 else 50,
-                "scanned": scanned,
-                "reused": 0,
-                "fetched": ns_counts.get(ns, 0),
-                "removed": [],
-            }
-        )
-
-    manifest: Dict[str, Any] = {
-        "schema": "what-wiki-snapshot/1",
-        "source": "xtlrwiki",
-        "api_base": "https://www.xtlrwiki.cc/api.php",
-        "generated_at": "2026-12-03T00:00:00+08:00",
-        "partial": partial,
-        "namespaces": ns_rows,
-        "totals": {
-            "pages": len(pages_meta) if totals_pages_override is None else totals_pages_override,
-            "reused": 0,
-            "fetched": len(pages_meta),
-            "removed": 0,
-        },
-        "anomalies": [],
-        "pages": pages_meta,
-    }
-    if source_policy is not None:
-        manifest["source_policy"] = source_policy
-    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-    return root
+        pageid, label, doc, revid = specs[ns]
+        labels[ns] = label
+        pages.append((ns, pageid, f"{label}:{doc['name']}", revid, doc))
+    return _write_wiki_pages(
+        root, pages, source_policy=source_policy, partial=partial, labels=labels,
+        scanned_override=scanned_override, totals_pages_override=totals_pages_override,
+    )
 
 
 # ---------------------------------------------------------------- 1. 资产与正例：两族建库 & GameKee 秘纹卡
 
 
 def test_connections_asset_uses_two_active_wiki_namespaces() -> None:
-    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    cfg = _load_test_connections()
     ws = cfg["wiki_sources"]
     assert ws["traveler_ns"] == 3000
     assert ws["item_ns"] == 3004
@@ -13461,7 +12598,7 @@ def test_connections_asset_uses_two_active_wiki_namespaces() -> None:
 def test_dual_source_online_and_offline_build_succeeds_and_projects_rep_sigil_card(tmp_path: Path) -> None:
     gk_entries = [
         (700001, "优叶", "旅人图鉴", _traveler_nodes("优叶")),
-        (713854, "浮光", "秘纹图鉴", _full_sigil_nodes("浮光")),
+        (713854, "浮光", "秘纹图鉴", _full_sigil_nodes()),
         (712509, "角色卡池一览", "攻略区", _pool_table_nodes()),
     ]
     gk_snap = _write_gamekee_snapshot(tmp_path / "gk_snap", gk_entries)
@@ -13576,7 +12713,7 @@ def test_dual_source_online_and_offline_build_succeeds_and_projects_rep_sigil_ca
 def test_offline_gamekee_only_explicit_mode_disclosed_and_clean(tmp_path: Path) -> None:
     gk_snap = _write_gamekee_snapshot(
         tmp_path / "gk",
-        [(713854, "浮光", "秘纹图鉴", _full_sigil_nodes("浮光"))],
+        [(713854, "浮光", "秘纹图鉴", _full_sigil_nodes())],
     )
     build_dir = tmp_path / "gk_only_out"
     rc = what_offline.main(["--snapshot", str(gk_snap), "--build-dir", str(build_dir), "build"])
@@ -13918,94 +13055,11 @@ def test_verify_staging_rejects_fts_and_source_evidence_contamination(tmp_path: 
 
 
 def _write_v2_generation(root: Path) -> Tuple[str, bytes]:
-    root.mkdir(parents=True, exist_ok=True)
     name = "kb-20261126T000000Z"
-    db_path = root / f"{name}.sqlite3"
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(
-        """
-        PRAGMA journal_mode = DELETE;
-        PRAGMA user_version = 2;
-        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE article(
-          content_id INTEGER PRIMARY KEY,
-          title TEXT NOT NULL,
-          title_alt TEXT,
-          title_alt_source TEXT,
-          summary TEXT,
-          list_entry_id INTEGER,
-          type INTEGER,
-          category TEXT,
-          tree_path TEXT,
-          list_updated_at INTEGER,
-          detail_updated_at INTEGER,
-          word_count INTEGER,
-          image_num INTEGER,
-          availability TEXT NOT NULL,
-          schema TEXT,
-          source_url TEXT NOT NULL,
-          entity_kind TEXT NOT NULL,
-          entity_name TEXT NOT NULL,
-          entity_name_src TEXT NOT NULL,
-          stat_labels_json TEXT,
-          notes_json TEXT,
-          blocks_json TEXT,
-          raw_sha256 TEXT NOT NULL,
-          raw_gzip BLOB,
-          doc_role TEXT NOT NULL DEFAULT 'article',
-          discovery_source TEXT NOT NULL DEFAULT 'manifest',
-          last_checked_at TEXT,
-          server_id TEXT
-        );
-        CREATE TABLE entity(
-          entity_id INTEGER PRIMARY KEY,
-          source_key TEXT NOT NULL UNIQUE,
-          kind TEXT NOT NULL,
-          canonical_name TEXT NOT NULL,
-          content_id INTEGER,
-          entry_id INTEGER,
-          source_path TEXT NOT NULL
-        );
-        CREATE TABLE fact(
-          entity_id INTEGER NOT NULL,
-          field_key TEXT NOT NULL,
-          qualifier TEXT NOT NULL DEFAULT '',
-          ordinal INTEGER NOT NULL,
-          source_path TEXT NOT NULL,
-          value_text TEXT NOT NULL,
-          extra_json TEXT
-        );
-        """
-    )
-    conn.execute(
-        "INSERT INTO article(content_id,title,availability,source_url,entity_kind,entity_name,entity_name_src,raw_sha256) "
-        "VALUES(?,?,?,?,?,?,?,?)",
-        (700001, "优叶", "ok", "https://www.gamekee.com/stellasora/700001.html", "traveler", "优叶", "title", "a" * 64),
-    )
-    conn.execute(
-        "INSERT INTO entity VALUES(1, 'traveler:700001', 'traveler', '优叶', 700001, NULL, '/')"
-    )
-    conn.execute(
-        "INSERT INTO fact VALUES(1, 'birthday', '', 1, '/', '7月7日', NULL)"
-    )
-    conn.commit()
-    conn.close()
-
-    ptr = {
-        "schema": what_library.POINTER_SCHEMA,
-        "generation": name,
-        "db_file": f"{name}.sqlite3",
-        "built_at": "2026-11-26T00:00:00+00:00",
-        "last_verified": "2026-11-26T00:00:00+00:00",
-        "articles": 1,
-        "listed": 1,
-        "coverage": {},
-        "mode": "lexical_only",
-        "schema_version": 2,
-    }
-    raw = json.dumps(ptr, ensure_ascii=False, indent=1).encode("utf-8")
-    (root / what_library.POINTER_NAME).write_bytes(raw)
-    return name, raw
+    with _new_v2_db(root / f"{name}.sqlite3", minimal=True) as conn:
+        _insert_v2_traveler(conn, 700001, "优叶", entry_id=None, minimal=True)
+        conn.execute("INSERT INTO fact VALUES(1, 'birthday', '', 1, '/', '7月7日', NULL)")
+    return _write_v2_pointer(root, name, 26, mode="lexical_only")
 
 
 def test_a5_legacy_dev_v3_without_or_wrong_policy_rejected_and_formal_v2_readable(tmp_path: Path) -> None:
@@ -14299,7 +13353,7 @@ def test_audit_wiki_snapshot_and_no_fallback_to_gamekee_only_on_failure(tmp_path
 
 def test_713854_empty_more_info_blocks_offline_and_staging_with_sigil_missing_level(tmp_path: Path) -> None:
     """将 713854 主位 moreInfo.data 置空后，离线 parse_snapshot 与 validate_staging 均阻断并暴露 sigil_missing_level。"""
-    bad_nodes = _full_sigil_nodes("浮光掠影")
+    bad_nodes = _full_sigil_nodes()
     bad_nodes[1]["data"][0]["data"]["skillList"][0]["moreInfo"]["data"] = []
     gk_snap = _write_gamekee_snapshot(
         tmp_path / "gk_bad_713854",
@@ -15116,78 +14170,22 @@ async def test_cancel_between_batches_and_during_commit_transaction(
 # ---------------------------------------------------------------- 1.6.1 replay coverage
 
 
-def _replay_para(text: str = "") -> Dict[str, Any]:
-    return {"type": "paragraph", "children": [{"text": text}]}
-
-
 def _replay_build_leveled_paras(
     tiers: Sequence[Tuple[int, Sequence[str], Sequence[str]]],
 ) -> List[Dict[str, Any]]:
-    paras: List[Dict[str, Any]] = []
-    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
-        if idx > 0:
-            paras.append(_replay_para(""))
-        paras.append(_replay_para(f"Lv{lv}"))
-        for line in body_lines:
-            paras.append(_replay_para(line))
-        if cond_lines:
-            paras.append(_replay_para("激活条件："))
-            for cline in cond_lines:
-                paras.append(_replay_para(cline))
-    return paras
-
-
-def _replay_skill_entry(
-    *,
-    name: str,
-    key: str,
-    more_paras: Sequence[Dict[str, Any]],
-) -> Dict[str, Any]:
-    return {
-        "key": key,
-        "name": _editor([_replay_para(name)]),
-        "desc": _editor([_replay_para(f"{name}简述")]),
-        "moreInfo": _editor(more_paras),
-    }
-
-
-def _replay_fight_block(levels: Sequence[Tuple[int, int, int]]) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "fight-info",
-                "data": {
-                    "title": "属性",
-                    "levelList": [
-                        {
-                            "level": lv,
-                            "levelInfoList": [
-                                {"title": _editor([_replay_para("攻击")]), "content": _editor([_replay_para(str(atk))])},
-                                {"title": _editor([_replay_para("生命")]), "content": _editor([_replay_para(str(hp))])},
-                            ],
-                        }
-                        for lv, atk, hp in levels
-                    ],
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
+    return _build_leveled_paras([
+        (lv, lines, [(condition, None) for condition in conditions]) for lv, lines, conditions in tiers
+    ], bold_headers=False)
 
 
 def _build_temp_dual_db(tmp_path: Path) -> Path:
     """用 GameKee (C1 秘纹) + 两族 xtlrwiki (3000/3004) 离线构建临时正式库。"""
-    gk_root = tmp_path / "gk"
-    (gk_root / "raw" / "list").mkdir(parents=True)
-    (gk_root / "raw" / "detail").mkdir(parents=True)
-
     fuguang_blocks = [
-        _replay_fight_block([(1, 100, 500), (90, 981, 12000)]),
+        _fight_block([(1, 100, 500), (90, 981, 12000)]),
         _skill_block(
             "主位效果",
             [
-                _replay_skill_entry(
+                _summary_sigil_entry(
                     name="浮光掠影",
                     key="fg_main",
                     more_paras=_replay_build_leveled_paras(
@@ -15199,7 +14197,7 @@ def _build_temp_dual_db(tmp_path: Path) -> Path:
                         ]
                     ),
                 ),
-                _replay_skill_entry(
+                _summary_sigil_entry(
                     name="白沙映日",
                     key="fg_sec_1",
                     more_paras=_replay_build_leveled_paras(
@@ -15222,7 +14220,7 @@ def _build_temp_dual_db(tmp_path: Path) -> Path:
         _skill_block(
             "辅位效果",
             [
-                _replay_skill_entry(
+                _summary_sigil_entry(
                     name="水之音",
                     key="fg_sub_1",
                     more_paras=_replay_build_leveled_paras(
@@ -15249,7 +14247,7 @@ def _build_temp_dual_db(tmp_path: Path) -> Path:
         _skill_block(
             "主位效果",
             [
-                _replay_skill_entry(
+                _summary_sigil_entry(
                     name="诅咒爱河",
                     key="zz_main",
                     more_paras=_replay_build_leveled_paras(
@@ -15261,7 +14259,7 @@ def _build_temp_dual_db(tmp_path: Path) -> Path:
         _skill_block(
             "辅位效果",
             [
-                _replay_skill_entry(
+                _summary_sigil_entry(
                     name="暗之音",
                     key="zz_sub",
                     more_paras=_replay_build_leveled_paras(
@@ -15272,250 +14270,113 @@ def _build_temp_dual_db(tmp_path: Path) -> Path:
         ),
     ]
 
-    gk_targets = [
-        (713854, "浮光掠影", fuguang_blocks),
-        (710004, "诅咒爱河", zuzhou_blocks),
-    ]
-    tree_children = []
-    list_rows = []
-    for idx, (cid, title, blocks) in enumerate(gk_targets):
-        tree_children.append(
-            {"id": 2000 + idx, "name": title, "pid": 1000, "content_id": cid, "type": 1, "child": None}
-        )
-        list_rows.append({"id": cid, "title": title, "type": 4, "entry_id": 2000 + idx, "updated_at": 1795000000})
-        detail = {
-            "code": 0,
-            "msg": "成功",
-            "data": {
-                "id": cid,
-                "content_id": cid,
-                "type": 4,
-                "title": title,
-                "image_num": 0,
-                "word_count": 300,
-                "updated_at": 1795000000,
-                "content_json": json.dumps(blocks, ensure_ascii=False),
-            },
-        }
-        (gk_root / "raw" / "detail" / f"{cid}.json").write_text(
-            json.dumps(detail, ensure_ascii=False), encoding="utf-8"
-        )
+    gk_root = _write_gamekee_entries(tmp_path / "gk", [
+        (713854, "浮光掠影", "秘纹图鉴", 4, fuguang_blocks),
+        (710004, "诅咒爱河", "秘纹图鉴", 4, zuzhou_blocks),
+    ], updated_at=1795000000, word_count=300, list_page=True, group_per_entry=False, parent_id=1000, child_id=2000)
+    traveler = _wiki_query_traveler_doc(panel_levels=(90,))
+    traveler.update(
+        archive={"name": "艾蕾", "birthday": "3月21日", "affiliation": "自由旅人"},
+        talents=[{"icon": "", "name": "特殊清扫工具", "background": "1", "description": "暴击率提升15%"}],
+        abilities=[], potentials=[], gifts={"prefer": [], "hate": []},
+    )
+    wiki_root = _write_wiki_pages(tmp_path / "wiki", [
+        (3000, 5001, "旅人详情:艾蕾", 5101, traveler),
+        (3004, 5002, "道具详情:罐装干劲汽水", 5102, _wiki_db_item_doc(
+            game_id="33001", name="罐装干劲汽水", desc="使用后可回复30点干劲。", icon="https://example.invalid/soda.png",
+            rarity=2, literary="声名远扬的能量饮料！",
+        )),
+    ], bare_namespaces=True)
+    return _build_dual_offline(gk_root, wiki_root, tmp_path / "build")
 
-    (gk_root / "raw" / "tree.json").write_text(
-        json.dumps(
-            {
-                "code": 0,
-                "data": [{"id": 1000, "name": "秘纹图鉴", "type": 1, "child": tree_children}],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    (gk_root / "raw" / "list" / "page_001.json").write_text(
-        json.dumps({"code": 0, "data": list_rows}, ensure_ascii=False), encoding="utf-8"
-    )
-    (gk_root / "manifest.json").write_text(
-        json.dumps({"targets": [cid for cid, _, _ in gk_targets]}, ensure_ascii=False), encoding="utf-8"
-    )
 
-    wiki_root = tmp_path / "wiki"
-    wiki_pages_spec = [
-        (
-            3000,
-            5001,
-            "旅人详情:艾蕾",
-            5101,
-            {
-                "id": "139",
-                "name": "艾蕾",
-                "star": "5",
-                "element": "水",
-                "elementId": "1",
-                "faction": ["自由旅人"],
-                "position": ["先锋"],
-                "distance": "近战",
-                "archive": {"name": "艾蕾", "birthday": "3月21日", "affiliation": "自由旅人"},
-                "talents": [{"icon": "", "name": "特殊清扫工具", "background": "1", "description": "暴击率提升15%"}],
-                "abilities": [],
-                "potentials": [],
-                "gifts": {"prefer": [], "hate": []},
-                "dating": [],
-                "levelMap": {"90": {"Hp": "7484", "Atk": "999", "Def": "190", "CritRate": "5%", "CritPower": "150%"}},
-                "customAttrs": {},
-            },
-        ),
-        (
-            3004,
-            5002,
-            "道具详情:罐装干劲汽水",
-            5102,
-            {
-                "id": "33001",
-                "name": "罐装干劲汽水",
-                "desc": "使用后可回复30点干劲。",
-                "icon": "https://example.invalid/soda.png",
-                "rarity": 2,
-                "literary": "声名远扬的能量饮料！",
-            },
-        ),
-    ]
-    manifest_pages = []
-    ns_counts: Dict[int, int] = {}
-    for ns, pageid, title, revid, doc in wiki_pages_spec:
-        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
-        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
-        dest = wiki_root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(raw)
-        ns_counts[ns] = ns_counts.get(ns, 0) + 1
-        manifest_pages.append(
-            {
-                "ns": ns,
-                "pageid": pageid,
-                "title": title,
-                "revid": revid,
-                "rev_timestamp": "2026-12-03T00:00:00Z",
-                "body_sha256": hashlib.sha256(raw).hexdigest(),
-                "body_bytes": len(raw),
-                "body_path": rel,
-                "fetched_at": "2026-12-03T00:00:00+08:00",
-            }
-        )
-    (wiki_root / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema": "what-wiki-snapshot/1",
-                "source": "xtlrwiki",
-                "source_policy": what_source_policy.SOURCE_POLICY,
-                "api_base": "https://www.xtlrwiki.cc/api.php",
-                "generated_at": "2026-12-03T00:00:00+08:00",
-                "partial": False,
-                "namespaces": [{"ns": ns, "scanned": n, "removed": []} for ns, n in sorted(ns_counts.items())],
-                "totals": {"pages": len(manifest_pages), "reused": 0, "fetched": len(manifest_pages), "removed": 0},
-                "anomalies": [],
-                "pages": manifest_pages,
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
-    build_dir = tmp_path / "build"
-    rc = what_offline.main(
-        ["--snapshot", str(gk_root), "--wiki-snapshot", str(wiki_root), "--build-dir", str(build_dir), "build"]
-    )
-    assert rc == 0
+def _build_dual_offline(gk_root: Path, wiki_root: Path, build_dir: Path) -> Path:
+    assert what_offline.main([
+        "--snapshot", str(gk_root), "--wiki-snapshot", str(wiki_root), "--build-dir", str(build_dir), "build",
+    ]) == what_offline.EXIT_OK
     return build_dir / "what.sqlite3"
+
+
+def _gamekee_article_url(cid: int) -> str:
+    return f"https://www.gamekee.com/stellasora/{cid}.html"
+
+
+def _wiki_revision_url(revid: int) -> str:
+    return f"https://www.xtlrwiki.cc/index.php?oldid={revid}"
+
+
+def _replay_case(case_id: str, round_number: int, status: str, query: str, **expect: Any) -> Dict[str, Any]:
+    return {"id": case_id, "round": round_number, "query": query, "expect": {"status": status, **expect}}
 
 
 def _round1_cases() -> List[Dict[str, Any]]:
     return [
-        {
-            "id": "Q20-main6",
-            "query": "《浮光掠影》6级主位效果是什么？",
-            "round": 1,
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["主位效果"],
-                "levels": [6],
-                "numbers": ["40%", "30%"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc", "已激活"],
-            },
-        },
-        {
-            "id": "Q20-sub-default",
-            "query": "《浮光掠影》辅位效果是什么？",
-            "round": 1,
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["辅位效果"],
-                "levels": [0],
-                "numbers": ["2", "0.3%"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc"],
-            },
-        },
-        {
-            "id": "Q20-sub0-to-8",
-            "query": "《浮光掠影》0级到8级辅位效果各是什么？",
-            "round": 1,
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["辅位效果"],
-                "levels": [0, 8],
-                "numbers": ["2", "0.3%", "4", "1.0%"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc"],
-            },
-        },
-        {
-            "id": "Q20-panel90",
-            "query": "《浮光掠影》90级攻击是多少？",
-            "round": 1,
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["攻击"],
-                "levels": [90],
-                "numbers": ["981"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc"],
-            },
-        },
-        {
-            "id": "Q23-partial-notes",
-            "query": "《浮光掠影》激活白沙映日只知道强攻之音30级，其他音符未知，能开吗？",
-            "round": 1,
-            "expect": {
-                "status": "not_found",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["白沙映日", "水之音", "幸运之音"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["已满足激活条件", "已确认下限"],
-            },
-        },
-        {
-            "id": "Q26-missing-panel",
-            "query": "诅咒爱河90级攻击多少？",
-            "round": 1,
-            "expect": {
-                "status": "not_found",
-                "subjects": ["诅咒爱河"],
-                "matched_cids": [710004],
-                "required_urls": ["https://www.gamekee.com/stellasora/710004.html"],
-                "forbidden": ["981"],
-            },
-        },
-        {
-            "id": "R1-wiki-traveler",
-            "query": "艾蕾90级攻击力多少？",
-            "round": 1,
-            "expect": {
-                "status": "ok",
-                "subjects": ["艾蕾"],
-                "numbers": ["999"],
-                "levels": [90],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=5101"],
-            },
-        },
-        {
-            "id": "R2-placeholder",
-            "query": "不存在的第二轮占位题",
-            "round": 2,
-            "expect": {
-                "status": "ok",
-                "numbers": ["999999"],
-            },
-        },
+        _replay_case("Q20-main6", 1, "ok",
+            "《浮光掠影》6级主位效果是什么？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["主位效果"],
+            levels=[6],
+            numbers=["40%", "30%"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc", "已激活"],
+        ),
+        _replay_case("Q20-sub-default", 1, "ok",
+            "《浮光掠影》辅位效果是什么？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["辅位效果"],
+            levels=[0],
+            numbers=["2", "0.3%"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc"],
+        ),
+        _replay_case("Q20-sub0-to-8", 1, "ok",
+            "《浮光掠影》0级到8级辅位效果各是什么？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["辅位效果"],
+            levels=[0, 8],
+            numbers=["2", "0.3%", "4", "1.0%"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc"],
+        ),
+        _replay_case("Q20-panel90", 1, "ok",
+            "《浮光掠影》90级攻击是多少？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["攻击"],
+            levels=[90],
+            numbers=["981"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc"],
+        ),
+        _replay_case("Q23-partial-notes", 1, "not_found",
+            "《浮光掠影》激活白沙映日只知道强攻之音30级，其他音符未知，能开吗？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["白沙映日", "水之音", "幸运之音"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["已满足激活条件", "已确认下限"],
+        ),
+        _replay_case("Q26-missing-panel", 1, "not_found",
+            "诅咒爱河90级攻击多少？",
+            subjects=["诅咒爱河"],
+            matched_cids=[710004],
+            required_urls=[_gamekee_article_url(710004)],
+            forbidden=["981"],
+        ),
+        _replay_case("R1-wiki-traveler", 1, "ok",
+            "艾蕾90级攻击力多少？",
+            subjects=["艾蕾"],
+            numbers=["999"],
+            levels=[90],
+            required_urls=[_wiki_revision_url(5101)],
+        ),
+        _replay_case("R2-placeholder", 2, "ok",
+            "不存在的第二轮占位题",
+            numbers=["999999"],
+        ),
     ]
 
 
@@ -15768,7 +14629,7 @@ def test_replay_161_round2_includes_round1_and_cooccur_rejects_stitching(
 
 
 def test_connections_asset_preserves_existing_and_adds_c5_topics() -> None:
-    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    cfg = _load_test_connections()
 
     # 1) 保留 WP4 的 wiki_sources / wiki_entity_links 与既有关系配置
     ws = cfg["wiki_sources"]
@@ -15830,7 +14691,7 @@ def test_connections_asset_preserves_existing_and_adds_c5_topics() -> None:
 
 
 def test_concept_glossary_c5_schema_and_complete_coverage() -> None:
-    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    cfg = _load_test_connections()
     entries = what_cards.parse_glossary_entries(cfg)
     by_alias = {e.alias: e for e in entries}
 
@@ -15971,7 +14832,7 @@ def test_glossary_and_topic_validation_rejects_malformed_c5_entries(tmp_path: Pa
 
 
 def test_glossary_ascii_word_boundary_exact_vs_analogy_and_protected_spans() -> None:
-    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    cfg = _load_test_connections()
 
     # 1) ASCII 词界：独立 Q/R/E（大小写）命中；单词内 q/r/e 绝不误命中
     assert what_cards.expand_glossary_terms("优叶Q技能和e倍率还有r多少", cfg) == ["绝招", "主控技", "援护技"]
@@ -16012,7 +14873,7 @@ def test_glossary_ascii_word_boundary_exact_vs_analogy_and_protected_spans() -> 
 
 
 def test_build_jieba_vocab_uses_exact_glossary_and_new_topic_triggers() -> None:
-    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    cfg = _load_test_connections()
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     what_db.create_schema(conn)
@@ -16108,7 +14969,7 @@ def test_heart_key_isolation_and_dual_source_same_body_retain_both_provenances(t
         shared_identical_body
     )
 
-    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    cfg = _load_test_connections()
     item_page = _make_wiki_item(
         pageid=901,
         game_id="33051",
@@ -16172,7 +15033,7 @@ def test_heart_key_isolation_and_dual_source_same_body_retain_both_provenances(t
 
 def test_no_wiki_sigil_resurrection_and_heart_library_has_no_operational_claims(tmp_path: Path) -> None:
     """确认不复活任何 wiki 秘纹卡片，且 HeartLibrary 外部参考卡不写入可代替游戏内操作的假文案。"""
-    cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+    cfg = _load_test_connections()
     heart_library_art = _make_gamekee_article(
         702541,
         title="HeartLibrary",
@@ -16266,132 +15127,37 @@ def test_no_wiki_sigil_resurrection_and_heart_library_has_no_operational_claims(
 
 
 def _synthetic_c5_glossary() -> List[Dict[str, Any]]:
+    def glossary(
+        alias: str,
+        canonical: str,
+        context: str,
+        fields: Sequence[str],
+        *,
+        kinds: Sequence[str] = ("traveler",),
+        boundary: str = "zh_longest",
+        relation: str = "exact",
+        target_kind: str = "field",
+    ) -> Dict[str, Any]:
+        return {"alias": alias, "canonical": canonical, "relation": relation,
+                "targets": [{"kind": target_kind, "value": field} for field in fields],
+                "kinds": list(kinds), "context": context, "boundary": boundary}
+
+    combat_fields = ("traveler.ability.main", "traveler.ability.support")
     return [
-        {
-            "alias": "Q",
-            "canonical": "绝招",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
-            "kinds": ["traveler"],
-            "context": "ability",
-            "boundary": "ascii_word",
-        },
-        {
-            "alias": "R",
-            "canonical": "绝招",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
-            "kinds": ["traveler"],
-            "context": "ability",
-            "boundary": "ascii_word",
-        },
-        {
-            "alias": "大招",
-            "canonical": "绝招",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
-            "kinds": ["traveler"],
-            "context": "ability",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "E",
-            "canonical": "主控技/援护技",
-            "relation": "exact",
-            "targets": [
-                {"kind": "field", "value": "traveler.ability.main"},
-                {"kind": "field", "value": "traveler.ability.support"},
-            ],
-            "kinds": ["traveler"],
-            "context": "ability",
-            "boundary": "ascii_word",
-        },
-        {
-            "alias": "战技",
-            "canonical": "主控技/援护技",
-            "relation": "exact",
-            "targets": [
-                {"kind": "field", "value": "traveler.ability.main"},
-                {"kind": "field", "value": "traveler.ability.support"},
-            ],
-            "kinds": ["traveler"],
-            "context": "ability",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "普攻伤害加成",
-            "canonical": "普攻伤害",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "stat.normal_damage"}],
-            "kinds": ["sigil", "traveler"],
-            "context": "panel",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "普攻伤害",
-            "canonical": "普攻伤害",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "stat.normal_damage"}],
-            "kinds": ["sigil"],
-            "context": "panel",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "普攻",
-            "canonical": "普攻",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "traveler.ability.normal"}],
-            "kinds": ["traveler"],
-            "context": "ability",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "平A",
-            "canonical": "普攻",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "traveler.ability.normal"}],
-            "kinds": ["traveler"],
-            "context": "ability",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "后台",
-            "canonical": "援护",
-            "relation": "exact",
-            "targets": [{"kind": "field", "value": "traveler.ability.support"}],
-            "kinds": ["traveler"],
-            "context": "position",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "体力",
-            "canonical": "干劲",
-            "relation": "exact",
-            "targets": [{"kind": "entity", "value": "干劲"}],
-            "kinds": [],
-            "context": "game",
-            "boundary": "zh_longest",
-        },
-        {
-            "alias": "圣遗物",
-            "canonical": "纹章",
-            "relation": "analogy_only",
-            "targets": [{"kind": "field", "value": "sigil.main_effect"}],
-            "kinds": ["sigil"],
-            "context": "any",
-            "boundary": "zh_longest",
-        },
+        *(glossary(alias, "绝招", "ability", ("traveler.ability.ultimate",), boundary=boundary)
+          for alias, boundary in (("Q", "ascii_word"), ("R", "ascii_word"), ("大招", "zh_longest"))),
+        glossary("E", "主控技/援护技", "ability", combat_fields, boundary="ascii_word"),
+        glossary("战技", "主控技/援护技", "ability", combat_fields),
+        glossary("普攻伤害加成", "普攻伤害", "panel", ("stat.normal_damage",), kinds=("sigil", "traveler")),
+        glossary("普攻伤害", "普攻伤害", "panel", ("stat.normal_damage",), kinds=("sigil",)),
+        *(glossary(alias, "普攻", "ability", ("traveler.ability.normal",)) for alias in ("普攻", "平A")),
+        glossary("后台", "援护", "position", ("traveler.ability.support",)),
+        glossary("体力", "干劲", "game", ("干劲",), kinds=(), target_kind="entity"),
+        glossary("圣遗物", "纹章", "any", ("sigil.main_effect",), kinds=("sigil",), relation="analogy_only"),
     ]
 
 
 # ---------------------------------------------------------------- 合成库夹具构造器
-
-
-def _fields_para(text: str = "", *, bold: bool = False) -> Dict[str, Any]:
-    leaf: Dict[str, Any] = {"text": text}
-    if bold:
-        leaf["bold"] = True
-    return {"type": "paragraph", "children": [leaf]}
 
 
 def _gk_sigil_article() -> what_parse.ParsedArticle:
@@ -16402,100 +15168,16 @@ def _gk_sigil_article() -> what_parse.ParsedArticle:
     ]
     tiers_sub = [(lv, [f"获得强攻之音{lv + 2}个。"], []) for lv in range(9)]
 
-    def _build_paras(
-        tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
-    ) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
-        for idx, (lv, lines, conds) in enumerate(tiers):
-            if idx > 0:
-                out.append(_fields_para(""))
-            out.append(_fields_para(f"Lv{lv}", bold=True))
-            for line in lines:
-                out.append(_fields_para(line))
-            if conds:
-                out.append(_fields_para("激活条件：", bold=True))
-                for ctext, _ in conds:
-                    out.append(_fields_para(ctext))
-        return out
+    # WP8 使用独立的短文本与数值，覆盖过短条件列表和 90 级副属性。
+    def entry(name: str, key: str, tiers: _SigilTiers) -> Dict[str, Any]:
+        return {"name": simple_editor(name), "key": key, "desc": simple_editor(tiers[0][1][0]),
+                "moreInfo": _editor(_build_leveled_paras(tiers))}
 
-    def _entry(name: str, key: str, tiers: Sequence[Any]) -> Dict[str, Any]:
-        return {
-            "name": _editor([_fields_para(name)]),
-            "key": key,
-            "desc": _editor([_fields_para(tiers[0][1][0])]),
-            "moreInfo": _editor(_build_paras(tiers)),
-        }
-
-    blocks = [
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "fight-info",
-                    "data": {
-                        "title": "属性",
-                        "levelList": [
-                            {
-                                "level": 90,
-                                "levelInfoList": [
-                                    {"title": _editor([_fields_para("攻击")]), "content": _editor([_fields_para("981")])},
-                                    {"title": _editor([_fields_para("生命")]), "content": _editor([_fields_para("11730")])},
-                                    {"title": _editor([_fields_para("普攻伤害")]), "content": _editor([_fields_para("35%")])},
-                                    {"title": _editor([_fields_para("技能伤害")]), "content": _editor([_fields_para("24%")])},
-                                    {"title": _editor([_fields_para("绝招伤害")]), "content": _editor([_fields_para("30%")])},
-                                ],
-                            }
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "skill-info",
-                    "data": {
-                        "title": "主位效果",
-                        "isShowTabs": False,
-                        "tabs": [],
-                        "skillList": [
-                            _entry("浮光掠影", "k_main", tiers_main),
-                            _entry("碧海回音", "k_sec", tiers_sec),
-                        ],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-        {
-            "type": "illustrated-book",
-            "data": [
-                {
-                    "type": "skill-info",
-                    "data": {
-                        "title": "辅位效果",
-                        "isShowTabs": False,
-                        "tabs": [],
-                        "skillList": [_entry("强攻之音", "k_sub", tiers_sub)],
-                    },
-                }
-            ],
-            "children": [{"text": ""}],
-        },
-    ]
-    payload = {
-        "id": 713854,
-        "content_id": 713854,
-        "type": 4,
-        "title": "浮光掠影",
-        "image_num": 0,
-        "word_count": 200,
-        "updated_at": 1795000000,
-        "content_json": json.dumps(blocks, ensure_ascii=False),
-    }
-    return what_parse.parse_detail(payload, tree_path="/秘纹图鉴/秘纹图鉴/浮光掠影")
+    return _sigil_article(713854, "浮光掠影", [
+        _panel_block([(90, [("攻击", "981"), ("生命", "11730"), *_FUGUANG_DAMAGE_STATS])]),
+        _skill_block("主位效果", [entry("浮光掠影", "k_main", tiers_main), entry("碧海回音", "k_sec", tiers_sec)]),
+        _skill_block("辅位效果", [entry("强攻之音", "k_sub", tiers_sub)]),
+    ])
 
 
 def _wiki_item_page(
@@ -16508,14 +15190,8 @@ def _wiki_item_page(
     literary: str,
     rarity: int = 2,
 ) -> what_parse.ParsedWikiPage:
-    doc = {
-        "id": game_id,
-        "name": name,
-        "desc": desc,
-        "icon": f"https://example.invalid/item_{game_id}.png",
-        "rarity": rarity,
-        "literary": literary,
-    }
+    doc = _wiki_db_item_doc(game_id=game_id, name=name, desc=desc, literary=literary, rarity=rarity,
+                            icon=f"https://example.invalid/item_{game_id}.png")
     return what_parse.parse_wiki_page(
         doc,
         namespace=what_parse.WIKI_NS_ITEM,
@@ -16536,42 +15212,9 @@ def _wiki_traveler_page(
     hate: Sequence[Dict[str, Any]] = (),
     potentials: Sequence[Dict[str, Any]] = (),
 ) -> what_parse.ParsedWikiPage:
-    doc = {
-        "id": game_id,
-        "name": name,
-        "icon": f"https://example.invalid/char_{game_id}.png",
-        "birthday": "3月5日",
-        "affiliation": "星塔旅团",
-        "weapon": "风枪",
-        "salary": "未知",
-        "address": "星塔",
-        "experience": "丰富",
-        "skill": "钓鱼",
-        "tags": [],
-        "abilities": [],
-        "potentials": list(potentials),
-        "talents": [
-            {"name": "一阶天赋", "description": "暴击提升10%。", "background": ""},
-        ],
-        "advanceMaterials": [],
-        "skillUpgradeMaterials": [],
-        "gifts": {
-            "prefer": list(prefer),
-            "hate": list(hate),
-        },
-        "dating": [],
-        "levelMap": {
-            "90": {"Hp": 12000, "Atk": 1000, "Def": 300, "CritRate": "5%", "CritPower": "150%"},
-        },
-        "customAttrs": {},
-    }
-    return what_parse.parse_wiki_page(
-        doc,
-        namespace=what_parse.WIKI_NS_TRAVELER,
-        pageid=pageid,
-        title=f"旅人详情:{name}",
-        revid=revid,
-        rev_timestamp="2026-11-25T00:00:00Z",
+    return _wiki_traveler(
+        pageid=pageid, revid=revid, game_id=game_id, name=name, prefer=prefer, hate=hate, potentials=potentials,
+        talents=[{"name": "一阶天赋", "description": "暴击提升10%。", "background": ""}], panel_90_only=True,
     )
 
 
@@ -16585,55 +15228,9 @@ def _gift_entry(item_id: str, category_name: str, rarity: int = 2) -> Dict[str, 
 
 
 @pytest.fixture()
-def wp8_db(tmp_path: Path) -> sqlite3.Connection:
+def wp8_db(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     db_path = tmp_path / "wp8_conn.sqlite3"
-    items = [
-        _wiki_item_page(
-            pageid=4001,
-            revid=14001,
-            game_id="34001",
-            name="燃情蜜罐",
-            desc="送给旅人后，可提升旅人2000点默契。",
-            literary="炽热甘甜的蜜罐。",
-            rarity=1,
-        ),
-        _wiki_item_page(
-            pageid=4002,
-            revid=14002,
-            game_id="34002",
-            name="纳凉风轮",
-            desc="夏日清凉小物，可提升旅人500点默契。",
-            literary="迎风转动的小纸轮。",
-            rarity=3,
-        ),
-        _wiki_item_page(
-            pageid=4003,
-            revid=14003,
-            game_id="34003",
-            name="罐装干劲汽水",
-            desc="饮用后可回复30点干劲。",
-            literary="嘶嘶作响的气泡仿佛把倦意一并带走。",
-            rarity=4,
-        ),
-        _wiki_item_page(
-            pageid=4004,
-            revid=14004,
-            game_id="34004",
-            name="后台旧帽",
-            desc="舞台剧幕后人员留下的旧帽子，可用于角色突破。",
-            literary="帽檐上还留着排练场的灰尘。",
-            rarity=3,
-        ),
-        _wiki_item_page(
-            pageid=4005,
-            revid=14005,
-            game_id="34005",
-            name="清雅茶盏",
-            desc="古朴典雅的茶盏，可提升旅人500点默契。",
-            literary="盏底印着浅浅的竹叶纹。",
-            rarity=3,
-        ),
-    ]
+    items = _route_items(matrix=False)
     travelers = [
         _wiki_traveler_page(
             pageid=3001,
@@ -17228,80 +15825,22 @@ class TestGiftCompositeAndMorphs:
 def _route_build_leveled_paras(
     tiers: Sequence[Tuple[int, Sequence[str], Sequence[Tuple[str, Optional[str]]]]],
 ) -> List[Dict[str, Any]]:
-    paras: List[Dict[str, Any]] = []
-    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
-        if idx > 0:
-            paras.append(_fields_para(""))
-        paras.append(_fields_para(f"Lv{lv}", bold=True))
-        for line in body_lines:
-            paras.append(_fields_para(line))
-        if cond_lines:
-            paras.append(_fields_para("激活条件：", bold=True))
-            for ctext, _ in cond_lines:
-                paras.append(_fields_para(ctext))
-    return paras
-
-
-def _route_skill_entry(
-    *,
-    name: str,
-    desc_paras: Sequence[Dict[str, Any]],
-    more_paras: Optional[Sequence[Dict[str, Any]]] = None,
-    key: Optional[str] = None,
-    include_more_key: bool = True,
-) -> Dict[str, Any]:
-    entry: Dict[str, Any] = {
-        "name": _editor([_fields_para(name)]) if name else {"type": "simpleEditor", "data": []},
-        "desc": _editor(desc_paras),
-    }
-    if key is not None:
-        entry["key"] = key
-    if include_more_key:
-        entry["moreInfo"] = _editor(more_paras or [])
-    return entry
-
-
-def _route_fight_block(rows_by_lv: Sequence[Tuple[int, Sequence[Tuple[str, str]]]]) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "fight-info",
-                "data": {
-                    "title": "属性",
-                    "levelList": [
-                        {
-                            "level": lv,
-                            "levelInfoList": [
-                                {"title": _editor([_fields_para(lbl)]), "content": _editor([_fields_para(val)])}
-                                for lbl, val in kvs
-                            ],
-                        }
-                        for lv, kvs in rows_by_lv
-                    ],
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
+    return _build_leveled_paras([
+        (lv, lines, [(condition, None) for condition, _ in conditions])
+        for lv, lines, conditions in tiers
+    ])
 
 
 def _sigil_article(
     cid: int,
     title: str,
     blocks: Sequence[Dict[str, Any]],
+    *,
+    section: str = "/秘纹图鉴/秘纹图鉴",
 ) -> what_parse.ParsedArticle:
-    payload = {
-        "id": cid,
-        "content_id": cid,
-        "type": 4,
-        "title": title,
-        "image_num": 0,
-        "word_count": 200,
-        "updated_at": 1795000000,
-        "content_json": json.dumps(list(blocks), ensure_ascii=False),
-    }
-    return what_parse.parse_detail(payload, tree_path=f"/秘纹图鉴/秘纹图鉴/{title}")
+    return what_parse.parse_detail(
+        _sigil_detail(cid, title, blocks, image_num=0)["data"], tree_path=f"{section}/{title}",
+    )
 
 
 def _gk_char_or_npc_article(
@@ -17315,28 +15854,7 @@ def _gk_char_or_npc_article(
 ) -> what_parse.ParsedArticle:
     all_blocks = list(blocks)
     if art_groups:
-        all_blocks.append(
-            {
-                "type": "illustrated-book",
-                "data": [
-                    {
-                        "type": "tab-info",
-                        "data": {
-                            "title": "立绘",
-                            "tabList": [
-                                {
-                                    "title": gname,
-                                    "type": "image",
-                                    "content": list(urls),
-                                }
-                                for gname, urls in art_groups
-                            ],
-                        },
-                    }
-                ],
-                "children": [{"text": ""}],
-            }
-        )
+        all_blocks.append(_tab_art_block(art_groups))
     payload = {
         "id": cid,
         "content_id": cid,
@@ -17394,12 +15912,17 @@ def _wiki_traveler(
     name: str,
     atk_90: int = 1000,
     hp_90: int = 12000,
+    panel_90_only: bool = False,
     abilities: Sequence[Dict[str, Any]] = (),
     potentials: Sequence[Dict[str, Any]] = (),
     talents: Sequence[Dict[str, Any]] = (),
     prefer: Sequence[Dict[str, Any]] = (),
     hate: Sequence[Dict[str, Any]] = (),
 ) -> what_parse.ParsedWikiPage:
+    panel = {}
+    if not panel_90_only:
+        panel.update({"1": {"Hp": 300, "Atk": 114}, "80": {"Hp": hp_90 - 1000, "Atk": atk_90 - 343}})
+    panel["90"] = _traveler_stats(hp_90, atk_90, 300)
     doc = {
         "id": game_id,
         "name": name,
@@ -17419,11 +15942,7 @@ def _wiki_traveler(
         "skillUpgradeMaterials": [],
         "gifts": {"prefer": list(prefer), "hate": list(hate)},
         "dating": [],
-        "levelMap": {
-            "1": {"Hp": 300, "Atk": 114},
-            "80": {"Hp": hp_90 - 1000, "Atk": atk_90 - 343},
-            "90": {"Hp": hp_90, "Atk": atk_90, "Def": 300, "CritRate": "5%", "CritPower": "150%"},
-        },
+        "levelMap": panel,
         "customAttrs": {},
     }
     return what_parse.parse_wiki_page(
@@ -17436,115 +15955,8 @@ def _wiki_traveler(
     )
 
 
-
-
 def _make_713854_fuguang() -> what_parse.ParsedArticle:
-    main_tiers = [
-        (
-            lv,
-            [
-                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
-                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
-                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
-            ],
-            [],
-        )
-        for lv in range(1, 7)
-    ]
-    sec1_tiers = [
-        (
-            lv,
-            [
-                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
-                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
-            ],
-            [
-                (f"强攻之音 ≥Lv.{10 + 15 * (lv - 1)}", None),
-                (f"水之音 ≥Lv.{10 + 15 * (lv - 1)}", None),
-            ],
-        )
-        for lv in range(1, 6)
-    ]
-    sec2_tiers = [
-        (
-            lv,
-            [
-                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
-                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
-            ],
-            [
-                (f"强攻之音 ≥Lv.{15 * lv}", None),
-                (f"幸运之音 ≥Lv.{15 * lv}", None),
-                (f"水之音 ≥Lv.{15 * lv}", None),
-            ],
-        )
-        for lv in range(1, 6)
-    ]
-    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
-    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
-    sub1_tiers = [(lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], []) for lv in range(9)]
-    sub2_tiers = [(lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], []) for lv in range(9)]
-    panel_levels: List[Tuple[int, Sequence[Tuple[str, str]]]] = [
-        (1, [("攻击", "134"), ("生命", "1500")]),
-        *((lv, [("攻击", str(134 + lv * 9)), ("生命", str(1500 + lv * 100))]) for lv in range(10, 90, 10)),
-        (
-            90,
-            [
-                ("攻击", "981"),
-                ("生命", "11730"),
-                ("普攻伤害", "35%"),
-                ("技能伤害", "24%"),
-                ("绝招伤害", "30%"),
-            ],
-        ),
-    ]
-    return _sigil_article(
-        713854,
-        "浮光掠影",
-        [
-            _route_fight_block(panel_levels),
-            _skill_block(
-                "主位效果",
-                [
-                    _route_skill_entry(
-                        name="浮光掠影",
-                        key="k_fg_main",
-                        desc_paras=[_fields_para(main_tiers[0][1][0])],
-                        more_paras=_route_build_leveled_paras(main_tiers),
-                    ),
-                    _route_skill_entry(
-                        name="碧海回音",
-                        key="k_fg_sec1",
-                        desc_paras=[_fields_para(sec1_tiers[0][1][0])],
-                        more_paras=_route_build_leveled_paras(sec1_tiers),
-                    ),
-                    _route_skill_entry(
-                        name="白沙映日",
-                        key="k_fg_sec2",
-                        desc_paras=[_fields_para(sec2_tiers[0][1][0])],
-                        more_paras=_route_build_leveled_paras(sec2_tiers),
-                    ),
-                ],
-            ),
-            _skill_block(
-                "辅位效果",
-                [
-                    _route_skill_entry(
-                        name="幸运之音",
-                        key="k_fg_sub1",
-                        desc_paras=[_fields_para(sub1_tiers[0][1][0])],
-                        more_paras=_route_build_leveled_paras(sub1_tiers),
-                    ),
-                    _route_skill_entry(
-                        name="水之音",
-                        key="k_fg_sub2",
-                        desc_paras=[_fields_para(sub2_tiers[0][1][0])],
-                        more_paras=_route_build_leveled_paras(sub2_tiers),
-                    ),
-                ],
-            ),
-        ],
-    )
+    return _sigil_article(713854, "浮光掠影", _fuguang_nodes("route"))
 
 
 def _make_729250_zhangmu() -> what_parse.ParsedArticle:
@@ -17562,19 +15974,19 @@ def _make_729250_zhangmu() -> what_parse.ParsedArticle:
         729250,
         "帐幕下的酣梦",
         [
-            _route_fight_block([(1, [("攻击", "120"), ("生命", "1400")]), (90, [("攻击", "950"), ("生命", "11000")])]),
+            _panel_block([(1, [("攻击", "120"), ("生命", "1400")]), (90, [("攻击", "950"), ("生命", "11000")])]),
             _skill_block(
                 "主位效果",
                 [
-                    _route_skill_entry(name="帐幕下的酣梦", key="k_zm_main", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers)),
-                    _route_skill_entry(name="觅迹之击", key="k_zm_sec1", desc_paras=[_fields_para(sec1_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sec1_tiers)),
-                    _route_skill_entry(name="巡途之击", key="k_zm_sec2", desc_paras=[_fields_para(sec2_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sec2_tiers)),
+                    _skill_entry(name="帐幕下的酣梦", key="k_zm_main", desc_paras=[_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers)),
+                    _skill_entry(name="觅迹之击", key="k_zm_sec1", desc_paras=[_para(sec1_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sec1_tiers)),
+                    _skill_entry(name="巡途之击", key="k_zm_sec2", desc_paras=[_para(sec2_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sec2_tiers)),
                 ],
             ),
             _skill_block(
                 "辅位效果",
                 [
-                    _route_skill_entry(name="地之音", key="k_zm_sub", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers)),
+                    _skill_entry(name="地之音", key="k_zm_sub", desc_paras=[_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers)),
                 ],
             ),
         ],
@@ -17588,8 +16000,8 @@ def _make_710004_zuzhou() -> what_parse.ParsedArticle:
         710004,
         "诅咒爱河",
         [
-            _skill_block("主位效果", [_route_skill_entry(name="诅咒爱河", key="k_zz_m", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
-            _skill_block("辅位效果", [_route_skill_entry(name="暗之音", key="k_zz_s", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
+            _skill_block("主位效果", [_skill_entry(name="诅咒爱河", key="k_zz_m", desc_paras=[_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
+            _skill_block("辅位效果", [_skill_entry(name="暗之音", key="k_zz_s", desc_paras=[_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
         ],
     )
 
@@ -17602,9 +16014,9 @@ def _make_sweet_invitation_sigil() -> what_parse.ParsedArticle:
         713178,
         "甜蜜邀约",
         [
-            _route_fight_block([(1, [("攻击", "110")]), (90, [("攻击", "900")])]),
-            _skill_block("主位效果", [_route_skill_entry(name="甜蜜邀约", key="k_si_m", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
-            _skill_block("辅位效果", [_route_skill_entry(name="光之音", key="k_si_s", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
+            _panel_block([(1, [("攻击", "110")]), (90, [("攻击", "900")])]),
+            _skill_block("主位效果", [_skill_entry(name="甜蜜邀约", key="k_si_m", desc_paras=[_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
+            _skill_block("辅位效果", [_skill_entry(name="光之音", key="k_si_s", desc_paras=[_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
         ],
     )
 
@@ -17616,44 +16028,53 @@ def _route_make_708469_cuihuang_sigil() -> what_parse.ParsedArticle:
         708469,
         "翠煌之刃",
         [
-            _route_fight_block([(1, [("攻击", "100")]), (90, [("攻击", "880")])]),
-            _skill_block("主位效果", [_route_skill_entry(name="翠煌之刃", key="k_ch_m", desc_paras=[_fields_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
-            _skill_block("辅位效果", [_route_skill_entry(name="风之音", key="k_ch_s", desc_paras=[_fields_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
+            _panel_block([(1, [("攻击", "100")]), (90, [("攻击", "880")])]),
+            _skill_block("主位效果", [_skill_entry(name="翠煌之刃", key="k_ch_m", desc_paras=[_para(main_tiers[0][1][0])], more_paras=_route_build_leveled_paras(main_tiers))]),
+            _skill_block("辅位效果", [_skill_entry(name="风之音", key="k_ch_s", desc_paras=[_para(sub_tiers[0][1][0])], more_paras=_route_build_leveled_paras(sub_tiers))]),
         ],
     )
+
+
+def _cuihuang_monster_nodes() -> List[Dict[str, Any]]:
+    return [_book_block("character-profile", name=simple_editor("翠煌之刃"),
+                        desc=simple_editor("盘踞在星塔中的风属性魔物。"),
+                        attrList=[{"title": simple_editor("弱点"), "content": simple_editor("火系")}])]
 
 
 def _route_make_711586_cuihuang_monster() -> what_parse.ParsedArticle:
-    return _gk_char_or_npc_article(
-        711586,
-        "翠煌之刃",
-        tree_path="/怪物图鉴/翠煌之刃",
-        obj_type=3,
-        blocks=[
-            {
-                "type": "illustrated-book",
-                "data": [
-                    {
-                        "type": "character-profile",
-                        "data": {
-                            "name": _editor([_fields_para("翠煌之刃")]),
-                            "desc": _editor([_fields_para("盘踞在星塔中的风属性魔物。")]),
-                            "attrList": [{"title": _editor([_fields_para("弱点")]), "content": _editor([_fields_para("火系")])}],
-                        },
-                    }
-                ],
-                "children": [{"text": ""}],
-            }
-        ],
-    )
+    return _gk_char_or_npc_article(711586, "翠煌之刃", tree_path="/怪物图鉴/翠煌之刃", obj_type=3,
+                                  blocks=_cuihuang_monster_nodes())
 
 
 _YIYE_HEART_KEY_FLAVOR = "乙叶随身携带的铜制风铃心钥，摇动时能听见清脆回响。"
 
 
+def _route_items(*, matrix: bool) -> List[what_parse.ParsedWikiPage]:
+    cap = ("后台旧帽", "舞台剧幕后人员留下的旧帽子，可用于角色突破。", "帽檐上还留着排练场的灰尘。", 3)
+    tea = ("清雅茶盏", "古朴典雅的茶盏，可提升旅人500点默契。", "盏底印着浅浅的竹叶纹。", 3)
+    specs = [
+        ("燃情蜜罐", "送给旅人后，可提升旅人2000点默契。", "炽热甘甜的蜜罐。", 1),
+        ("纳凉风轮", "夏日清凉小物，可提升旅人500点默契。", "迎风转动的小纸轮。", 3),
+        ("罐装干劲汽水", "饮用后可回复30点干劲。", "嘶嘶作响的气泡仿佛把倦意一并带走。", 4),
+    ]
+    if matrix:
+        specs.extend([
+            ("瓶装干劲汽水", "饮用后可回复60点干劲。", "大瓶装的冰镇汽水。", 3), tea, cap,
+            ("星之砂", "用于旅人招募与抽卡的核心货币。", "落自星塔顶端的微光砂砾。", 1),
+            ("乙叶的心钥", "用于解锁乙叶天赋的专属道具。", _YIYE_HEART_KEY_FLAVOR, 2),
+        ])
+    else:
+        specs.extend((cap, tea))
+    return [
+        _wiki_item_page(pageid=4000 + i, revid=14000 + i, game_id=str(34000 + i),
+                        name=name, desc=desc, literary=literary, rarity=rarity)
+        for i, (name, desc, literary, rarity) in enumerate(specs, 1)
+    ]
+
+
 @pytest.fixture()
-def wp9_db(tmp_path: Path) -> sqlite3.Connection:
-    conn_cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+def wp9_db(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    conn_cfg = _load_test_connections()
     db_path = tmp_path / "wp9_dual.sqlite3"
 
     gk_articles = [
@@ -17722,16 +16143,7 @@ def wp9_db(tmp_path: Path) -> sqlite3.Connection:
         ),
     ]
 
-    wiki_items = [
-        _wiki_item_page(pageid=4001, revid=14001, game_id="34001", name="燃情蜜罐", desc="送给旅人后，可提升旅人2000点默契。", literary="炽热甘甜的蜜罐。", rarity=1),
-        _wiki_item_page(pageid=4002, revid=14002, game_id="34002", name="纳凉风轮", desc="夏日清凉小物，可提升旅人500点默契。", literary="迎风转动的小纸轮。", rarity=3),
-        _wiki_item_page(pageid=4003, revid=14003, game_id="34003", name="罐装干劲汽水", desc="饮用后可回复30点干劲。", literary="嘶嘶作响的气泡仿佛把倦意一并带走。", rarity=4),
-        _wiki_item_page(pageid=4004, revid=14004, game_id="34004", name="瓶装干劲汽水", desc="饮用后可回复60点干劲。", literary="大瓶装的冰镇汽水。", rarity=3),
-        _wiki_item_page(pageid=4005, revid=14005, game_id="34005", name="清雅茶盏", desc="古朴典雅的茶盏，可提升旅人500点默契。", literary="盏底印着浅浅的竹叶纹。", rarity=3),
-        _wiki_item_page(pageid=4006, revid=14006, game_id="34006", name="后台旧帽", desc="舞台剧幕后人员留下的旧帽子，可用于角色突破。", literary="帽檐上还留着排练场的灰尘。", rarity=3),
-        _wiki_item_page(pageid=4007, revid=14007, game_id="34007", name="星之砂", desc="用于旅人招募与抽卡的核心货币。", literary="落自星塔顶端的微光砂砾。", rarity=1),
-        _wiki_item_page(pageid=4008, revid=14008, game_id="34008", name="乙叶的心钥", desc="用于解锁乙叶天赋的专属道具。", literary=_YIYE_HEART_KEY_FLAVOR, rarity=2),
-    ]
+    wiki_items = _route_items(matrix=True)
 
     wiki_travelers = [
         _wiki_traveler(
@@ -17861,7 +16273,7 @@ def _ask_with_parity(conn: sqlite3.Connection, query: str) -> what_rag.QueryRepo
 
 class TestPrepareQueryC5:
     def test_multi_position_and_nested_item_traveler_spans(self, wp9_db: sqlite3.Connection) -> None:
-        conn_cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+        conn_cfg = _load_test_connections()
 
         p1 = what_rag.prepare_query(
             wp9_db, "送乙叶纳凉风轮能解锁心钥吗？加多少默契？", connections=conn_cfg
@@ -17886,7 +16298,7 @@ class TestPrepareQueryC5:
         assert "item.literary" not in p2.fields_by_kind["traveler"]
 
     def test_protected_spans_note_item_and_glossary_expansion(self, wp9_db: sqlite3.Connection) -> None:
-        conn_cfg = what_cards.load_connections(ROOT / "assets" / "what_connections.json")
+        conn_cfg = _load_test_connections()
 
         # 后台旧帽受跨度保护，「后台」不误触发援护技
         p_hat = what_rag.prepare_query(wp9_db, "后台旧帽有什么用？风味文本是什么？", connections=conn_cfg)
@@ -18361,21 +16773,13 @@ _YIYE_HEART_KEY_TEXT = "擦肩而过时，未曾察觉熟悉的气息。她亲�
 def _matrix_build_leveled_paras(
     tiers: Sequence[Tuple[int, Sequence[str], Sequence[str]]],
 ) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
-    for idx, (lv, body_lines, cond_lines) in enumerate(tiers):
-        if idx > 0:
-            out.append(_fields_para(""))
-        out.append(_fields_para(f"Lv{lv}", bold=True))
-        for line in body_lines:
-            out.append(_fields_para(line))
-        if cond_lines:
-            out.append(_fields_para("激活条件：", bold=True))
-            for cline in cond_lines:
-                out.append(_fields_para(cline))
-    return out
+    return _build_leveled_paras([
+        (lv, lines, [(condition, None) for condition in conditions])
+        for lv, lines, conditions in tiers
+    ])
 
 
-def _matrix_skill_entry(
+def _summary_sigil_entry(
     *,
     name: str,
     key: str,
@@ -18383,58 +16787,33 @@ def _matrix_skill_entry(
 ) -> Dict[str, Any]:
     return {
         "key": key,
-        "name": _editor([_fields_para(name)]),
-        "desc": _editor([_fields_para(f"{name}简述")]),
+        "name": _editor([_para(name)]),
+        "desc": _editor([_para(f"{name}简述")]),
         "moreInfo": _editor(more_paras),
     }
 
 
-def _matrix_fight_block(rows_by_lv: Sequence[Tuple[int, Sequence[Tuple[str, str]]]]) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "fight-info",
-                "data": {
-                    "title": "属性",
-                    "levelList": [
-                        {
-                            "level": lv,
-                            "levelInfoList": [
-                                {"title": _editor([_fields_para(lbl)]), "content": _editor([_fields_para(val)])}
-                                for lbl, val in kvs
-                            ],
-                        }
-                        for lv, kvs in rows_by_lv
-                    ],
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
+def _panel_block(rows_by_lv: Sequence[Tuple[Any, Sequence[Tuple[str, str]]]]) -> Dict[str, Any]:
+    return _book_block("fight-info", title="属性", levelList=[
+        {
+            "level": lv,
+            "levelInfoList": [
+                {"title": simple_editor(label), "content": simple_editor(value)}
+                for label, value in fields
+            ],
+        }
+        for lv, fields in rows_by_lv
+    ])
 
 
 def _tab_art_block(groups: Sequence[Tuple[str, Sequence[str]]]) -> Dict[str, Any]:
-    return {
-        "type": "illustrated-book",
-        "data": [
-            {
-                "type": "tab-info",
-                "data": {
-                    "title": "立绘",
-                    "tabList": [
-                        {"title": gname, "type": "image", "content": list(urls)}
-                        for gname, urls in groups
-                    ],
-                },
-            }
-        ],
-        "children": [{"text": ""}],
-    }
+    return _book_block("tab-info", title="立绘", tabList=[
+        {"title": group, "type": "image", "content": list(urls)} for group, urls in groups
+    ])
 
 
 def _table_cell(paras: Sequence[str]) -> Dict[str, Any]:
-    return {"type": "table-cell", "children": [_fields_para(p) for p in paras]}
+    return {"type": "table-cell", "children": [_para(p) for p in paras]}
 
 
 def _table_block(headers: Sequence[str], body_rows: Sequence[Sequence[Sequence[str]]]) -> Dict[str, Any]:
@@ -18446,83 +16825,6 @@ def _table_block(headers: Sequence[str], body_rows: Sequence[Sequence[Sequence[s
         ),
     ]
     return {"type": "table", "children": rows}
-
-
-def _fuguang_blocks() -> List[Dict[str, Any]]:
-    main_tiers = [
-        (
-            lv,
-            [
-                f"全队水系伤害提升{16 + 4 * lv}%。水系辅助角色施放技能时或每在场5秒，"
-                f"为全队附加「潮絮」，持续6秒，可叠加4层。附带「潮絮」的角色对目标附加水系印记时，"
-                f"额外使目标受到水系技能伤害提升{12 + 3 * lv}%，持续4秒。"
-            ],
-            [],
-        )
-        for lv in range(1, 7)
-    ]
-    sec1_tiers = [
-        (
-            lv,
-            [
-                f"队伍中水系角色暴击伤害提升{8 + 4 * lv}%。附带「潮絮」的任意角色触发水系印记时，"
-                f"该目标受到水系普攻伤害提升{5 + 5 * lv}%，持续4秒。"
-            ],
-            [f"强攻之音≥Lv.{10 + 15 * (lv - 1)}", f"水之音≥Lv.{10 + 15 * (lv - 1)}"],
-        )
-        for lv in range(1, 6)
-    ]
-    sec2_tiers = [
-        (
-            lv,
-            [
-                f"「潮絮」获得额外效果：每层使自身水系伤害提升{2 * lv}%，"
-                f"水系辅助角色攻击力每层额外提升{2 * lv}%。"
-                + (
-                    f"水系辅助角色施放绝招后，附带的每层「潮絮」为自身获得最大能量的{1.5 * lv:g}%的能量，"
-                    f"最多获得{5 + 15 * lv if lv <= 2 else (40 + 15 * (lv - 2))}点。"
-                )
-            ],
-            [f"强攻之音≥Lv.{15 * lv}", f"幸运之音≥Lv.{15 * lv}", f"水之音≥Lv.{15 * lv}"],
-        )
-        for lv in range(1, 6)
-    ]
-    luck_counts = [2, 2, 2, 3, 3, 3, 4, 4, 4]
-    water_counts = [4, 5, 6, 6, 7, 8, 8, 9, 10]
-    sub1_tiers = [(lv, [f"进入星塔时，获得幸运之音{luck_counts[lv]}个，每个提升0.1%暴击率。"], []) for lv in range(9)]
-    sub2_tiers = [(lv, [f"进入星塔时，获得水之音{water_counts[lv]}个，每个提升0.3%水系伤害。"], []) for lv in range(9)]
-    panel_rows: List[Tuple[int, Sequence[Tuple[str, str]]]] = [
-        (1, [("攻击", "134"), ("生命", "1500")]),
-        *((lv, [("攻击", str(134 + lv * 9)), ("生命", str(1500 + lv * 100))]) for lv in range(10, 90, 10)),
-        (
-            90,
-            [
-                ("攻击", "981"),
-                ("生命", "11730"),
-                ("普攻伤害", "35%"),
-                ("技能伤害", "24%"),
-                ("绝招伤害", "30%"),
-            ],
-        ),
-    ]
-    return [
-        _matrix_fight_block(panel_rows),
-        _skill_block(
-            "主位效果",
-            [
-                _matrix_skill_entry(name="浮光掠影", key="k_fg_main", more_paras=_matrix_build_leveled_paras(main_tiers)),
-                _matrix_skill_entry(name="碧海回音", key="k_fg_sec1", more_paras=_matrix_build_leveled_paras(sec1_tiers)),
-                _matrix_skill_entry(name="白沙映日", key="k_fg_sec2", more_paras=_matrix_build_leveled_paras(sec2_tiers)),
-            ],
-        ),
-        _skill_block(
-            "辅位效果",
-            [
-                _matrix_skill_entry(name="幸运之音", key="k_fg_sub1", more_paras=_matrix_build_leveled_paras(sub1_tiers)),
-                _matrix_skill_entry(name="水之音", key="k_fg_sub2", more_paras=_matrix_build_leveled_paras(sub2_tiers)),
-            ],
-        ),
-    ]
 
 
 def _zhangmu_blocks() -> List[Dict[str, Any]]:
@@ -18556,18 +16858,18 @@ def _zhangmu_blocks() -> List[Dict[str, Any]]:
     ]
     sub_tiers = [(lv, [f"进入星塔时，获得地之音{lv + 2}个，每个提升0.3%地系伤害。"], []) for lv in range(9)]
     return [
-        _matrix_fight_block([(1, [("攻击", "120"), ("生命", "1400")]), (90, [("攻击", "950"), ("生命", "11000")])]),
+        _panel_block([(1, [("攻击", "120"), ("生命", "1400")]), (90, [("攻击", "950"), ("生命", "11000")])]),
         _skill_block(
             "主位效果",
             [
-                _matrix_skill_entry(name="帐幕下的酣梦", key="k_zm_main", more_paras=_matrix_build_leveled_paras(main_tiers)),
-                _matrix_skill_entry(name="觅迹之击", key="k_zm_sec1", more_paras=_matrix_build_leveled_paras(sec1_tiers)),
-                _matrix_skill_entry(name="破浪远航", key="k_zm_sec2", more_paras=_matrix_build_leveled_paras(sec2_tiers)),
+                _summary_sigil_entry(name="帐幕下的酣梦", key="k_zm_main", more_paras=_matrix_build_leveled_paras(main_tiers)),
+                _summary_sigil_entry(name="觅迹之击", key="k_zm_sec1", more_paras=_matrix_build_leveled_paras(sec1_tiers)),
+                _summary_sigil_entry(name="破浪远航", key="k_zm_sec2", more_paras=_matrix_build_leveled_paras(sec2_tiers)),
             ],
         ),
         _skill_block(
             "辅位效果",
-            [_matrix_skill_entry(name="地之音", key="k_zm_sub", more_paras=_matrix_build_leveled_paras(sub_tiers))],
+            [_summary_sigil_entry(name="地之音", key="k_zm_sub", more_paras=_matrix_build_leveled_paras(sub_tiers))],
         ),
     ]
 
@@ -18576,8 +16878,8 @@ def _zuzhou_blocks() -> List[Dict[str, Any]]:
     main_tiers = [(lv, [f"全队暗系伤害提升{10 + 2 * lv}%。"], []) for lv in range(1, 7)]
     sub_tiers = [(lv, [f"进入星塔时，获得暗之音{lv + 1}个。"], []) for lv in range(9)]
     return [
-        _skill_block("主位效果", [_matrix_skill_entry(name="诅咒爱河", key="k_zz_m", more_paras=_matrix_build_leveled_paras(main_tiers))]),
-        _skill_block("辅位效果", [_matrix_skill_entry(name="暗之音", key="k_zz_s", more_paras=_matrix_build_leveled_paras(sub_tiers))]),
+        _skill_block("主位效果", [_summary_sigil_entry(name="诅咒爱河", key="k_zz_m", more_paras=_matrix_build_leveled_paras(main_tiers))]),
+        _skill_block("辅位效果", [_summary_sigil_entry(name="暗之音", key="k_zz_s", more_paras=_matrix_build_leveled_paras(sub_tiers))]),
     ]
 
 
@@ -18589,51 +16891,26 @@ def _sweet_invitation_blocks() -> List[Dict[str, Any]]:
     ]
     sub_tiers = [(lv, [f"进入星塔时，获得暗之音{lv + 2}个，每个提升0.3%暗系伤害。"], []) for lv in range(9)]
     return [
-        _matrix_fight_block([(1, [("攻击", "110")]), (90, [("攻击", "900")])]),
+        _panel_block([(1, [("攻击", "110")]), (90, [("攻击", "900")])]),
         _skill_block(
             "主位效果",
             [
-                _matrix_skill_entry(name="诱惑之蜜", key="k_si_m", more_paras=_matrix_build_leveled_paras(main_tiers)),
-                _matrix_skill_entry(name="魔境", key="k_si_sec", more_paras=_matrix_build_leveled_paras(sec_tiers)),
+                _summary_sigil_entry(name="诱惑之蜜", key="k_si_m", more_paras=_matrix_build_leveled_paras(main_tiers)),
+                _summary_sigil_entry(name="魔境", key="k_si_sec", more_paras=_matrix_build_leveled_paras(sec_tiers)),
             ],
         ),
-        _skill_block("辅位效果", [_matrix_skill_entry(name="暗之音", key="k_si_s", more_paras=_matrix_build_leveled_paras(sub_tiers))]),
+        _skill_block("辅位效果", [_summary_sigil_entry(name="暗之音", key="k_si_s", more_paras=_matrix_build_leveled_paras(sub_tiers))]),
     ]
 
 
 def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
     """在 tmp_path 下构造自包含的 GameKee 快照 + 两族 xtlrwiki 快照（3000/3004）。"""
-    gk_root = tmp_path / "gk_snapshot"
-    (gk_root / "raw" / "list").mkdir(parents=True)
-    (gk_root / "raw" / "detail").mkdir(parents=True)
-
     gk_entries_spec: List[Tuple[int, str, str, int, List[Dict[str, Any]]]] = [
-        (713854, "浮光掠影", "/秘纹图鉴/浮光掠影", 4, _fuguang_blocks()),
+        (713854, "浮光掠影", "/秘纹图鉴/浮光掠影", 4, _fuguang_nodes("matrix")),
         (729250, "帐幕下的酣梦", "/秘纹图鉴/帐幕下的酣梦", 4, _zhangmu_blocks()),
         (710004, "诅咒爱河", "/秘纹图鉴/诅咒爱河", 4, _zuzhou_blocks()),
         (713178, "甜蜜邀约", "/秘纹图鉴/甜蜜邀约", 4, _sweet_invitation_blocks()),
-        (
-            711586,
-            "翠煌之刃",
-            "/怪物图鉴/翠煌之刃",
-            3,
-            [
-                {
-                    "type": "illustrated-book",
-                    "data": [
-                        {
-                            "type": "character-profile",
-                            "data": {
-                                "name": _editor([_fields_para("翠煌之刃")]),
-                                "desc": _editor([_fields_para("盘踞在星塔中的风属性魔物。")]),
-                                "attrList": [{"title": _editor([_fields_para("弱点")]), "content": _editor([_fields_para("火系")])}],
-                            },
-                        }
-                    ],
-                    "children": [{"text": ""}],
-                }
-            ],
-        ),
+        (711586, "翠煌之刃", "/怪物图鉴/翠煌之刃", 3, _cuihuang_monster_nodes()),
         (
             715279,
             "薇洛",
@@ -18648,10 +16925,10 @@ def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
             1,
             [_tab_art_block([("盛夏", ["//cdnimg-v2.gamekee.com/summer_weilu_1.png"])])],
         ),
-        (715315, "优叶", "/旅人图鉴/优叶", 1, [_fields_para("优叶旅人图鉴页。")]),
-        (702557, "乙叶", "/旅人图鉴/乙叶", 1, [_fields_para("乙叶旅人图鉴页。")]),
-        (700279, "尘沙", "/旅人图鉴/尘沙", 1, [_fields_para("尘沙旅人图鉴页。")]),
-        (728992, "尘沙(源初)", "/旅人图鉴/尘沙(源初)", 1, [_fields_para("尘沙(源初)旅人图鉴页。")]),
+        (715315, "优叶", "/旅人图鉴/优叶", 1, [_para("优叶旅人图鉴页。")]),
+        (702557, "乙叶", "/旅人图鉴/乙叶", 1, [_para("乙叶旅人图鉴页。")]),
+        (700279, "尘沙", "/旅人图鉴/尘沙", 1, [_para("尘沙旅人图鉴页。")]),
+        (728992, "尘沙(源初)", "/旅人图鉴/尘沙(源初)", 1, [_para("尘沙(源初)旅人图鉴页。")]),
         (
             715262,
             "魔王(女)",
@@ -18666,14 +16943,14 @@ def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
                 )
             ],
         ),
-        (715266, "魔王(男)", "/NPC/卫星图鉴/魔王(男)", 2, [_fields_para("魔王(男)档案页。")]),
+        (715266, "魔王(男)", "/NPC/卫星图鉴/魔王(男)", 2, [_para("魔王(男)档案页。")]),
         (
             712509,
             "角色卡池一览",
             "/攻略区/角色卡池一览",
             2,
             [
-                _fields_para("2026年"),
+                _para("2026年"),
                 _table_block(
                     ["卡池图", "旅人 / 秘纹名", "卡池时间"],
                     [
@@ -18683,15 +16960,15 @@ def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
                 ),
             ],
         ),
-        (727328, "各角色配音人员表", "/攻略区/各角色配音人员表", 2, [_fields_para("各角色配音人员表")]),
-        (725257, "角色养成材料类型表", "/攻略区/角色养成材料类型表", 2, [_fields_para("角色养成材料类型表")]),
-        (726203, "秘纹养成材料类型表", "/攻略区/秘纹养成材料类型表", 2, [_fields_para("秘纹养成材料类型表")]),
+        (727328, "各角色配音人员表", "/攻略区/各角色配音人员表", 2, [_para("各角色配音人员表")]),
+        (725257, "角色养成材料类型表", "/攻略区/角色养成材料类型表", 2, [_para("角色养成材料类型表")]),
+        (726203, "秘纹养成材料类型表", "/攻略区/秘纹养成材料类型表", 2, [_para("秘纹养成材料类型表")]),
         (
             726575,
             "各角色心钥文本整理",
             "/攻略区/各角色心钥文本整理",
             2,
-            [_fields_para("乙叶", bold=True), _fields_para(_YIYE_HEART_KEY_TEXT)],
+            [_para("乙叶", bold=True), _para(_YIYE_HEART_KEY_TEXT)],
         ),
         (
             702541,
@@ -18699,7 +16976,7 @@ def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
             "/外部工具/HeartLibrary",
             2,
             [
-                _fields_para("第三方心链对话整理与导出站。"),
+                _para("第三方心链对话整理与导出站。"),
                 {
                     "type": "paragraph",
                     "children": [
@@ -18712,62 +16989,17 @@ def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
                 },
             ],
         ),
-        (728768, "诺瓦剧情手记: 剧情顺序整理", "/外部工具/诺瓦剧情手记", 2, [_fields_para("剧情顺序整理")]),
-        (723255, "星塔旅人剧情档案站", "/外部工具/星塔旅人剧情档案站", 2, [_fields_para("剧情文本档案")]),
-        (705622, "新手开荒攻略", "/攻略区/新手开荒攻略", 2, [_fields_para("开荒阶段优先培养主力输出与配套秘纹。")]),
+        (728768, "诺瓦剧情手记: 剧情顺序整理", "/外部工具/诺瓦剧情手记", 2, [_para("剧情顺序整理")]),
+        (723255, "星塔旅人剧情档案站", "/外部工具/星塔旅人剧情档案站", 2, [_para("剧情文本档案")]),
+        (705622, "新手开荒攻略", "/攻略区/新手开荒攻略", 2, [_para("开荒阶段优先培养主力输出与配套秘纹。")]),
     ]
 
-    tree_nodes: List[Dict[str, Any]] = []
-    list_rows: List[Dict[str, Any]] = []
-    for idx, (cid, title, tree_path, obj_type, blocks) in enumerate(gk_entries_spec):
-        parent_sec = tree_path.strip("/").split("/")[0]
-        tree_nodes.append(
-            {
-                "id": 2000 + idx,
-                "name": parent_sec,
-                "type": 1,
-                "child": [
-                    {
-                        "id": 3000 + idx,
-                        "name": title,
-                        "pid": 2000 + idx,
-                        "content_id": cid,
-                        "type": 1,
-                        "child": None,
-                    }
-                ],
-            }
-        )
-        list_rows.append({"id": cid, "title": title, "type": obj_type, "entry_id": 3000 + idx, "updated_at": 1795000000})
-        detail = {
-            "code": 0,
-            "msg": "成功",
-            "data": {
-                "id": cid,
-                "content_id": cid,
-                "type": obj_type,
-                "title": title,
-                "image_num": 0,
-                "word_count": 200,
-                "updated_at": 1795000000,
-                "content_json": json.dumps(blocks, ensure_ascii=False),
-            },
-        }
-        (gk_root / "raw" / "detail" / f"{cid}.json").write_text(
-            json.dumps(detail, ensure_ascii=False), encoding="utf-8"
-        )
-
-    (gk_root / "raw" / "tree.json").write_text(
-        json.dumps({"code": 0, "data": tree_nodes}, ensure_ascii=False), encoding="utf-8"
+    gk_root = _write_gamekee_entries(
+        tmp_path / "gk_snapshot",
+        [(cid, title, tree_path.strip("/").split("/")[0], obj_type, blocks)
+         for cid, title, tree_path, obj_type, blocks in gk_entries_spec],
+        updated_at=1795000000, word_count=200, list_page=True, group_per_entry=True,
     )
-    (gk_root / "raw" / "list" / "page_001.json").write_text(
-        json.dumps({"code": 0, "data": list_rows}, ensure_ascii=False), encoding="utf-8"
-    )
-    (gk_root / "manifest.json").write_text(
-        json.dumps({"targets": [cid for cid, *_ in gk_entries_spec]}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
     wiki_root = tmp_path / "wiki_snapshot"
 
     def _trav_doc(
@@ -18798,21 +17030,15 @@ def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
             "gifts": {"prefer": list(prefer), "hate": list(hate)},
             "dating": [],
             "levelMap": {
-                "1": {"Hp": "1000", "Atk": "200", "Def": "100", "CritRate": "5%", "CritPower": "150%"},
-                "90": {"Hp": "51179", "Atk": str(atk90), "Def": "190", "CritRate": "5%", "CritPower": "150%"},
+                "1": _traveler_stats("1000", "200", "100"),
+                "90": _traveler_stats("51179", str(atk90), "190"),
             },
             "customAttrs": {},
         }
 
-    def _item_doc(gid: str, name: str, desc: str, literary: str = "") -> Dict[str, Any]:
-        return {
-            "id": gid,
-            "name": name,
-            "desc": desc,
-            "icon": f"https://example.invalid/item_{gid}.png",
-            "rarity": 2,
-            "literary": literary,
-        }
+    def item_doc(gid: str, name: str, desc: str, literary: str) -> Dict[str, Any]:
+        return _wiki_db_item_doc(game_id=gid, name=name, desc=desc, literary=literary, rarity=2,
+                                icon=f"https://example.invalid/item_{gid}.png")
 
     def _gift(gid: str, cat: str) -> Dict[str, Any]:
         return {"id": gid, "name": cat, "rarity": 2, "icon": f"https://example.invalid/{gid}.png"}
@@ -18928,610 +17154,378 @@ def _write_synthetic_snapshots(tmp_path: Path) -> Tuple[Path, Path]:
             1315,
             _trav_doc(gid="105", name="薇洛(盛夏)", atk90=7120, prefer=[_gift("33082", "茶具")]),
         ),
-        (3004, 898, "道具详情:燃情蜜罐", 898, _item_doc("33013", "燃情蜜罐", "用于赠礼，可提升旅人2000点默契。", "炽热甘甜的蜜罐。")),
-        (3004, 899, "道具详情:纳凉风轮", 899, _item_doc("33042", "纳凉风轮", "用于赠礼，可提升旅人500点默契。", "迎风转动的小纸轮。")),
-        (3004, 900, "道具详情:奢豪风枪", 900, _item_doc("33033", "奢豪风枪", "用于赠礼，可提升旅人2000点默契。", "极其昂贵的日用神器。")),
-        (3004, 901, "道具详情:清雅茶盏", 901, _item_doc("33082", "清雅茶盏", "用于赠礼，可提升旅人500点默契。", "盏底印着浅浅的竹叶纹。")),
-        (3004, 936, "道具详情:罐装干劲汽水", 936, _item_doc("33091", "罐装干劲汽水", "使用后可回复30点干劲。", "声名远扬的能量饮料[力满劲]！满满的果味香甜！")),
-        (3004, 935, "道具详情:瓶装干劲汽水", 935, _item_doc("33092", "瓶装干劲汽水", "使用后可回复60点干劲。", "一大瓶，即可横扫疲惫！")),
-        (3004, 850, "道具详情:后台旧帽", 850, _item_doc("33093", "后台旧帽", "用于旅人升阶的初级材料。", "边缘磨损的旧帽。还残留着诡异舞步激起的尘埃。")),
-        (3004, 782, "道具详情:星之砂", 782, _item_doc("33094", "星之砂", "稀有的晶石，可以在商店中兑换礼券。", "闪烁微光的晶砂。")),
-        (3004, 836, "道具详情:乙叶的心钥", 836, _item_doc("33095", "乙叶的心钥", "用于激活旅人的天赋。", _YIYE_HEART_KEY_TEXT)),
+        (3004, 898, "道具详情:燃情蜜罐", 898, item_doc("33013", "燃情蜜罐", "用于赠礼，可提升旅人2000点默契。", "炽热甘甜的蜜罐。")),
+        (3004, 899, "道具详情:纳凉风轮", 899, item_doc("33042", "纳凉风轮", "用于赠礼，可提升旅人500点默契。", "迎风转动的小纸轮。")),
+        (3004, 900, "道具详情:奢豪风枪", 900, item_doc("33033", "奢豪风枪", "用于赠礼，可提升旅人2000点默契。", "极其昂贵的日用神器。")),
+        (3004, 901, "道具详情:清雅茶盏", 901, item_doc("33082", "清雅茶盏", "用于赠礼，可提升旅人500点默契。", "盏底印着浅浅的竹叶纹。")),
+        (3004, 936, "道具详情:罐装干劲汽水", 936, item_doc("33091", "罐装干劲汽水", "使用后可回复30点干劲。", "声名远扬的能量饮料[力满劲]！满满的果味香甜！")),
+        (3004, 935, "道具详情:瓶装干劲汽水", 935, item_doc("33092", "瓶装干劲汽水", "使用后可回复60点干劲。", "一大瓶，即可横扫疲惫！")),
+        (3004, 850, "道具详情:后台旧帽", 850, item_doc("33093", "后台旧帽", "用于旅人升阶的初级材料。", "边缘磨损的旧帽。还残留着诡异舞步激起的尘埃。")),
+        (3004, 782, "道具详情:星之砂", 782, item_doc("33094", "星之砂", "稀有的晶石，可以在商店中兑换礼券。", "闪烁微光的晶砂。")),
+        (3004, 836, "道具详情:乙叶的心钥", 836, item_doc("33095", "乙叶的心钥", "用于激活旅人的天赋。", _YIYE_HEART_KEY_TEXT)),
     ]
 
-    manifest_pages = []
-    ns_counts: Dict[int, int] = {}
-    for ns, pageid, title, revid, doc in wiki_specs:
-        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
-        rel = f"pages/ns{ns}/{pageid}.r{revid}.json"
-        dest = wiki_root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(raw)
-        ns_counts[ns] = ns_counts.get(ns, 0) + 1
-        manifest_pages.append(
-            {
-                "ns": ns,
-                "pageid": pageid,
-                "title": title,
-                "revid": revid,
-                "rev_timestamp": "2026-12-03T00:00:00Z",
-                "body_sha256": hashlib.sha256(raw).hexdigest(),
-                "body_bytes": len(raw),
-                "body_path": rel,
-                "fetched_at": "2026-12-03T00:00:00+08:00",
-            }
-        )
-
-    (wiki_root / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema": "what-wiki-snapshot/1",
-                "source": "xtlrwiki",
-                "source_policy": what_source_policy.SOURCE_POLICY,
-                "api_base": "https://www.xtlrwiki.cc/api.php",
-                "generated_at": "2026-12-03T00:00:00+08:00",
-                "partial": False,
-                "namespaces": [{"ns": ns, "label": "", "scanned": cnt, "removed": []} for ns, cnt in sorted(ns_counts.items())],
-                "totals": {"pages": len(manifest_pages), "reused": 0, "fetched": len(manifest_pages), "removed": 0},
-                "anomalies": [],
-                "pages": manifest_pages,
-            },
-            ensure_ascii=False,
-            indent=1,
-        ),
-        encoding="utf-8",
-    )
-    return gk_root, wiki_root
+    return gk_root, _write_wiki_pages(wiki_root, wiki_specs)
 
 
 def _q01_to_q27_matrix_cases() -> List[Dict[str, Any]]:
     """覆盖冻结验收题最小判定矩阵全部 Q01–Q27 及关键对照负例（Round 1 + Round 2）。"""
     return [
         # ---- Round 1：秘纹分档、音符门槛、插值与同名隔离
-        {
-            "id": "Q06",
-            "round": 1,
-            "query": "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级，协奏能开几档？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["碧海回音", "白沙映日", "已满足激活条件", "Lv.25", "Lv.30"],
-                "levels": [2],
-                "numbers": ["16%", "15%", "4%", "35"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc", "Lv.5", "Lv.1"],
-            },
-        },
-        {
-            "id": "Q06-partial-unknown",
-            "round": 1,
-            "query": "《浮光掠影》激活白沙映日只知道强攻之音30级，其他音符未知，能开吗？",
-            "expect": {
-                "status": "not_found",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["白沙映日", "幸运之音", "水之音", "Lv.1"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc", "已满足激活条件", "已确认下限"],
-            },
-        },
-        {
-            "id": "Q07",
-            "round": 1,
-            "query": "《浮光掠影》协奏满叠是什么效果？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["碧海回音", "白沙映日", "未作激活判定", "Lv.70", "Lv.75"],
-                "levels": [5],
-                "numbers": ["28%", "30%", "85"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc", "已激活", "已满足激活条件"],
-            },
-        },
-        {
-            "id": "Q20",
-            "round": 1,
-            "query": "《浮光掠影》6级主位效果是多少？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["主位效果"],
-                "levels": [6],
-                "numbers": ["40%", "30%"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc", "Lv.1"],
-            },
-        },
-        {
-            "id": "Q21",
-            "round": 1,
-            "query": "《浮光掠影》辅位8级给多少幸运之音、水之音？每个有什么加成？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["辅位效果", "幸运之音", "水之音"],
-                "levels": [8],
-                "numbers": ["4", "10", "0.1%", "0.3%"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc", "Lv.0"],
-            },
-        },
-        {
-            "id": "Q22",
-            "round": 1,
-            "query": "《浮光掠影》90级攻击力多少？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["攻击"],
-                "levels": [90],
-                "numbers": ["981"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc"],
-            },
-        },
-        {
-            "id": "Q23",
-            "round": 1,
-            "query": "《浮光掠影》27级攻击多少？",
-            "expect": {
-                "status": "not_found",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["不换邻档"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["981", "xtlrwiki.cc"],
-            },
-        },
-        {
-            "id": "Q24",
-            "round": 1,
-            "query": "《帐幕下的酣梦》6级主位效果与5级协奏效果各多少？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["帐幕下的酣梦"],
-                "matched_cids": [729250],
-                "fields": ["主位效果", "觅迹之击", "破浪远航"],
-                "levels": [6, 5],
-                "numbers": ["60%", "20%", "30%", "50%", "25%"],
-                "required_urls": ["https://www.gamekee.com/stellasora/729250.html"],
-                "forbidden": ["xtlrwiki.cc", "已激活"],
-            },
-        },
-        {
-            "id": "Q25",
-            "round": 1,
-            "query": "翠煌之刃秘纹满级主位特效多少？",
-            "expect": {
-                "status": "not_found",
-                "subjects": ["翠煌之刃"],
-                "matched_cids": [],
-                "fields": ["魔物", "不是秘纹"],
-                "forbidden_cids": [711586],
-                "forbidden": ["xtlrwiki.cc"],
-            },
-        },
-        {
-            "id": "Q26",
-            "round": 1,
-            "query": "《浮光掠影》辅位效果是什么？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["辅位效果", "幸运之音", "水之音"],
-                "levels": [0],
-                "numbers": ["2", "4"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["xtlrwiki.cc", "Lv.8"],
-            },
-        },
-        {
-            "id": "R1-no-panel-710004",
-            "round": 1,
-            "query": "《诅咒爱河》90级攻击多少？",
-            "expect": {
-                "status": "not_found",
-                "subjects": ["诅咒爱河"],
-                "matched_cids": [710004],
-                "required_urls": ["https://www.gamekee.com/stellasora/710004.html"],
-                "forbidden": ["981", "xtlrwiki.cc"],
-            },
-        },
+        _replay_case("Q06", 1, "ok",
+            "《浮光掠影》强攻之音30级、水之音30级、幸运之音30级，协奏能开几档？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["碧海回音", "白沙映日", "已满足激活条件", "Lv.25", "Lv.30"],
+            levels=[2],
+            numbers=["16%", "15%", "4%", "35"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc", "Lv.5", "Lv.1"],
+        ),
+        _replay_case("Q06-partial-unknown", 1, "not_found",
+            "《浮光掠影》激活白沙映日只知道强攻之音30级，其他音符未知，能开吗？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["白沙映日", "幸运之音", "水之音", "Lv.1"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc", "已满足激活条件", "已确认下限"],
+        ),
+        _replay_case("Q07", 1, "ok",
+            "《浮光掠影》协奏满叠是什么效果？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["碧海回音", "白沙映日", "未作激活判定", "Lv.70", "Lv.75"],
+            levels=[5],
+            numbers=["28%", "30%", "85"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc", "已激活", "已满足激活条件"],
+        ),
+        _replay_case("Q20", 1, "ok",
+            "《浮光掠影》6级主位效果是多少？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["主位效果"],
+            levels=[6],
+            numbers=["40%", "30%"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc", "Lv.1"],
+        ),
+        _replay_case("Q21", 1, "ok",
+            "《浮光掠影》辅位8级给多少幸运之音、水之音？每个有什么加成？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["辅位效果", "幸运之音", "水之音"],
+            levels=[8],
+            numbers=["4", "10", "0.1%", "0.3%"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc", "Lv.0"],
+        ),
+        _replay_case("Q22", 1, "ok",
+            "《浮光掠影》90级攻击力多少？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["攻击"],
+            levels=[90],
+            numbers=["981"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc"],
+        ),
+        _replay_case("Q23", 1, "not_found",
+            "《浮光掠影》27级攻击多少？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["不换邻档"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["981", "xtlrwiki.cc"],
+        ),
+        _replay_case("Q24", 1, "ok",
+            "《帐幕下的酣梦》6级主位效果与5级协奏效果各多少？",
+            subjects=["帐幕下的酣梦"],
+            matched_cids=[729250],
+            fields=["主位效果", "觅迹之击", "破浪远航"],
+            levels=[6, 5],
+            numbers=["60%", "20%", "30%", "50%", "25%"],
+            required_urls=[_gamekee_article_url(729250)],
+            forbidden=["xtlrwiki.cc", "已激活"],
+        ),
+        _replay_case("Q25", 1, "not_found",
+            "翠煌之刃秘纹满级主位特效多少？",
+            subjects=["翠煌之刃"],
+            matched_cids=[],
+            fields=["魔物", "不是秘纹"],
+            forbidden_cids=[711586],
+            forbidden=["xtlrwiki.cc"],
+        ),
+        _replay_case("Q26", 1, "ok",
+            "《浮光掠影》辅位效果是什么？",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["辅位效果", "幸运之音", "水之音"],
+            levels=[0],
+            numbers=["2", "4"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["xtlrwiki.cc", "Lv.8"],
+        ),
+        _replay_case("R1-no-panel-710004", 1, "not_found",
+            "《诅咒爱河》90级攻击多少？",
+            subjects=["诅咒爱河"],
+            matched_cids=[710004],
+            required_urls=[_gamekee_article_url(710004)],
+            forbidden=["981", "xtlrwiki.cc"],
+        ),
         # ---- Round 2：心钥/心链、礼物/形态、专武二跳、黑话面板/技能/潜能/道具
-        {
-            "id": "Q01",
-            "round": 2,
-            "query": "给乙叶送纳凉风轮能解锁她的心钥吗？这礼物加多少默契？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["乙叶"],
-                "fields": ["product_confirmed", "送礼不会获得心钥", "乙叶不喜欢纳凉风轮"],
-                "numbers": ["500"],
-                "required_urls": [
-                    "https://www.xtlrwiki.cc/index.php?oldid=899",
-                    "https://www.xtlrwiki.cc/index.php?oldid=1306",
-                ],
-                "forbidden": ["gamekee.com/stellasora/726575"],
-            },
-        },
-        {
-            "id": "Q02",
-            "round": 2,
-            "query": "乙叶的心钥那句「擦肩而过」原文是什么，这跟心链是一个东西吗？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["乙叶", "乙叶的心钥"],
-                "matched_cids": [726575, 702541],
-                "fields": ["product_confirmed", "不能替代游戏内", _YIYE_HEART_KEY_TEXT],
-                "required_urls": [
-                    "https://www.xtlrwiki.cc/index.php?oldid=836",
-                    "https://www.gamekee.com/stellasora/726575.html",
-                    "https://www.gamekee.com/stellasora/702541.html",
-                ],
-                "forbidden": ["可代替游戏内"],
-            },
-        },
-        {
-            "id": "Q03",
-            "round": 2,
-            "query": "给尘沙送什么礼物比较好？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["尘沙", "尘沙(源初)"],
-                "fields": ["燃情蜜罐", "纳凉风轮", "清雅茶盏"],
-                "required_urls": [
-                    "https://www.xtlrwiki.cc/index.php?oldid=1310",
-                    "https://www.xtlrwiki.cc/index.php?oldid=1320",
-                ],
-                "forbidden": ["火机", "降温", "茶具"],
-            },
-        },
-        {
-            "id": "Q04",
-            "round": 2,
-            "query": "燃情蜜罐这个礼物谁喜欢，送出去加多少默契？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["燃情蜜罐"],
-                "fields": ["优叶", "尘沙", "尘沙(源初)"],
-                "numbers": ["2000"],
-                "required_urls": [
-                    "https://www.xtlrwiki.cc/index.php?oldid=898",
-                    "https://www.xtlrwiki.cc/index.php?oldid=1319",
-                ],
-                "forbidden": ["火机"],
-            },
-        },
-        {
-            "id": "Q05",
-            "round": 2,
-            "query": "薇洛的专武叫什么？主位、协奏和辅位特效都说一下。",
-            "expect": {
-                "status": "ok",
-                "subjects": ["薇洛(盛夏)"],
-                "matched_cids": [713800, 712509, 713854],
-                "fields": ["浮光掠影", "碧海回音", "白沙映日", "幸运之音", "水之音", "未作激活判定"],
-                "levels": [1, 0],
-                "required_urls": [
-                    "https://www.gamekee.com/stellasora/712509.html",
-                    "https://www.gamekee.com/stellasora/713854.html",
-                ],
-                "forbidden": ["xtlrwiki.cc", "帐幕下的酣梦"],
-            },
-        },
-        {
-            "id": "Q08",
-            "round": 2,
-            "query": "《浮光掠影》90级面板多少？副属性也算上。",
-            "expect": {
-                "status": "ok",
-                "subjects": ["浮光掠影"],
-                "matched_cids": [713854],
-                "fields": ["攻击", "普攻伤害"],
-                "levels": [90],
-                "numbers": ["981", "35%"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713854.html"],
-                "forbidden": ["stat.attack", "xtlrwiki.cc"],
-            },
-        },
-        {
-            "id": "Q09",
-            "round": 2,
-            "query": "优叶大招（Q/R）和战技（E）10级倍率各是多少？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["优叶"],
-                "matched_cids": [715315],
-                "fields": ["绝招", "主控技", "援护技"],
-                "levels": [10],
-                "numbers": ["270%", "180%", "327%"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1319"],
-            },
-        },
-        {
-            "id": "Q10",
-            "round": 2,
-            "query": "优叶10级平A倍率是多少？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["优叶"],
-                "matched_cids": [715315],
-                "fields": ["普攻", "三段"],
-                "levels": [10],
-                "numbers": ["185%"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1319"],
-            },
-        },
-        {
-            "id": "Q11",
-            "round": 2,
-            "query": "乙叶第一个潜能算核心还是稀有？和2星魂是同一个东西吗？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["乙叶"],
-                "matched_cids": [702557],
-                "fields": ["核心潜能", "隐约震颤", "按图鉴收录顺序", "第2天赋", "现世如晦", "不是同一个东西"],
-                "numbers": ["20%"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1306"],
-                "forbidden": ["第1天赋", "长夜无明", "当乙叶造成技能伤害时", "乙叶 天赋："],
-            },
-        },
-        {
-            "id": "Q12",
-            "round": 2,
-            "query": "罐装干劲汽水喝了回多少体力？道具风味文案是啥？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["罐装干劲汽水"],
-                "fields": ["30点干劲", "声名远扬的能量饮料"],
-                "numbers": ["30"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=936"],
-                "forbidden": ["60", "瓶装干劲汽水"],
-            },
-        },
-        {
-            "id": "Q13",
-            "round": 2,
-            "query": "这个游戏的原石是干什么用的？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["星之砂"],
-                "fields": ["星之砂", "兑换礼券", "原石"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=782"],
-            },
-        },
-        {
-            "id": "Q14",
-            "round": 2,
-            "query": "后台旧帽是旅人的升阶材料吗？它本身的说明和风味是什么？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["后台旧帽"],
-                "fields": ["用于旅人升阶的初级材料", "边缘磨损的旧帽"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=850"],
-                "forbidden": ["725257.html", "援护技"],
-            },
-        },
-        {
-            "id": "Q15",
-            "round": 2,
-            "query": "角色突破材料表在哪看？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["角色养成材料类型表"],
-                "matched_cids": [725257],
-                "required_urls": ["https://www.gamekee.com/stellasora/725257.html"],
-            },
-        },
-        {
-            "id": "Q16",
-            "round": 2,
-            "query": "艾琳娜90级攻击多少？我问源初尘沙，不是原版。",
-            "expect": {
-                "status": "ok",
-                "subjects": ["尘沙(源初)"],
-                "matched_cids": [728992],
-                "levels": [90],
-                "numbers": ["6966"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1320"],
-                "forbidden": ["6200"],
-            },
-        },
-        {
-            "id": "Q17",
-            "round": 2,
-            "query": "重复抽到乙叶给什么，乙叶的心钥怎么获得？怎么开2星魂？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["乙叶", "乙叶的心钥"],
-                "fields": ["product_confirmed", "第2天赋", "现世如晦", _YIYE_HEART_KEY_TEXT],
-                "numbers": ["20%"],
-                "required_urls": [
-                    "https://www.xtlrwiki.cc/index.php?oldid=836",
-                    "https://www.gamekee.com/stellasora/726575.html",
-                    "https://www.xtlrwiki.cc/index.php?oldid=1306",
-                ],
-                "forbidden": ["第1天赋", "长夜无明"],
-            },
-        },
-        {
-            "id": "Q18",
-            "round": 2,
-            "query": "心链里可以给乙叶送礼和邀约吗？HeartLibrary 可以在游戏里代替心链吗？",
-            "expect": {
-                "status": "ok",
-                "matched_cids": [702541],
-                "fields": ["product_confirmed", "不能替代游戏内"],
-                "required_urls": [
-                    "https://www.gamekee.com/stellasora/702541.html",
-                    "https://stella-sora.github.io/heartlibrary/",
-                ],
-                "forbidden": ["可代替游戏内"],
-            },
-        },
-        {
-            "id": "Q19-clarify",
-            "round": 2,
-            "query": "乙叶的约会／邀约剧情去哪看？是心链邀约，还是限时活动剧情？",
-            "expect": {
-                "status": "clarify",
-                "subjects": ["乙叶"],
-                "fields": ["不收录", "HeartLibrary"],
-                "required_urls": ["https://www.gamekee.com/stellasora/702541.html"],
-            },
-        },
-        {
-            "id": "Q19-sigil-main",
-            "round": 2,
-            "query": "《甜蜜邀约》主位效果是什么？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["甜蜜邀约"],
-                "matched_cids": [713178],
-                "fields": ["诱惑之蜜"],
-                "levels": [1],
-                "numbers": ["16%", "15"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713178.html"],
-                "forbidden": ["HeartLibrary"],
-            },
-        },
-        {
-            "id": "Q19-sigil-contrast",
-            "round": 2,
-            "query": "甜蜜邀约是心链约会活动，还是秘纹？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["甜蜜邀约"],
-                "matched_cids": [713178],
-                "fields": ["GameKee 秘纹", "诱惑之蜜"],
-                "required_urls": ["https://www.gamekee.com/stellasora/713178.html"],
-            },
-        },
-        {
-            "id": "Q27",
-            "round": 2,
-            "query": "薇洛(盛夏)的专武叫什么？主位、协奏和辅位特效都说一下。",
-            "expect": {
-                "status": "ok",
-                "subjects": ["薇洛(盛夏)"],
-                "matched_cids": [713800, 712509, 713854],
-                "fields": ["浮光掠影", "碧海回音", "白沙映日", "幸运之音", "水之音"],
-                "levels": [1, 0],
-                "required_urls": [
-                    "https://www.gamekee.com/stellasora/712509.html",
-                    "https://www.gamekee.com/stellasora/713854.html",
-                ],
-                "forbidden": ["xtlrwiki.cc", "帐幕下的酣梦"],
-            },
-        },
-        {
-            "id": "R2-npc-art-weilu",
-            "round": 2,
-            "query": "薇洛的立绘有多少张？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["薇洛"],
-                "matched_cids": [715279],
-                "numbers": ["2"],
-                "required_urls": ["https://www.gamekee.com/stellasora/715279.html"],
-                "forbidden": ["713800.html"],
-            },
-        },
-        {
-            "id": "R2-demon-queen-default",
-            "round": 2,
-            "query": "魔王立绘有多少张？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["魔王(女)"],
-                "matched_cids": [715262],
-                "numbers": ["3"],
-                "required_urls": ["https://www.gamekee.com/stellasora/715262.html"],
-                "forbidden": ["715266.html"],
-            },
-        },
-        {
-            "id": "R2-yiye-2nd-star-only",
-            "round": 2,
-            "query": "乙叶2星魂效果是什么？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["乙叶"],
-                "matched_cids": [702557],
-                "fields": ["第2天赋", "现世如晦"],
-                "numbers": ["20%"],
-                "required_urls": ["https://www.xtlrwiki.cc/index.php?oldid=1306"],
-                "forbidden": ["第1天赋", "长夜无明", "当乙叶造成技能伤害时", "乙叶 天赋："],
-            },
-        },
-        {
-            "id": "R2-multi-subject-talent-bound",
-            "round": 2,
-            "query": "优叶第2星魂和乙叶第1天赋",
-            "expect": {
-                "status": "ok",
-                "subjects": ["优叶", "乙叶"],
-                "cooccur": [
-                    {"subject": "优叶", "fields": ["第2天赋", "星海征途"], "numbers": ["45%"]},
-                    {"subject": "乙叶", "fields": ["第1天赋", "长夜无明"], "numbers": ["5%"]},
-                ],
-                "forbidden": ["优叶 第1天赋", "岩脉共鸣", "乙叶 第2天赋", "现世如晦"],
-            },
-        },
-        {
-            "id": "R2-partial-missing-talent-ordinal",
-            "round": 2,
-            "query": "乙叶第2和第6天赋",
-            "expect": {
-                "status": "ok",
-                "subjects": ["乙叶"],
-                "cooccur": [
-                    {"subject": "乙叶", "fields": ["第2天赋", "现世如晦"], "numbers": ["20%"]},
-                    {"tokens": ["第6天赋未收录"], "in_notes": True},
-                ],
-                "forbidden": ["第1天赋", "长夜无明"],
-            },
-        },
-        {
-            "id": "R2-weilu-pair-and-current-pool",
-            "round": 2,
-            "query": "薇洛的专武是什么和当前卡池是谁？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["薇洛(盛夏)"],
-                "matched_cids": [713800, 712509, 713854],
-                "cooccur": [
-                    {"subject": "薇洛(盛夏)", "fields": ["浮光掠影"]},
-                    {"fields": ["优叶", "帐幕下的酣梦"]},
-                ],
-                "required_urls": [
-                    "https://www.gamekee.com/stellasora/712509.html",
-                    "https://www.gamekee.com/stellasora/713854.html",
-                ],
-            },
-        },
-        {
-            "id": "R2-sweet-invitation-and-heart-key",
-            "round": 2,
-            "query": "《甜蜜邀约》是什么，心钥怎么获取？",
-            "expect": {
-                "status": "ok",
-                "subjects": ["甜蜜邀约"],
-                "matched_cids": [713178],
-                "cooccur": [
-                    {"subject": "甜蜜邀约", "fields": ["GameKee 秘纹"]},
-                    {"fields": ["心钥机制", "product_confirmed", "重复旅人"]},
-                ],
-                "required_urls": ["https://www.gamekee.com/stellasora/713178.html"],
-            },
-        },
+        _replay_case("Q01", 2, "ok",
+            "给乙叶送纳凉风轮能解锁她的心钥吗？这礼物加多少默契？",
+            subjects=["乙叶"],
+            fields=["product_confirmed", "送礼不会获得心钥", "乙叶不喜欢纳凉风轮"],
+            numbers=["500"],
+            required_urls=[
+                _wiki_revision_url(899),
+                _wiki_revision_url(1306),
+            ],
+            forbidden=["gamekee.com/stellasora/726575"],
+        ),
+        _replay_case("Q02", 2, "ok",
+            "乙叶的心钥那句「擦肩而过」原文是什么，这跟心链是一个东西吗？",
+            subjects=["乙叶", "乙叶的心钥"],
+            matched_cids=[726575, 702541],
+            fields=["product_confirmed", "不能替代游戏内", _YIYE_HEART_KEY_TEXT],
+            required_urls=[
+                _wiki_revision_url(836),
+                _gamekee_article_url(726575),
+                _gamekee_article_url(702541),
+            ],
+            forbidden=["可代替游戏内"],
+        ),
+        _replay_case("Q03", 2, "ok",
+            "给尘沙送什么礼物比较好？",
+            subjects=["尘沙", "尘沙(源初)"],
+            fields=["燃情蜜罐", "纳凉风轮", "清雅茶盏"],
+            required_urls=[
+                _wiki_revision_url(1310),
+                _wiki_revision_url(1320),
+            ],
+            forbidden=["火机", "降温", "茶具"],
+        ),
+        _replay_case("Q04", 2, "ok",
+            "燃情蜜罐这个礼物谁喜欢，送出去加多少默契？",
+            subjects=["燃情蜜罐"],
+            fields=["优叶", "尘沙", "尘沙(源初)"],
+            numbers=["2000"],
+            required_urls=[
+                _wiki_revision_url(898),
+                _wiki_revision_url(1319),
+            ],
+            forbidden=["火机"],
+        ),
+        _replay_case("Q05", 2, "ok",
+            "薇洛的专武叫什么？主位、协奏和辅位特效都说一下。",
+            subjects=["薇洛(盛夏)"],
+            matched_cids=[713800, 712509, 713854],
+            fields=["浮光掠影", "碧海回音", "白沙映日", "幸运之音", "水之音", "未作激活判定"],
+            levels=[1, 0],
+            required_urls=[
+                _gamekee_article_url(712509),
+                _gamekee_article_url(713854),
+            ],
+            forbidden=["xtlrwiki.cc", "帐幕下的酣梦"],
+        ),
+        _replay_case("Q08", 2, "ok",
+            "《浮光掠影》90级面板多少？副属性也算上。",
+            subjects=["浮光掠影"],
+            matched_cids=[713854],
+            fields=["攻击", "普攻伤害"],
+            levels=[90],
+            numbers=["981", "35%"],
+            required_urls=[_gamekee_article_url(713854)],
+            forbidden=["stat.attack", "xtlrwiki.cc"],
+        ),
+        _replay_case("Q09", 2, "ok",
+            "优叶大招（Q/R）和战技（E）10级倍率各是多少？",
+            subjects=["优叶"],
+            matched_cids=[715315],
+            fields=["绝招", "主控技", "援护技"],
+            levels=[10],
+            numbers=["270%", "180%", "327%"],
+            required_urls=[_wiki_revision_url(1319)],
+        ),
+        _replay_case("Q10", 2, "ok",
+            "优叶10级平A倍率是多少？",
+            subjects=["优叶"],
+            matched_cids=[715315],
+            fields=["普攻", "三段"],
+            levels=[10],
+            numbers=["185%"],
+            required_urls=[_wiki_revision_url(1319)],
+        ),
+        _replay_case("Q11", 2, "ok",
+            "乙叶第一个潜能算核心还是稀有？和2星魂是同一个东西吗？",
+            subjects=["乙叶"],
+            matched_cids=[702557],
+            fields=["核心潜能", "隐约震颤", "按图鉴收录顺序", "第2天赋", "现世如晦", "不是同一个东西"],
+            numbers=["20%"],
+            required_urls=[_wiki_revision_url(1306)],
+            forbidden=["第1天赋", "长夜无明", "当乙叶造成技能伤害时", "乙叶 天赋："],
+        ),
+        _replay_case("Q12", 2, "ok",
+            "罐装干劲汽水喝了回多少体力？道具风味文案是啥？",
+            subjects=["罐装干劲汽水"],
+            fields=["30点干劲", "声名远扬的能量饮料"],
+            numbers=["30"],
+            required_urls=[_wiki_revision_url(936)],
+            forbidden=["60", "瓶装干劲汽水"],
+        ),
+        _replay_case("Q13", 2, "ok",
+            "这个游戏的原石是干什么用的？",
+            subjects=["星之砂"],
+            fields=["星之砂", "兑换礼券", "原石"],
+            required_urls=[_wiki_revision_url(782)],
+        ),
+        _replay_case("Q14", 2, "ok",
+            "后台旧帽是旅人的升阶材料吗？它本身的说明和风味是什么？",
+            subjects=["后台旧帽"],
+            fields=["用于旅人升阶的初级材料", "边缘磨损的旧帽"],
+            required_urls=[_wiki_revision_url(850)],
+            forbidden=["725257.html", "援护技"],
+        ),
+        _replay_case("Q15", 2, "ok",
+            "角色突破材料表在哪看？",
+            subjects=["角色养成材料类型表"],
+            matched_cids=[725257],
+            required_urls=[_gamekee_article_url(725257)],
+        ),
+        _replay_case("Q16", 2, "ok",
+            "艾琳娜90级攻击多少？我问源初尘沙，不是原版。",
+            subjects=["尘沙(源初)"],
+            matched_cids=[728992],
+            levels=[90],
+            numbers=["6966"],
+            required_urls=[_wiki_revision_url(1320)],
+            forbidden=["6200"],
+        ),
+        _replay_case("Q17", 2, "ok",
+            "重复抽到乙叶给什么，乙叶的心钥怎么获得？怎么开2星魂？",
+            subjects=["乙叶", "乙叶的心钥"],
+            fields=["product_confirmed", "第2天赋", "现世如晦", _YIYE_HEART_KEY_TEXT],
+            numbers=["20%"],
+            required_urls=[
+                _wiki_revision_url(836),
+                _gamekee_article_url(726575),
+                _wiki_revision_url(1306),
+            ],
+            forbidden=["第1天赋", "长夜无明"],
+        ),
+        _replay_case("Q18", 2, "ok",
+            "心链里可以给乙叶送礼和邀约吗？HeartLibrary 可以在游戏里代替心链吗？",
+            matched_cids=[702541],
+            fields=["product_confirmed", "不能替代游戏内"],
+            required_urls=[
+                _gamekee_article_url(702541),
+                "https://stella-sora.github.io/heartlibrary/",
+            ],
+            forbidden=["可代替游戏内"],
+        ),
+        _replay_case("Q19-clarify", 2, "clarify",
+            "乙叶的约会／邀约剧情去哪看？是心链邀约，还是限时活动剧情？",
+            subjects=["乙叶"],
+            fields=["不收录", "HeartLibrary"],
+            required_urls=[_gamekee_article_url(702541)],
+        ),
+        _replay_case("Q19-sigil-main", 2, "ok",
+            "《甜蜜邀约》主位效果是什么？",
+            subjects=["甜蜜邀约"],
+            matched_cids=[713178],
+            fields=["诱惑之蜜"],
+            levels=[1],
+            numbers=["16%", "15"],
+            required_urls=[_gamekee_article_url(713178)],
+            forbidden=["HeartLibrary"],
+        ),
+        _replay_case("Q19-sigil-contrast", 2, "ok",
+            "甜蜜邀约是心链约会活动，还是秘纹？",
+            subjects=["甜蜜邀约"],
+            matched_cids=[713178],
+            fields=["GameKee 秘纹", "诱惑之蜜"],
+            required_urls=[_gamekee_article_url(713178)],
+        ),
+        _replay_case("Q27", 2, "ok",
+            "薇洛(盛夏)的专武叫什么？主位、协奏和辅位特效都说一下。",
+            subjects=["薇洛(盛夏)"],
+            matched_cids=[713800, 712509, 713854],
+            fields=["浮光掠影", "碧海回音", "白沙映日", "幸运之音", "水之音"],
+            levels=[1, 0],
+            required_urls=[
+                _gamekee_article_url(712509),
+                _gamekee_article_url(713854),
+            ],
+            forbidden=["xtlrwiki.cc", "帐幕下的酣梦"],
+        ),
+        _replay_case("R2-npc-art-weilu", 2, "ok",
+            "薇洛的立绘有多少张？",
+            subjects=["薇洛"],
+            matched_cids=[715279],
+            numbers=["2"],
+            required_urls=[_gamekee_article_url(715279)],
+            forbidden=["713800.html"],
+        ),
+        _replay_case("R2-demon-queen-default", 2, "ok",
+            "魔王立绘有多少张？",
+            subjects=["魔王(女)"],
+            matched_cids=[715262],
+            numbers=["3"],
+            required_urls=[_gamekee_article_url(715262)],
+            forbidden=["715266.html"],
+        ),
+        _replay_case("R2-yiye-2nd-star-only", 2, "ok",
+            "乙叶2星魂效果是什么？",
+            subjects=["乙叶"],
+            matched_cids=[702557],
+            fields=["第2天赋", "现世如晦"],
+            numbers=["20%"],
+            required_urls=[_wiki_revision_url(1306)],
+            forbidden=["第1天赋", "长夜无明", "当乙叶造成技能伤害时", "乙叶 天赋："],
+        ),
+        _replay_case("R2-multi-subject-talent-bound", 2, "ok",
+            "优叶第2星魂和乙叶第1天赋",
+            subjects=["优叶", "乙叶"],
+            cooccur=[
+                {"subject": "优叶", "fields": ["第2天赋", "星海征途"], "numbers": ["45%"]},
+                {"subject": "乙叶", "fields": ["第1天赋", "长夜无明"], "numbers": ["5%"]},
+            ],
+            forbidden=["优叶 第1天赋", "岩脉共鸣", "乙叶 第2天赋", "现世如晦"],
+        ),
+        _replay_case("R2-partial-missing-talent-ordinal", 2, "ok",
+            "乙叶第2和第6天赋",
+            subjects=["乙叶"],
+            cooccur=[
+                {"subject": "乙叶", "fields": ["第2天赋", "现世如晦"], "numbers": ["20%"]},
+                {"tokens": ["第6天赋未收录"], "in_notes": True},
+            ],
+            forbidden=["第1天赋", "长夜无明"],
+        ),
+        _replay_case("R2-weilu-pair-and-current-pool", 2, "ok",
+            "薇洛的专武是什么和当前卡池是谁？",
+            subjects=["薇洛(盛夏)"],
+            matched_cids=[713800, 712509, 713854],
+            cooccur=[
+                {"subject": "薇洛(盛夏)", "fields": ["浮光掠影"]},
+                {"fields": ["优叶", "帐幕下的酣梦"]},
+            ],
+            required_urls=[
+                _gamekee_article_url(712509),
+                _gamekee_article_url(713854),
+            ],
+        ),
+        _replay_case("R2-sweet-invitation-and-heart-key", 2, "ok",
+            "《甜蜜邀约》是什么，心钥怎么获取？",
+            subjects=["甜蜜邀约"],
+            matched_cids=[713178],
+            cooccur=[
+                {"subject": "甜蜜邀约", "fields": ["GameKee 秘纹"]},
+                {"fields": ["心钥机制", "product_confirmed", "重复旅人"]},
+            ],
+            required_urls=[_gamekee_article_url(713178)],
+        ),
     ]
 
 
@@ -19541,20 +17535,7 @@ def _q01_to_q27_matrix_cases() -> List[Dict[str, Any]]:
 def test_e2e_offline_build_and_replay_q01_to_q27_matrix(tmp_path: Path) -> None:
     """用合成双源快照走完整 `what_offline build` 与 `what_replay_161` Round 1 + Round 2 判题矩阵。"""
     gk_root, wiki_root = _write_synthetic_snapshots(tmp_path)
-    build_dir = tmp_path / "offline_build"
-    rc = what_offline.main(
-        [
-            "--snapshot",
-            str(gk_root),
-            "--wiki-snapshot",
-            str(wiki_root),
-            "--build-dir",
-            str(build_dir),
-            "build",
-        ]
-    )
-    assert rc == what_offline.EXIT_OK
-    db_path = build_dir / "what.sqlite3"
+    db_path = _build_dual_offline(gk_root, wiki_root, tmp_path / "offline_build")
     assert db_path.is_file()
 
     # 校验库层策略、FTS、合并证据与零 ns3002 污染
@@ -19600,11 +17581,7 @@ def test_e2e_offline_build_and_replay_q01_to_q27_matrix(tmp_path: Path) -> None:
 def test_e2e_c1_c2_c5_c6_contracts_and_zero_embed_parity(tmp_path: Path) -> None:
     """验证 C1/C2 秘纹查档、C5 prepare_query 预检与正式查询 100% 一致、C6 礼物与潜能筛选边界。"""
     gk_root, wiki_root = _write_synthetic_snapshots(tmp_path)
-    build_dir = tmp_path / "contract_build"
-    assert what_offline.main(
-        ["--snapshot", str(gk_root), "--wiki-snapshot", str(wiki_root), "--build-dir", str(build_dir), "build"]
-    ) == what_offline.EXIT_OK
-    db_path = build_dir / "what.sqlite3"
+    db_path = _build_dual_offline(gk_root, wiki_root, tmp_path / "contract_build")
     conn = what_db.open_db(str(db_path), readonly=True)
     what_rag.clear_runtime_caches()
     try:
