@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 import json
 import re
 import sqlite3
@@ -30,9 +30,11 @@ from what_db import (
     SOURCE_LABEL,
     citation_label,
     fts_query,
+    is_wiki_content_id,
     primary_source_url,
 )
 import what_parse
+import what_sigil_contract
 
 if TYPE_CHECKING:
     import what_rag
@@ -130,6 +132,28 @@ FIELD_SYNONYMS: Dict[str, str] = {
     "暴击伤害": "stat.crit_dmg",
     "stat.toughness": "stat.toughness",
     "韧性": "stat.toughness",
+    "stat.normal_damage": "stat.normal_damage",
+    "普攻伤害": "stat.normal_damage",
+    "普攻伤害加成": "stat.normal_damage",
+    "stat.skill_damage": "stat.skill_damage",
+    "技能伤害": "stat.skill_damage",
+    "技能伤害加成": "stat.skill_damage",
+    "stat.ult_damage": "stat.ult_damage",
+    "绝招伤害": "stat.ult_damage",
+    "绝招伤害加成": "stat.ult_damage",
+    # 道具字段：说明/用途与风味文案
+    "item.desc": "item.desc",
+    "说明": "item.desc",
+    "用途": "item.desc",
+    "效果": "item.desc",
+    "干什么用": "item.desc",
+    "item.literary": "item.literary",
+    "风味": "item.literary",
+    "风味文案": "item.literary",
+    "风味文本": "item.literary",
+    "原文描述": "item.literary",
+    "item.rarity": "item.rarity",
+    "稀有度": "item.rarity",
 }
 
 # 元素伤害：`stat.element_damage.<elem>`，水/火/地/风/光/暗 各自一个键，
@@ -292,6 +316,589 @@ def resolve_field(raw: str) -> Optional[str]:
     return FIELD_SYNONYMS.get(text) or FIELD_SYNONYMS.get(norm_key(text))
 
 
+@dataclass(slots=True, frozen=True)
+class _FieldRule:
+    alias: str
+    targets: Tuple[str, ...]
+    kinds: FrozenSet[str]
+    context: str
+    boundary: str
+    priority: int
+    is_specific_ability: bool = False
+
+
+_BUILTIN_FIELD_RULES: Tuple[_FieldRule, ...] = (
+    # 面板伤害加成 / 秘纹伤害词条（必须长词优先，不被「普攻」截胡）
+    _FieldRule("普攻伤害加成", ("stat.normal_damage",), frozenset({"sigil", "traveler"}), "panel", "zh_longest", 1),
+    _FieldRule("普攻伤害", ("stat.normal_damage",), frozenset({"sigil", "traveler"}), "panel", "zh_longest", 1),
+    _FieldRule("技能伤害加成", ("stat.skill_damage",), frozenset({"sigil", "traveler"}), "panel", "zh_longest", 1),
+    _FieldRule("技能伤害", ("stat.skill_damage",), frozenset({"sigil", "traveler"}), "panel", "zh_longest", 1),
+    _FieldRule("绝招伤害加成", ("stat.ult_damage",), frozenset({"sigil", "traveler"}), "panel", "zh_longest", 1),
+    _FieldRule("绝招伤害", ("stat.ult_damage",), frozenset({"sigil", "traveler"}), "panel", "zh_longest", 1),
+    # 显式 stat.* 字段名
+    _FieldRule("stat.normal_damage", ("stat.normal_damage",), frozenset({"sigil", "traveler"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.skill_damage", ("stat.skill_damage",), frozenset({"sigil", "traveler"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.ult_damage", ("stat.ult_damage",), frozenset({"sigil", "traveler"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.crit_rate", ("stat.crit_rate",), frozenset({"sigil", "traveler", "monster"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.crit_dmg", ("stat.crit_dmg",), frozenset({"sigil", "traveler", "monster"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.attack", ("stat.attack",), frozenset({"sigil", "traveler", "monster"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.hp", ("stat.hp",), frozenset({"sigil", "traveler", "monster"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.defense", ("stat.defense",), frozenset({"sigil", "traveler", "monster"}), "panel", "ascii_word", 1),
+    _FieldRule("stat.toughness", ("stat.toughness",), frozenset({"sigil", "traveler", "monster"}), "panel", "ascii_word", 1),
+    # 元素伤害
+    *(
+        _FieldRule(f"{zh}系伤害", (f"stat.element_damage.{en}",), frozenset(), "panel", "zh_longest", 1)
+        for zh, en in ELEMENT_NAMES.items()
+    ),
+    # 通用面板属性
+    _FieldRule("暴击伤害", ("stat.crit_dmg",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("暴伤", ("stat.crit_dmg",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("暴击率", ("stat.crit_rate",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("攻击力", ("stat.attack",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("攻击", ("stat.attack",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("生命值", ("stat.hp",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("生命", ("stat.hp",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("防御力", ("stat.defense",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("防御", ("stat.defense",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    _FieldRule("韧性", ("stat.toughness",), frozenset({"traveler", "sigil", "monster"}), "panel", "zh_longest", 1),
+    # 秘纹效果槽位
+    _FieldRule("主位效果", ("sigil.main_effect",), frozenset({"sigil"}), "position", "zh_longest", 1),
+    _FieldRule("主位", ("sigil.main_effect",), frozenset({"sigil"}), "position", "zh_longest", 1),
+    _FieldRule("协奏效果", ("sigil.secondary_effect",), frozenset({"sigil"}), "position", "zh_longest", 1),
+    _FieldRule("协奏", ("sigil.secondary_effect",), frozenset({"sigil"}), "position", "zh_longest", 1),
+    _FieldRule("辅位效果", ("sigil.sub_effect",), frozenset({"sigil"}), "position", "zh_longest", 1),
+    _FieldRule("辅位", ("sigil.sub_effect",), frozenset({"sigil"}), "position", "zh_longest", 1),
+    # 旅人能力槽位（ASCII 按词界；E/战技拆成双槽不合并）
+    _FieldRule("Q", ("traveler.ability.ultimate",), frozenset({"traveler"}), "ability", "ascii_word", 1, True),
+    _FieldRule("R", ("traveler.ability.ultimate",), frozenset({"traveler"}), "ability", "ascii_word", 1, True),
+    _FieldRule("大招", ("traveler.ability.ultimate",), frozenset({"traveler"}), "ability", "zh_longest", 1, True),
+    _FieldRule("绝招", ("traveler.ability.ultimate",), frozenset({"traveler"}), "ability", "zh_longest", 1, True),
+    _FieldRule(
+        "E",
+        ("traveler.ability.main", "traveler.ability.support"),
+        frozenset({"traveler"}),
+        "ability",
+        "ascii_word",
+        1,
+        True,
+    ),
+    _FieldRule(
+        "战技",
+        ("traveler.ability.main", "traveler.ability.support"),
+        frozenset({"traveler"}),
+        "ability",
+        "zh_longest",
+        1,
+        True,
+    ),
+    _FieldRule("主控技", ("traveler.ability.main",), frozenset({"traveler"}), "ability", "zh_longest", 1, True),
+    _FieldRule("援护技", ("traveler.ability.support",), frozenset({"traveler"}), "ability", "zh_longest", 1, True),
+    _FieldRule("普攻", ("traveler.ability.normal",), frozenset({"traveler"}), "ability", "zh_longest", 1, True),
+    _FieldRule("平A", ("traveler.ability.normal",), frozenset({"traveler"}), "ability", "zh_longest", 1, True),
+    _FieldRule("能力", ("traveler.ability",), frozenset({"traveler"}), "ability", "zh_longest", 1, False),
+    _FieldRule("技能", ("traveler.ability",), frozenset({"traveler"}), "ability", "zh_longest", 1, False),
+    # 旅人潜能、天赋与基础档案
+    _FieldRule("核心潜能", ("traveler.potential",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("稀有潜能", ("traveler.potential",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("普通潜能", ("traveler.potential",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("旅人潜能", ("traveler.potential",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("潜能", ("traveler.potential",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("天赋", ("skill.talent",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("命座", ("skill.talent",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("星魂", ("skill.talent",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("诞生日", ("birthday",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("生日", ("birthday",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("所属", ("affiliation",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("阵营", ("affiliation",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("武器", ("weapon",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("薪资", ("salary",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("俸禄", ("salary",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("工资", ("salary",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("地址", ("address",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("经验", ("experience",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("年龄", ("age",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    _FieldRule("几岁", ("age",), frozenset({"traveler"}), "game", "zh_longest", 1),
+    # 魔物
+    _FieldRule("弱点", ("monster.weakness",), frozenset({"monster"}), "game", "zh_longest", 1),
+    # 道具说明与风味
+    _FieldRule("风味文案", ("item.literary",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("风味文本", ("item.literary",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("原文描述", ("item.literary",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("风味", ("item.literary",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("道具说明", ("item.desc",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("干什么用", ("item.desc",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("用途", ("item.desc",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("说明", ("item.desc",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("效果", ("item.desc",), frozenset({"item"}), "item", "zh_longest", 1),
+    _FieldRule("稀有度", ("item.rarity",), frozenset({"item"}), "item", "zh_longest", 1),
+)
+
+_PANEL_CONTEXT_HINTS: Tuple[str, ...] = ("面板", "属性", "加成", "数值", "词条")
+_ITEM_CONTEXT_HINTS: Tuple[str, ...] = ("道具", "礼物", "物品", "材料")
+_DAMAGE_PANEL_FIELDS: FrozenSet[str] = frozenset(
+    {"stat.normal_damage", "stat.skill_damage", "stat.ult_damage"}
+)
+_CANONICAL_PANEL_ORDER: Tuple[str, ...] = (
+    "stat.hp",
+    "stat.attack",
+    "stat.defense",
+    "stat.crit_rate",
+    "stat.crit_dmg",
+    "stat.toughness",
+    "stat.normal_damage",
+    "stat.skill_damage",
+    "stat.ult_damage",
+)
+
+
+def _mask_protected_spans(text: str, protected_spans: Sequence[Tuple[int, int]]) -> str:
+    if not protected_spans:
+        return text
+    chars = list(text)
+    length = len(chars)
+    for raw_start, raw_end in protected_spans:
+        start = max(0, int(raw_start))
+        end = min(length, int(raw_end))
+        for idx in range(start, end):
+            chars[idx] = "\x00"
+    return "".join(chars)
+
+
+def _rule_matches_context(
+    rule: _FieldRule,
+    *,
+    entity_kind: Optional[str],
+    has_panel_hint: bool,
+    has_item_hint: bool,
+) -> bool:
+    if rule.kinds and entity_kind is not None and entity_kind not in rule.kinds:
+        return False
+    ctx = rule.context
+    if ctx == "ability":
+        if entity_kind is not None and entity_kind != "traveler":
+            return False
+    elif ctx == "panel":
+        if entity_kind == "item":
+            return False
+        if (
+            entity_kind == "traveler"
+            and set(rule.targets).issubset(_DAMAGE_PANEL_FIELDS)
+            and "加成" not in rule.alias
+            and not rule.alias.startswith("stat.")
+            and not has_panel_hint
+        ):
+            return False
+    elif ctx == "item":
+        if entity_kind is not None and entity_kind != "item":
+            return False
+        if rule.alias == "效果" and entity_kind != "item" and not has_item_hint:
+            return False
+    elif ctx == "position":
+        if any(t.startswith("sigil.") for t in rule.targets) and entity_kind not in (None, "sigil"):
+            return False
+    return True
+
+
+def _compile_rule_pattern(alias: str, boundary: str) -> re.Pattern[str]:
+    escaped = re.escape(alias)
+    if boundary == "ascii_word":
+        return re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
+    prefix = r"(?<![A-Za-z0-9_])" if alias and alias[0].isascii() and (alias[0].isalnum() or alias[0] == "_") else ""
+    suffix = r"(?![A-Za-z0-9_])" if alias and alias[-1].isascii() and (alias[-1].isalnum() or alias[-1] == "_") else ""
+    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+def normalize_query_fields(
+    text: str,
+    *,
+    entity_kind: Optional[str] = None,
+    protected_spans: Sequence[Tuple[int, int]] = (),
+    glossary: Sequence[Mapping[str, Any]] = (),
+) -> List[str]:
+    """统一抽取问句中的结构化字段（尊重保护跨度、C5 glossary 词界与实体类型）。"""
+    raw = str(text or "")
+    if not raw:
+        return []
+
+    masked = _mask_protected_spans(raw, protected_spans)
+    has_panel_hint = any(hint in masked for hint in _PANEL_CONTEXT_HINTS)
+    has_item_hint = any(hint in masked for hint in _ITEM_CONTEXT_HINTS)
+
+    analogy_aliases: Set[str] = set()
+    glossary_rules: List[_FieldRule] = []
+    glossary_alias_norms: Set[str] = set()
+
+    for entry in glossary:
+        if not isinstance(entry, Mapping):
+            continue
+        alias = str(entry.get("alias") or "").strip()
+        if not alias:
+            continue
+        alias_norm = norm_key(alias)
+        relation = str(entry.get("relation") or "").strip()
+        if relation == "analogy_only":
+            analogy_aliases.add(alias_norm)
+            continue
+        if relation != "exact":
+            continue
+        raw_targets = entry.get("targets") or ()
+        field_targets = tuple(
+            str(t.get("value")).strip()
+            for t in raw_targets
+            if isinstance(t, Mapping) and t.get("kind") == "field" and str(t.get("value") or "").strip()
+        )
+        if not field_targets:
+            continue
+        kinds = frozenset(
+            str(k).strip() for k in (entry.get("kinds") or ()) if str(k).strip()
+        )
+        context = str(entry.get("context") or "any").strip() or "any"
+        boundary = str(entry.get("boundary") or "").strip()
+        if boundary not in ("ascii_word", "zh_longest"):
+            boundary = "ascii_word" if alias.isascii() and any(c.isalnum() for c in alias) else "zh_longest"
+        is_specific = any(
+            t.startswith("traveler.ability.") for t in field_targets
+        )
+        glossary_alias_norms.add(alias_norm)
+        glossary_rules.append(
+            _FieldRule(
+                alias=alias,
+                targets=field_targets,
+                kinds=kinds,
+                context=context,
+                boundary=boundary,
+                priority=2,
+                is_specific_ability=is_specific,
+            )
+        )
+
+    rules: List[_FieldRule] = list(glossary_rules)
+    for builtin in _BUILTIN_FIELD_RULES:
+        bnorm = norm_key(builtin.alias)
+        if bnorm in analogy_aliases or bnorm in glossary_alias_norms:
+            continue
+        rules.append(builtin)
+
+    candidates: List[Tuple[int, int, _FieldRule]] = []
+    for rule in rules:
+        if not _rule_matches_context(
+            rule,
+            entity_kind=entity_kind,
+            has_panel_hint=has_panel_hint,
+            has_item_hint=has_item_hint,
+        ):
+            continue
+        pattern = _compile_rule_pattern(rule.alias, rule.boundary)
+        for match in pattern.finditer(masked):
+            candidates.append((match.start(), match.end(), rule))
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda item: (-(item[1] - item[0]), -item[2].priority, item[0]))
+    covered = [False] * len(masked)
+    accepted: List[Tuple[int, int, _FieldRule]] = []
+    for start, end, rule in candidates:
+        if any(covered[start:end]):
+            continue
+        for pos in range(start, end):
+            covered[pos] = True
+        accepted.append((start, end, rule))
+
+    accepted.sort(key=lambda item: (item[0], item[1]))
+
+    out: List[str] = []
+    for idx, (start, _end, rule) in enumerate(accepted):
+        if rule.targets == ("traveler.ability",) and rule.alias == "技能" and idx > 0:
+            prev_start, prev_end, prev_rule = accepted[idx - 1]
+            if prev_rule.is_specific_ability and masked[prev_end:start].strip() in ("", "的"):
+                continue
+        for fk in rule.targets:
+            if fk not in out:
+                out.append(fk)
+    return out
+
+
+def panel_fields_for_entity(
+    conn: sqlite3.Connection,
+    entity_id: int,
+    entity_kind: str,
+) -> List[str]:
+    """仅在明确为旅人或秘纹时，展开该实体在库中实际拥有的 `stat.*` 字段组。"""
+    if entity_kind not in ("traveler", "sigil"):
+        return []
+    if entity_kind == "sigil" and schema_version(conn) >= 3:
+        rows = conn.execute(
+            "SELECT DISTINCT fact.field_key, fact.content_id "
+            "FROM fact JOIN article ON article.content_id = fact.content_id "
+            "WHERE fact.entity_id=? AND fact.field_key LIKE 'stat.%' "
+            "AND fact.source=? AND article.source=?",
+            (int(entity_id), SOURCE_GAMEKEE, SOURCE_GAMEKEE),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT field_key, content_id FROM fact "
+            "WHERE entity_id=? AND field_key LIKE 'stat.%'",
+            (int(entity_id),),
+        ).fetchall()
+    found: List[str] = []
+    for row in rows:
+        if entity_kind == "sigil" and is_wiki_content_id(int(row["content_id"])):
+            continue
+        fk = str(row["field_key"])
+        if fk not in found:
+            found.append(fk)
+    rank = {fk: idx for idx, fk in enumerate(_CANONICAL_PANEL_ORDER)}
+    return sorted(found, key=lambda fk: (rank.get(fk, len(_CANONICAL_PANEL_ORDER)), fk))
+
+
+_POTENTIAL_KIND_ALIASES: Dict[str, str] = {
+    "core": "core",
+    "核心": "core",
+    "核心潜能": "core",
+    "rare": "rare",
+    "稀有": "rare",
+    "稀有潜能": "rare",
+    "高稀有度": "rare",
+    "高稀有度潜能": "rare",
+    "normal": "normal",
+    "普通": "normal",
+    "普通潜能": "normal",
+}
+_POTENTIAL_SLOT_ALIASES: Dict[str, str] = {
+    "主控": "主控",
+    "主控位": "主控",
+    "主控潜能": "主控",
+    "main": "主控",
+    "前台": "主控",
+    "援护": "援护",
+    "援护位": "援护",
+    "援护潜能": "援护",
+    "support": "援护",
+    "后台": "援护",
+    "通用": "通用",
+    "universal": "通用",
+}
+_POTENTIAL_PTR_RE = re.compile(r"^/potentials/(\d+)(?:/|$)")
+_POTENTIAL_ORDER_NOTE = "按图鉴收录顺序，不承诺游戏内 UI 顺序"
+
+
+def _normalize_potential_kind(raw: Any) -> Optional[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    return _POTENTIAL_KIND_ALIASES.get(text) or _POTENTIAL_KIND_ALIASES.get(norm_key(text))
+
+
+def _normalize_potential_slot(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    mapped = _POTENTIAL_SLOT_ALIASES.get(text) or _POTENTIAL_SLOT_ALIASES.get(norm_key(text))
+    if mapped:
+        return mapped
+    if "主控" in text:
+        return "主控"
+    if "援护" in text:
+        return "援护"
+    return text
+
+
+def select_potential_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    names: Sequence[str] = (),
+    kinds: Sequence[str] = (),
+    builds: Sequence[str] = (),
+    slots: Sequence[str] = (),
+    ordinal: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """按潜能名称、类别、流派、槽位与可选图鉴来源序过滤潜能行（不合并倍率）。"""
+    if not rows:
+        return []
+
+    wanted_names = [norm_key(str(n)) for n in names if str(n).strip()]
+    wanted_kinds = {
+        k
+        for k in (_normalize_potential_kind(raw) for raw in kinds)
+        if k is not None
+    }
+    wanted_builds = [norm_key(str(b)) for b in builds if str(b).strip()]
+    wanted_slots = [
+        _normalize_potential_slot(s) for s in slots if str(s).strip()
+    ]
+
+    prepared: List[Dict[str, Any]] = []
+    for raw_row in rows:
+        item = dict(raw_row)
+        raw_extra = item.get("extra")
+        if isinstance(raw_extra, Mapping):
+            extra: Dict[str, Any] = dict(raw_extra)
+        elif isinstance(item.get("extra_json"), str) and item["extra_json"]:
+            try:
+                parsed_extra = json.loads(item["extra_json"])
+                extra = parsed_extra if isinstance(parsed_extra, dict) else {}
+            except (json.JSONDecodeError, TypeError):
+                extra = {}
+        else:
+            extra = {}
+
+        qual = str(item.get("qualifier") or "")
+        qual_pot = parse_qualifier(qual).get("potential", "")
+        qual_parts = qual_pot.split("/") if qual_pot else []
+
+        pot_name = str(extra.get("name") or item.get("name") or "").strip()
+        if not pot_name and len(qual_parts) >= 3:
+            pot_name = qual_parts[2].strip()
+        pot_kind = (
+            potential_kind_of(extra)
+            or _normalize_potential_kind(item.get("tag_kind"))
+            or _normalize_potential_kind(item.get("tag"))
+        )
+        pot_build = str(extra.get("build") or item.get("build") or "").strip()
+        if not pot_build and len(qual_parts) >= 2:
+            pot_build = qual_parts[1].strip()
+        pot_slot_raw = str(
+            extra.get("slot")
+            or item.get("slot")
+            or extra.get("effect")
+            or item.get("effect")
+            or (qual_parts[0] if qual_parts else "")
+        ).strip()
+        pot_slot = _normalize_potential_slot(pot_slot_raw)
+
+        src_path = str(item.get("source_path") or "")
+        ptr_match = _POTENTIAL_PTR_RE.match(src_path)
+        ptr_idx: Optional[int] = int(ptr_match.group(1)) if ptr_match else None
+        raw_wiki_order = extra.get("wiki_order")
+        if raw_wiki_order is None:
+            raw_wiki_order = extra.get("order")
+        if raw_wiki_order is None:
+            raw_wiki_order = item.get("wiki_order")
+        if raw_wiki_order is None:
+            raw_wiki_order = item.get("order")
+        explicit_order = (
+            int(raw_wiki_order)
+            if isinstance(raw_wiki_order, int) and not isinstance(raw_wiki_order, bool)
+            else None
+        )
+        raw_ord = item.get("ordinal") if item.get("ordinal") is not None else extra.get("ordinal")
+        row_ord = (
+            int(raw_ord)
+            if isinstance(raw_ord, int) and not isinstance(raw_ord, bool) and raw_ord >= 0
+            else None
+        )
+
+        group_key: str
+        if qual_pot:
+            group_key = qual_pot
+        elif ptr_idx is not None:
+            group_key = f"ptr:{ptr_idx}"
+        elif pot_name:
+            group_key = f"name:{pot_slot}:{pot_build}:{pot_name}"
+        else:
+            group_key = f"row:{len(prepared)}"
+
+        item["extra"] = extra
+        prepared.append(
+            {
+                "row": item,
+                "name": pot_name,
+                "name_norm": norm_key(pot_name),
+                "kind": pot_kind,
+                "build_norm": norm_key(pot_build),
+                "slot_raw": pot_slot_raw,
+                "slot": pot_slot,
+                "group_key": group_key,
+                "ptr_idx": ptr_idx,
+                "explicit_order": explicit_order,
+                "row_ord": row_ord,
+                "order_unreliable": item.get("order_reliable") is False or extra.get("order_reliable") is False,
+            }
+        )
+
+    filtered: List[Dict[str, Any]] = []
+    for rec in prepared:
+        if wanted_kinds and rec["kind"] not in wanted_kinds:
+            continue
+        if wanted_builds and not any(
+            wb == rec["build_norm"] or wb in rec["build_norm"] for wb in wanted_builds
+        ):
+            continue
+        if wanted_slots and not any(
+            ws == rec["slot"] or ws in rec["slot_raw"] for ws in wanted_slots
+        ):
+            continue
+        filtered.append(rec)
+
+    if wanted_names:
+        exact_hits = [rec for rec in filtered if rec["name_norm"] in wanted_names]
+        if exact_hits:
+            filtered = exact_hits
+        else:
+            filtered = [
+                rec for rec in filtered if any(wn in rec["name_norm"] for wn in wanted_names)
+            ]
+
+    if not filtered:
+        return []
+
+    if ordinal is None:
+        return [rec["row"] for rec in filtered]
+
+    if ordinal < 1:
+        return []
+
+    # 仅在全部候选都能确认源自图鉴列表且保留来源序时才按 1-based 序号挑选
+    has_unreliable = any(rec["order_unreliable"] for rec in filtered)
+    all_have_source_ptr = all(rec["ptr_idx"] is not None for rec in filtered)
+    all_have_explicit_order = all(rec["explicit_order"] is not None for rec in filtered)
+    all_have_positive_ord = all(
+        rec["row_ord"] is not None and rec["row_ord"] > 0 for rec in filtered
+    )
+    if has_unreliable or not (all_have_source_ptr or all_have_explicit_order or all_have_positive_ord):
+        return []
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    group_order_key: Dict[str, Tuple[int, int]] = {}
+    for idx, rec in enumerate(filtered):
+        gk = rec["group_key"]
+        grouped.setdefault(gk, []).append(rec)
+        primary_pos = (
+            rec["ptr_idx"]
+            if rec["ptr_idx"] is not None
+            else (rec["explicit_order"] if rec["explicit_order"] is not None else rec["row_ord"])
+        )
+        key_pair = (int(primary_pos), idx)
+        if gk not in group_order_key or key_pair < group_order_key[gk]:
+            group_order_key[gk] = key_pair
+
+    if not all_have_source_ptr and not all_have_explicit_order:
+        # 若所有不同潜能分组共享相同的 ordinal（如全为 1），说明只是占位序，不瞎猜
+        distinct_primaries = {group_order_key[gk][0] for gk in grouped}
+        if len(grouped) > 1 and len(distinct_primaries) <= 1:
+            return []
+
+    ordered_groups = sorted(grouped.keys(), key=lambda gk: group_order_key[gk])
+    if ordinal > len(ordered_groups):
+        return []
+
+    chosen_group = grouped[ordered_groups[ordinal - 1]]
+    out: List[Dict[str, Any]] = []
+    for rec in chosen_group:
+        row_copy = dict(rec["row"])
+        extra_copy = dict(row_copy["extra"])
+        extra_copy["order_basis"] = "wiki_source_order"
+        extra_copy["order_note"] = _POTENTIAL_ORDER_NOTE
+        extra_copy["wiki_ordinal"] = ordinal
+        row_copy["extra"] = extra_copy
+        row_copy["order_basis"] = "wiki_source_order"
+        row_copy["order_note"] = _POTENTIAL_ORDER_NOTE
+        row_copy["wiki_ordinal"] = ordinal
+        out.append(row_copy)
+    return out
+
+
 # ---------------------------------------------------------------- 等级裁定（两条链共用）
 #
 # 先识别问的是哪个字段，再把等级挂到那个字段：整句最后一个数字从不套给所有问题。
@@ -306,7 +913,7 @@ AXIS_SECONDARY_EFFECT = "secondary_effect"
 AXIS_SUB_EFFECT = "sub_effect"
 AXIS_NONE = "none"
 
-# 各轴的缺省档（计划 §3）：面板 90、能力 10、主位效果 1、协奏 1、核心潜能 10、稀有/普通 6。
+# 各轴的缺省档（计划 §3 / C2）：面板 90、能力 10、主位效果 1、协奏 1、辅位 0、核心潜能 10、稀有/普通 6。
 DEFAULT_LEVELS: Dict[str, Optional[int]] = {
     AXIS_PANEL: 90,
     AXIS_ABILITY: 10,
@@ -314,11 +921,17 @@ DEFAULT_LEVELS: Dict[str, Optional[int]] = {
     AXIS_MAIN_EFFECT: 1,
     AXIS_SECONDARY_EFFECT: 1,
     AXIS_TALENT: None,           # 天赋无等级轴
-    AXIS_SUB_EFFECT: None,       # 辅位不选技能等级
+    AXIS_SUB_EFFECT: 0,          # 辅位默认 0 级（C2 冻结默认档）
     AXIS_NONE: None,
 }
-# 只有潜能允许「未报等级时向下取最近已有档」；这三条明确不套用。
-_STRICT_DEFAULT_AXES = (AXIS_PANEL, AXIS_ABILITY, AXIS_MAIN_EFFECT, AXIS_SECONDARY_EFFECT)
+# 只有潜能允许「未报等级时向下取最近已有档」；其余有等级轴一律严格不降档。
+_STRICT_DEFAULT_AXES = (
+    AXIS_PANEL,
+    AXIS_ABILITY,
+    AXIS_MAIN_EFFECT,
+    AXIS_SECONDARY_EFFECT,
+    AXIS_SUB_EFFECT,
+)
 
 _POTENTIAL_CORE = "core"
 _POTENTIAL_RARE = "rare"
@@ -385,7 +998,7 @@ def decide_levels(
     - 无分级核心潜能与辅位不标等级。
     """
     avail = sorted({int(level) for level in available if isinstance(level, int)})
-    if axis in (AXIS_NONE, AXIS_TALENT, AXIS_SUB_EFFECT):
+    if axis in (AXIS_NONE, AXIS_TALENT):
         return LevelDecision(axis, (None,), False, "")
     if not avail:
         # 该条来源本来就没有等级轴（旧代 GameKee 的秘纹效果、能力都是整条描述）：
@@ -443,58 +1056,122 @@ def decide_levels(
     return LevelDecision(axis, (), False, f"可查档位：{levels_text(avail)}")
 
 
-_NOTE_LEVEL_RE = re.compile(
-    r"(?P<name>[^\s≥>:：、,，;；]*之音)\s*(?:≥|>=|>)\s*(?:lv\.?\s*)?(?P<level>\d{1,3})", re.I
+@dataclass(slots=True)
+class NoteInput:
+    """问句中解析出的音符等级输入（原串半开跨度 + 规范映射 + 冲突音符集合）。"""
+
+    spans: Tuple[Tuple[int, int, str, int], ...] = ()
+    levels: Dict[str, int] = field(default_factory=dict)
+    conflicts: FrozenSet[str] = frozenset()
+
+
+_CANONICAL_NOTE_ALT = "|".join(
+    re.escape(note)
+    for note in sorted(what_sigil_contract.CANONICAL_NOTES, key=len, reverse=True)
 )
+_SIGIL_NOTE_SPAN_RE = re.compile(
+    rf"(?P<note>{_CANONICAL_NOTE_ALT})"
+    r"(?:"
+    r"(?:\s*(?:≥|>=|>|=|:|：|为))?\s*(?:lv\.?\s*(?P<lv_a>[0-9０-９]+)(?:\s*级)?|(?P<lv_b>[0-9０-９]+)\s*级)"
+    r"|"
+    r"\s*(?:≥|>=|>|=|:|：)\s*(?P<lv_c>[0-9０-９]+)(?![0-9０-９个枚层段%％点秒次名位档])"
+    r"|"
+    r"\s*(?P<lv_d>[0-9０-９]+)(?=$|[\s、,，;；。?？!！)）\]】和与及])"
+    r")",
+    re.IGNORECASE,
+)
+_NOTE_LEVEL_RE = re.compile(
+    r"(?P<name>[^\s≥>:：、,，;；]*之音)\s*(?P<op>≥|>=|>)\s*(?:lv\.?\s*)?(?P<level>\d{1,3})", re.I
+)
+
+
+def parse_sigil_note_spans(text: str) -> NoteInput:
+    """在原串上基于 13 种规范音符做最长精确匹配，返回半开跨度、映射与重复冲突集合。"""
+    raw = str(text or "")
+    if not raw:
+        return NoteInput()
+
+    spans: List[Tuple[int, int, str, int]] = []
+    levels: Dict[str, int] = {}
+    conflicts: Set[str] = set()
+
+    for match in _SIGIL_NOTE_SPAN_RE.finditer(raw):
+        note_name = match.group("note")
+        raw_num = (
+            match.group("lv_a")
+            or match.group("lv_b")
+            or match.group("lv_c")
+            or match.group("lv_d")
+        )
+        if not raw_num:
+            continue
+        level = int(unicodedata.normalize("NFKC", raw_num))
+        spans.append((match.start(), match.end(), note_name, level))
+        if note_name in conflicts:
+            continue
+        if note_name in levels:
+            if levels[note_name] != level:
+                conflicts.add(note_name)
+                levels.pop(note_name, None)
+        else:
+            levels[note_name] = level
+
+    return NoteInput(
+        spans=tuple(spans),
+        levels=levels,
+        conflicts=frozenset(conflicts),
+    )
 
 
 def parse_note_levels(query: str) -> Dict[str, int]:
     """问句里给出的音符等级：`水之音30级` / `水之音≥Lv.30` → `{'水之音': 30}`。"""
-    out: Dict[str, int] = {}
-    text = (query or "").strip()
-    if not text:
-        return out
-    for match in _NOTE_LEVEL_RE.finditer(text):
-        name = match.group("name").strip()
-        if name:
-            out[name] = int(match.group("level"))
-    for match in re.finditer(r"(?P<name>[^\s、,，;；]*之音)\s*(?P<level>\d{1,3})\s*级", text):
-        name = match.group("name").strip()
-        if name and name not in out:
-            out[name] = int(match.group("level"))
-    return out
+    return dict(parse_sigil_note_spans(query).levels)
 
 
 def strip_note_levels(query: str) -> str:
-    """去掉「水之音30级」这类**音符**等级，只留效果档位。
+    """按精确半开跨度去掉音符等级，仅剥除音符跨度，不误吞书名号、主体名或效果叠层数字。"""
+    raw = str(query or "")
+    if not raw:
+        return ""
+    note_input = parse_sigil_note_spans(raw)
+    if not note_input.spans:
+        return re.sub(r"\s+", " ", raw).strip()
+    parts: List[str] = []
+    cursor = 0
+    for start, end, _note_name, _level in note_input.spans:
+        if start > cursor:
+            parts.append(raw[cursor:start])
+        parts.append(" ")
+        cursor = max(cursor, end)
+    if cursor < len(raw):
+        parts.append(raw[cursor:])
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
 
-    音符等级是协奏激活条件，不是协奏效果档；不剥掉会被当成效果 Lv.30 去查，
-    从而把「报齐音符取最高档」误读成「请求不存在的档位」。
-    """
-    text = str(query or "")
-    text = re.sub(
-        r"[^\s、,，;；]*之音\s*(?:(?:≥|>=|>)\s*)?(?:lv\.?\s*)?\d{1,3}\s*级?", " ", text, flags=re.I
-    )
-    return re.sub(r"\s+", " ", text).strip()
 
-
-def _gate_requirements(gate: str) -> List[Tuple[str, int]]:
-    """`技巧之音≥Lv.10、地之音≥Lv.10` → `[('技巧之音', 10), ('地之音', 10)]`。"""
-    return [
-        (match.group("name").strip(), int(match.group("level")))
-        for match in _NOTE_LEVEL_RE.finditer(gate or "")
-        if match.group("name").strip()
-    ]
+def _gate_requirements(gate: str) -> List[Tuple[str, str, int]]:
+    """`技巧之音≥Lv.10、地之音>Lv.10` → `[('技巧之音', '>=', 10), ('地之音', '>', 10)]`。"""
+    out: List[Tuple[str, str, int]] = []
+    for match in _NOTE_LEVEL_RE.finditer(gate or ""):
+        name = match.group("name").strip()
+        if not name:
+            continue
+        raw_op = match.group("op")
+        op = ">=" if raw_op in ("≥", ">=") else ">"
+        out.append((name, op, int(match.group("level"))))
+    return out
 
 
 def resonance_active(gate: str, note_levels: Dict[str, int]) -> Optional[bool]:
-    """协奏是否激活：门槛全部报齐才判，缺任一音符等级返回 None（不推断实际激活）。"""
+    """协奏是否激活（旧字符串接口）：门槛全部报齐才判，严格区分 `>` 与 `>=`。"""
     required = _gate_requirements(gate)
     if not required:
         return None
-    if any(name not in note_levels for name, _ in required):
+    if any(name not in note_levels for name, _op, _lv in required):
         return None
-    return all(note_levels[name] >= level for name, level in required)
+    return all(
+        (note_levels[name] > level if op == ">" else note_levels[name] >= level)
+        for name, op, level in required
+    )
 
 
 def parse_qualifier(qualifier: str) -> Dict[str, str]:
@@ -538,7 +1215,11 @@ def potential_kind_of(extra: Dict[str, Any]) -> Optional[str]:
 
 # ---- 问句 → 字段/等级挂载（自然语言链与精确链共用同一解析）
 
-_LEVEL_TOKEN_RE = re.compile(r"(?:lv\.?|level)?\s*(\d{1,3})\s*(?:级|lv\b|档)", re.I)
+_LEVEL_TOKEN_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:lv\.?|level)\s*(\d{1,3})(?:\s*(?:级|档))?|"
+    r"(\d{1,3})\s*(?:级|lv\b|档))",
+    re.I,
+)
 _RANGE_CONNECTOR_RE = re.compile(r"^(?:到|至|-|~|～|—|－|至满)$")
 
 _AXIS_HINT_TABLE: Tuple[Tuple[Tuple[str, ...], str], ...] = (
@@ -615,7 +1296,7 @@ def plan_levels(
         matches = list(_LEVEL_TOKEN_RE.finditer(text))
         assigned: List[Tuple[int, str]] = []
         for match in matches:
-            level = int(match.group(1))
+            level = int(match.group(1) or match.group(2))
             axis = _axis_at(text, match.start(), match.end())
             if axis is None:
                 continue
@@ -639,7 +1320,7 @@ def plan_levels(
             axes = {axis_for_field(field) for field in fields} - {AXIS_NONE, AXIS_TALENT}
             if len(axes) == 1:
                 axis = axes.pop()
-                plan.by_axis[axis] = [int(m.group(1)) for m in matches]
+                plan.by_axis[axis] = [int(m.group(1) or m.group(2)) for m in matches]
                 plan.compare = plan.compare or len(matches) >= 2
 
     if explicit_levels and not plan.by_axis:
@@ -898,6 +1579,40 @@ def _page_levels(conn: sqlite3.Connection, entity_id: int) -> List[int]:
     return sorted(out)
 
 
+_MAX_TIER_RE = re.compile(r"(?:满叠|满级|最高档|最高级|顶档)")
+
+
+def plan_max_axes(
+    fields: Sequence[str],
+    levels_by_axis: Mapping[str, Sequence[int]],
+    query: str = "",
+    *,
+    force_all: bool = False,
+) -> Tuple[str, ...]:
+    """判定哪些轴请求了「满叠/最高档」（仅在未显式指定该轴等级时生效）。"""
+    text = (query or "").strip()
+    matches = list(_MAX_TIER_RE.finditer(text)) if text else []
+    if not matches and not force_all:
+        return ()
+    target_axes = [
+        ax
+        for ax in dict.fromkeys(axis_for_field(f) for f in fields)
+        if ax not in (AXIS_NONE, AXIS_TALENT)
+    ]
+    chosen: List[str] = []
+    if matches:
+        for match in matches:
+            axis = _axis_at(text, match.start(), match.end())
+            if axis and axis not in (AXIS_NONE, AXIS_TALENT):
+                if not levels_by_axis.get(axis) and axis not in chosen:
+                    chosen.append(axis)
+    if not chosen and (matches or force_all):
+        for ax in target_axes:
+            if not levels_by_axis.get(ax) and ax not in chosen:
+                chosen.append(ax)
+    return tuple(chosen)
+
+
 def _query_field(
     conn: sqlite3.Connection,
     intent: Dict[str, Any],
@@ -933,17 +1648,19 @@ def _query_field(
     if any(field_key in GIFT_FIELDS for field_key in fields):
         return _query_gift(conn, intent, hits, name, fields, wanted_levels)
 
-    plan = plan_levels(
-        fields,
-        wanted_levels,
-        strip_note_levels(
-            str(intent.get("query") or intent.get("query_text") or intent.get("text") or "")
-        ),
-    )
+    raw_query = str(intent.get("query") or intent.get("query_text") or intent.get("text") or "")
+    note_input = parse_sigil_note_spans(raw_query)
+    stripped_query = strip_note_levels(raw_query)
+    plan = plan_levels(fields, wanted_levels, stripped_query)
     want_max = bool(intent.get("max")) or _asks_max_tier(intent)
-    note_levels = parse_note_levels(
-        str(intent.get("query") or intent.get("query_text") or intent.get("text") or "")
-    )
+    max_axes = plan_max_axes(fields, plan.by_axis, stripped_query, force_all=bool(intent.get("max")))
+    note_levels = dict(note_input.levels)
+
+    raw_effect_names = intent.get("effect_names") or ()
+    if isinstance(raw_effect_names, str):
+        explicit_effect_names: Tuple[str, ...] = (raw_effect_names.strip(),) if raw_effect_names.strip() else ()
+    else:
+        explicit_effect_names = tuple(str(x).strip() for x in raw_effect_names if str(x).strip())
 
     result = QueryResult("field", "ok", "", subject_name=name)
     result.also_named = _multi_entity_note(hits, conn) if len(hits) > 1 else []
@@ -957,19 +1674,31 @@ def _query_field(
             actionable.append(f)
 
     for hit in hits:
+        hit_effect_names = explicit_effect_names
+        if not hit_effect_names and hit.get("kind") == "sigil" and stripped_query:
+            hit_effect_names, _ = match_sigil_effect_names(
+                conn,
+                int(hit["entity_id"]),
+                stripped_query,
+                entity_name=str(hit.get("canonical_name") or ""),
+            )
         for field_key in actionable:
+            axis = axis_for_field(field_key)
             _collect_facts(
                 conn,
                 result,
                 hit,
                 field_key,
                 plan.levels_for(field_key),
-                want_max=want_max,
+                want_max=want_max or (axis in max_axes),
                 note_levels=note_levels,
+                note_input=note_input,
+                effect_names=hit_effect_names,
             )
 
     if not result.candidates:
         absent = [n["note"] for n in result.field_notes if n["status"] == "field_absent_at_level"]
+        conflict_notes = [n["note"] for n in result.field_notes if n["status"] == "note_conflict"]
         level_notes = [n["note"] for n in result.field_notes if n["status"] == "level_note"]
         invalid_levels: List[int] = []
         for rejected in result.rejected:
@@ -983,6 +1712,9 @@ def _query_field(
         if result.field_notes and all(n["status"] == "no_source" for n in result.field_notes):
             result.status = "no_source"
             result.message = "；".join(n["note"] for n in result.field_notes)
+        elif conflict_notes:
+            result.status = "clarify"
+            result.message = "；".join(conflict_notes)
         elif result.status == "ok":
             result.status = "not_found"
             if absent:
@@ -1004,7 +1736,7 @@ def _query_field(
         notes = [
             n["note"]
             for n in result.field_notes
-            if n["status"] in ("no_source", "field_absent_at_level", "level_note")
+            if n["status"] in ("no_source", "field_absent_at_level", "level_note", "note_conflict")
         ]
         if notes:
             result.message = "；".join(notes) + "（其余字段已给出）"
@@ -1106,21 +1838,34 @@ def _fact_candidate(
     )
 
 
-def _condition_gate(extra: Dict[str, Any]) -> str:
-    """协奏档位的完整音符门槛：`技巧之音≥Lv.10、地之音≥Lv.10`。"""
-    conditions = extra.get("conditions")
-    if not isinstance(conditions, list):
-        return ""
-    parts = []
+def format_sigil_conditions(conditions: Sequence[Mapping[str, Any]]) -> str:
+    """将结构化音符门槛列表格式化为可读文本，严格保留 `>` 与 `>=`。"""
+    parts: List[str] = []
     for condition in conditions:
-        if not isinstance(condition, dict):
+        if not isinstance(condition, Mapping):
             continue
+        note_name = str(condition.get("note_name") or "").strip()
+        if note_name:
+            op_raw = str(condition.get("op") or ">=").strip()
+            op_disp = "≥" if op_raw in (">=", "≥") else ">"
+            min_level = condition.get("min_level")
+            if min_level is not None:
+                parts.append(f"{note_name}{op_disp}Lv.{int(min_level)}")
+                continue
         name = str(condition.get("name") or "").strip()
         limit = str(condition.get("limit") or "").strip()
         text = f"{name}{limit}"
         if text:
             parts.append(text)
     return "、".join(parts)
+
+
+def _condition_gate(extra: Dict[str, Any]) -> str:
+    """协奏档位的完整音符门槛：`技巧之音≥Lv.10、地之音≥Lv.10`。"""
+    conditions = extra.get("conditions")
+    if not isinstance(conditions, list):
+        return ""
+    return format_sigil_conditions(conditions)
 
 
 # 展示层用的同一份门槛文本（自然语言链复用，不另写一份拼法）
@@ -1172,6 +1917,1130 @@ def _axis_available_levels(
     return sorted(out)
 
 
+_SIGIL_EFFECT_FIELDS: Tuple[str, ...] = (
+    what_sigil_contract.FIELD_MAIN_EFFECT,
+    what_sigil_contract.FIELD_SECONDARY_EFFECT,
+    what_sigil_contract.FIELD_SUB_EFFECT,
+)
+_SIGIL_FIELD_LABELS: Dict[str, str] = {
+    what_sigil_contract.FIELD_MAIN_EFFECT: "主位效果",
+    what_sigil_contract.FIELD_SECONDARY_EFFECT: "协奏效果",
+    what_sigil_contract.FIELD_SUB_EFFECT: "辅位效果",
+    "stat.attack": "攻击",
+    "stat.hp": "生命",
+    "stat.defense": "防御",
+    "stat.crit_rate": "暴击率",
+    "stat.crit_dmg": "暴击伤害",
+    "stat.toughness": "韧性",
+    "stat.normal_damage": "普攻伤害",
+    "stat.skill_damage": "技能伤害",
+    "stat.ult_damage": "绝招伤害",
+}
+
+
+@dataclass(slots=True)
+class SigilLookupItem:
+    """C2 秘纹查档单个子项：各轴分档结果与协奏条件诊断。"""
+
+    field_key: str
+    axis: str
+    effect_key: Optional[str] = None
+    effect_name: Optional[str] = None
+    level: Optional[int] = None
+    text: Optional[str] = None
+    content_id: Optional[int] = None
+    source_path: Optional[str] = None
+    source_url: Optional[str] = None
+    available_levels: Tuple[int, ...] = ()
+    missing_notes: Tuple[str, ...] = ()
+    conditions: Tuple[Dict[str, Any], ...] = ()
+    status: str = "ok"                 # "ok" | "not_found"
+    diagnosis: Optional[str] = None    # overview/active/confirmed_lower_bound/unknown/inactive/conflict | level_not_in_page/field_absent_at_level/no_data
+    reason: str = ""
+    confirmed_level: Optional[int] = None
+    next_level: Optional[int] = None
+    next_conditions: Tuple[Dict[str, Any], ...] = ()
+    conflicts: Tuple[str, ...] = ()
+    unmet_conditions: Tuple[Dict[str, Any], ...] = ()
+    ordinal: int = 0
+    qualifier: str = ""
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class SigilLookup:
+    """C2 统一秘纹查档结果（精确链、自然链、二跳共用）。"""
+
+    entity_id: int
+    entity_name: str
+    entity_kind: str
+    content_id: Optional[int]
+    source_url: Optional[str]
+    status: str                        # "ok" | "not_found"
+    items: Tuple[SigilLookupItem, ...] = ()
+    notes: Tuple[str, ...] = ()
+    reason: str = ""
+
+
+@dataclass(slots=True)
+class _SigilEffectGroup:
+    effect_key: str
+    effect_name: Optional[str]
+    min_ordinal: int
+    rows_by_level: Dict[int, sqlite3.Row] = field(default_factory=dict)
+    unleveled_rows: List[sqlite3.Row] = field(default_factory=list)
+
+
+def _extract_structured_conditions(extra: Dict[str, Any]) -> Tuple[Dict[str, Any], ...]:
+    """严格读取 `extra["conditions"]` 结构化门槛，禁止从展示文本重新解析。"""
+    raw_conds = extra.get("conditions")
+    if not isinstance(raw_conds, list):
+        return ()
+    out: List[Dict[str, Any]] = []
+    for cond in raw_conds:
+        if not isinstance(cond, dict):
+            continue
+        note_name = str(cond.get("note_name") or "").strip()
+        op = str(cond.get("op") or "").strip()
+        min_level = cond.get("min_level")
+        if (
+            not note_name
+            or op not in what_sigil_contract.CONDITION_OPS
+            or isinstance(min_level, bool)
+            or not isinstance(min_level, int)
+        ):
+            continue
+        item: Dict[str, Any] = {
+            "note_name": note_name,
+            "op": op,
+            "min_level": int(min_level),
+        }
+        if cond.get("source_pointer") is not None:
+            item["source_pointer"] = str(cond["source_pointer"])
+        out.append(item)
+    return tuple(out)
+
+
+def _eval_tier_conditions(
+    conditions: Tuple[Dict[str, Any], ...],
+    note_input: NoteInput,
+) -> Tuple[str, Tuple[str, ...], Tuple[Dict[str, Any], ...], Tuple[str, ...]]:
+    """对单档协奏门槛求值，返回 `(state, missing_notes, unmet_conditions, conflicts)`。
+
+    state in ("met", "unmet", "unknown", "conflict"):
+    - 任一门槛音符在 `note_input.conflicts` 中 -> conflict
+    - 任一门槛已知不满足（严格区分 `>` 与 `>=`） -> unmet（未知门槛不得当 0）
+    - 全部门槛已知且满足 -> met
+    - 否则至少缺一个音符 -> unknown
+    """
+    if not conditions:
+        return "unknown", (), (), ()
+    conflict_notes: List[str] = []
+    missing_notes: List[str] = []
+    unmet_conds: List[Dict[str, Any]] = []
+
+    for cond in conditions:
+        note_name = cond["note_name"]
+        if note_name in note_input.conflicts:
+            if note_name not in conflict_notes:
+                conflict_notes.append(note_name)
+            continue
+        if note_name not in note_input.levels:
+            if note_name not in missing_notes:
+                missing_notes.append(note_name)
+            continue
+        actual = note_input.levels[note_name]
+        threshold = cond["min_level"]
+        satisfied = actual > threshold if cond["op"] == ">" else actual >= threshold
+        if not satisfied:
+            unmet_conds.append(cond)
+
+    if conflict_notes:
+        return "conflict", tuple(missing_notes), tuple(unmet_conds), tuple(conflict_notes)
+    if unmet_conds:
+        return "unmet", tuple(missing_notes), tuple(unmet_conds), ()
+    if missing_notes:
+        return "unknown", tuple(missing_notes), (), ()
+    return "met", (), (), ()
+
+
+def _sigil_gamekee_fact_rows(
+    conn: sqlite3.Connection, entity_id: int, field_key: str
+) -> List[sqlite3.Row]:
+    if schema_version(conn) >= 3:
+        rows = conn.execute(
+            "SELECT fact.source," + _FACT_COLUMNS + _FACT_JOIN
+            + " WHERE fact.entity_id=? AND fact.field_key=? AND fact.source=? AND article.source=?"
+            " ORDER BY fact.ordinal, fact.fact_id",
+            (int(entity_id), field_key, SOURCE_GAMEKEE, SOURCE_GAMEKEE),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"SELECT '{SOURCE_GAMEKEE}' AS source," + _FACT_COLUMNS + _FACT_JOIN
+            + " WHERE fact.entity_id=? AND fact.field_key=?"
+            " ORDER BY fact.ordinal, fact.rowid",
+            (int(entity_id), field_key),
+        ).fetchall()
+    return [row for row in rows if not is_wiki_content_id(int(row["content_id"]))]
+
+
+def _sigil_gamekee_panel_levels(conn: sqlite3.Connection, entity_id: int) -> List[int]:
+    if schema_version(conn) >= 3:
+        rows = conn.execute(
+            "SELECT DISTINCT fact.field_key, fact.qualifier, fact.content_id"
+            " FROM fact JOIN article ON article.content_id=fact.content_id"
+            " WHERE fact.entity_id=? AND fact.qualifier LIKE '%level:%'"
+            " AND fact.source=? AND article.source=?",
+            (int(entity_id), SOURCE_GAMEKEE, SOURCE_GAMEKEE),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT field_key, qualifier, content_id FROM fact"
+            " WHERE entity_id=? AND qualifier LIKE '%level:%'",
+            (int(entity_id),),
+        ).fetchall()
+    out: List[int] = []
+    for row in rows:
+        if is_wiki_content_id(int(row["content_id"])):
+            continue
+        if axis_for_field(row["field_key"]) != AXIS_PANEL:
+            continue
+        lv = qualifier_level(row["qualifier"])
+        if lv is not None and lv not in out:
+            out.append(lv)
+    return sorted(out)
+
+
+def match_sigil_effect_names(
+    conn: sqlite3.Connection,
+    entity_id: int,
+    stripped_query: str,
+    *,
+    entity_name: str = "",
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """从剥离音符后的问句中识别被点名的秘纹效果条目名及所属字段。
+
+    避免把秘纹自身名称（同时作为主位第一条技能名）误判成过滤词。
+    """
+    if not stripped_query:
+        return (), ()
+    q_norm = norm_key(stripped_query)
+    if not q_norm:
+        return (), ()
+
+    alias_norms: Set[str] = set()
+    if entity_name:
+        alias_norms.add(norm_key(entity_name))
+    for row in conn.execute("SELECT alias_norm FROM alias WHERE entity_id=?", (int(entity_id),)):
+        if row["alias_norm"]:
+            alias_norms.add(str(row["alias_norm"]))
+
+    placeholders = ",".join("?" for _ in _SIGIL_EFFECT_FIELDS)
+    if schema_version(conn) >= 3:
+        rows = conn.execute(
+            f"SELECT DISTINCT field_key, extra_json FROM fact "
+            f"WHERE entity_id=? AND field_key IN ({placeholders}) AND source=?",
+            (int(entity_id), *_SIGIL_EFFECT_FIELDS, SOURCE_GAMEKEE),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"SELECT DISTINCT field_key, extra_json FROM fact "
+            f"WHERE entity_id=? AND field_key IN ({placeholders})",
+            (int(entity_id), *_SIGIL_EFFECT_FIELDS),
+        ).fetchall()
+
+    candidates: List[Tuple[str, str, str]] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+    for row in rows:
+        extra = _row_extra(row)
+        eff_name = str(extra.get("effect_name") or extra.get("name") or "").strip()
+        if not eff_name:
+            continue
+        enorm = norm_key(eff_name)
+        if not enorm or enorm in alias_norms:
+            continue
+        pair = (str(row["field_key"]), eff_name)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            candidates.append((str(row["field_key"]), eff_name, enorm))
+
+    candidates.sort(key=lambda item: len(item[2]), reverse=True)
+    matched_names: List[str] = []
+    matched_fields: List[str] = []
+    for fk, eff_name, enorm in candidates:
+        if enorm in q_norm:
+            if eff_name not in matched_names:
+                matched_names.append(eff_name)
+            if fk not in matched_fields:
+                matched_fields.append(fk)
+    return tuple(matched_names), tuple(matched_fields)
+
+
+def _group_sigil_effect_rows(rows: Sequence[sqlite3.Row]) -> List[_SigilEffectGroup]:
+    groups: Dict[str, _SigilEffectGroup] = {}
+    order: List[str] = []
+    for row in rows:
+        extra = _row_extra(row)
+        qual = str(row["qualifier"] or "")
+        effect_key: str
+        level: Optional[int]
+        try:
+            effect_key, level = what_sigil_contract.parse_sigil_qualifier(qual)
+        except ValueError:
+            level = qualifier_level(qual)
+            if level is None and isinstance(extra.get("level"), int):
+                level = int(extra["level"])
+            effect_key = str(
+                extra.get("effect_key")
+                or qualifier_group(qual)
+                or f"__ord_{row['ordinal']}"
+            )
+        eff_name = str(extra.get("effect_name") or extra.get("name") or "").strip() or None
+        grp = groups.get(effect_key)
+        if grp is None:
+            grp = _SigilEffectGroup(
+                effect_key=effect_key,
+                effect_name=eff_name,
+                min_ordinal=int(row["ordinal"]),
+            )
+            groups[effect_key] = grp
+            order.append(effect_key)
+        else:
+            if eff_name and not grp.effect_name:
+                grp.effect_name = eff_name
+            if int(row["ordinal"]) < grp.min_ordinal:
+                grp.min_ordinal = int(row["ordinal"])
+        if level is not None:
+            grp.rows_by_level[level] = row
+        else:
+            grp.unleveled_rows.append(row)
+    return [groups[k] for k in sorted(order, key=lambda key: (groups[key].min_ordinal, order.index(key)))]
+
+
+def _sigil_row_url(conn: sqlite3.Connection, row: sqlite3.Row, fallback_url: Optional[str]) -> Optional[str]:
+    cid = int(row["content_id"])
+    url = str(row["source_url"] or "").strip()
+    if url:
+        return url
+    resolved = primary_source_url(conn, cid)
+    return resolved or fallback_url
+
+
+def lookup_sigil(
+    conn: sqlite3.Connection,
+    *,
+    entity_id: int,
+    fields: Sequence[str] = (),
+    levels_by_axis: Optional[Mapping[str, Sequence[int]]] = None,
+    max_axes: Sequence[str] = (),
+    effect_names: Sequence[str] = (),
+    notes: Optional[NoteInput] = None,
+) -> SigilLookup:
+    """C2 统一秘纹分轴查档：只读 GameKee 秘纹事实与结构化协奏门槛。"""
+    ent_row = conn.execute(
+        "SELECT entity_id, kind, canonical_name, content_id FROM entity WHERE entity_id=?",
+        (int(entity_id),),
+    ).fetchone()
+    if ent_row is None:
+        return SigilLookup(
+            entity_id=int(entity_id),
+            entity_name="",
+            entity_kind="",
+            content_id=None,
+            source_url=None,
+            status="not_found",
+            reason="entity_not_found",
+        )
+
+    entity_name = str(ent_row["canonical_name"] or "")
+    entity_kind = str(ent_row["kind"] or "")
+    entity_cid = int(ent_row["content_id"]) if ent_row["content_id"] is not None else None
+    entity_url = primary_source_url(conn, entity_cid) if entity_cid is not None else None
+
+    if entity_kind != "sigil":
+        return SigilLookup(
+            entity_id=int(entity_id),
+            entity_name=entity_name,
+            entity_kind=entity_kind,
+            content_id=entity_cid,
+            source_url=entity_url,
+            status="not_found",
+            reason=f"「{entity_name}」属于{entity_kind}，不是秘纹",
+        )
+
+    if entity_cid is not None:
+        if is_wiki_content_id(entity_cid):
+            return SigilLookup(
+                entity_id=int(entity_id),
+                entity_name=entity_name,
+                entity_kind=entity_kind,
+                content_id=entity_cid,
+                source_url=None,
+                status="not_found",
+                reason="non_gamekee_source",
+            )
+        if schema_version(conn) >= 3:
+            art_row = conn.execute(
+                "SELECT source, source_url FROM article WHERE content_id=?",
+                (entity_cid,),
+            ).fetchone()
+            if art_row is not None and art_row["source"] != SOURCE_GAMEKEE:
+                return SigilLookup(
+                    entity_id=int(entity_id),
+                    entity_name=entity_name,
+                    entity_kind=entity_kind,
+                    content_id=entity_cid,
+                    source_url=None,
+                    status="not_found",
+                    reason="non_gamekee_source",
+                )
+            if art_row is not None and art_row["source_url"]:
+                entity_url = str(art_row["source_url"])
+
+    note_input = notes if notes is not None else NoteInput()
+
+    norm_fields: List[str] = []
+    for raw_field in fields:
+        fk = resolve_field(raw_field) or str(raw_field).strip()
+        if fk and fk not in norm_fields:
+            norm_fields.append(fk)
+    if not norm_fields:
+        norm_fields = list(_SIGIL_EFFECT_FIELDS)
+
+    axis_levels: Dict[str, List[int]] = {}
+    if levels_by_axis:
+        for raw_key, raw_vals in levels_by_axis.items():
+            ax = axis_for_field(raw_key) if raw_key not in (
+                AXIS_PANEL,
+                AXIS_MAIN_EFFECT,
+                AXIS_SECONDARY_EFFECT,
+                AXIS_SUB_EFFECT,
+            ) else raw_key
+            bucket = axis_levels.setdefault(ax, [])
+            for val in raw_vals:
+                iv = int(val)
+                if iv not in bucket:
+                    bucket.append(iv)
+
+    max_axis_set: Set[str] = set()
+    for raw_ax in max_axes:
+        ax = axis_for_field(raw_ax) if raw_ax not in (
+            AXIS_PANEL,
+            AXIS_MAIN_EFFECT,
+            AXIS_SECONDARY_EFFECT,
+            AXIS_SUB_EFFECT,
+        ) else raw_ax
+        if ax != AXIS_NONE:
+            max_axis_set.add(ax)
+
+    wanted_effects = [str(n).strip() for n in effect_names if str(n).strip()]
+    wanted_effect_norms = [norm_key(n) for n in wanted_effects]
+
+    items: List[SigilLookupItem] = []
+    agg_notes: List[str] = []
+    if note_input.conflicts:
+        agg_notes.append(f"音符输入存在矛盾（{'、'.join(sorted(note_input.conflicts))} 重复且等级不一致）")
+
+    requested_effect_fields = [fk for fk in norm_fields if fk in _SIGIL_EFFECT_FIELDS]
+    effect_groups_by_field: Dict[str, List[_SigilEffectGroup]] = {
+        fk: _group_sigil_effect_rows(_sigil_gamekee_fact_rows(conn, int(entity_id), fk))
+        for fk in requested_effect_fields
+    }
+
+    # 若点名效果名，按效果名过滤各轴条目；跨效果轴仅对命中的条目作答
+    filtered_groups_by_field: Dict[str, List[_SigilEffectGroup]] = {}
+    if wanted_effect_norms:
+        for fk, grp_list in effect_groups_by_field.items():
+            exact_hits = [
+                g
+                for g in grp_list
+                if (g.effect_name and norm_key(g.effect_name) in wanted_effect_norms)
+                or norm_key(g.effect_key) in wanted_effect_norms
+            ]
+            if exact_hits:
+                filtered_groups_by_field[fk] = exact_hits
+            else:
+                sub_hits = [
+                    g
+                    for g in grp_list
+                    if g.effect_name and any(wn in norm_key(g.effect_name) for wn in wanted_effect_norms)
+                ]
+                filtered_groups_by_field[fk] = sub_hits
+    else:
+        filtered_groups_by_field = effect_groups_by_field
+
+    panel_avail_cache: Optional[List[int]] = None
+
+    for fk in norm_fields:
+        axis = axis_for_field(fk)
+        flabel = _SIGIL_FIELD_LABELS.get(fk, fk)
+
+        if fk in _SIGIL_EFFECT_FIELDS:
+            raw_groups = effect_groups_by_field[fk]
+            groups = filtered_groups_by_field[fk]
+            if not raw_groups:
+                if not wanted_effect_norms:
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=axis,
+                            content_id=entity_cid,
+                            source_url=entity_url,
+                            available_levels=(),
+                            status="not_found",
+                            diagnosis="no_data",
+                            reason=f"{entity_name} 暂未收录{flabel}信息",
+                        )
+                    )
+                continue
+            if not groups:
+                # 若在其他请求的效果字段上已命中了该效果名，这里不误报 missing
+                continue
+
+            explicit = axis_levels.get(axis, [])
+            want_max = (axis in max_axis_set) and not explicit
+
+            for grp in groups:
+                avail = sorted(grp.rows_by_level.keys())
+                avail_tuple = tuple(avail)
+
+                if not avail:
+                    if explicit:
+                        for req_lv in explicit:
+                            items.append(
+                                SigilLookupItem(
+                                    field_key=fk,
+                                    axis=axis,
+                                    effect_key=grp.effect_key,
+                                    effect_name=grp.effect_name,
+                                    level=req_lv,
+                                    content_id=entity_cid,
+                                    source_url=entity_url,
+                                    available_levels=(),
+                                    status="not_found",
+                                    diagnosis="level_not_in_page",
+                                    reason=(
+                                        f"{entity_name} 的「{grp.effect_name or flabel}」没有分档数据，"
+                                        f"无法提供 Lv.{req_lv}（不以无档描述冒充显式档）"
+                                    ),
+                                )
+                            )
+                    elif want_max:
+                        items.append(
+                            SigilLookupItem(
+                                field_key=fk,
+                                axis=axis,
+                                effect_key=grp.effect_key,
+                                effect_name=grp.effect_name,
+                                content_id=entity_cid,
+                                source_url=entity_url,
+                                available_levels=(),
+                                status="not_found",
+                                diagnosis="no_data",
+                                reason=f"{entity_name} 的「{grp.effect_name or flabel}」没有分档数据，无法取最高档",
+                            )
+                        )
+                    elif grp.unleveled_rows:
+                        row0 = grp.unleveled_rows[0]
+                        extra0 = _row_extra(row0)
+                        conds0 = _extract_structured_conditions(extra0)
+                        items.append(
+                            SigilLookupItem(
+                                field_key=fk,
+                                axis=axis,
+                                effect_key=grp.effect_key,
+                                effect_name=grp.effect_name,
+                                level=None,
+                                text=row0["value_text"],
+                                content_id=int(row0["content_id"]),
+                                source_path=row0["source_path"],
+                                source_url=_sigil_row_url(conn, row0, entity_url),
+                                available_levels=(),
+                                conditions=conds0,
+                                status="ok",
+                                diagnosis="overview",
+                                ordinal=int(row0["ordinal"]),
+                                qualifier=str(row0["qualifier"] or ""),
+                                extra=extra0,
+                            )
+                        )
+                    continue
+
+                if axis in (AXIS_MAIN_EFFECT, AXIS_SUB_EFFECT):
+                    if explicit:
+                        target_levels = explicit
+                    elif want_max:
+                        target_levels = [avail[-1]]
+                    else:
+                        default_lv = DEFAULT_LEVELS[axis]
+                        target_levels = [int(default_lv)] if default_lv is not None else [avail[0]]
+
+                    for target_lv in target_levels:
+                        if target_lv not in grp.rows_by_level:
+                            items.append(
+                                SigilLookupItem(
+                                    field_key=fk,
+                                    axis=axis,
+                                    effect_key=grp.effect_key,
+                                    effect_name=grp.effect_name,
+                                    level=target_lv,
+                                    content_id=entity_cid,
+                                    source_url=entity_url,
+                                    available_levels=avail_tuple,
+                                    status="not_found",
+                                    diagnosis="level_not_in_page",
+                                    reason=(
+                                        f"该等级不在本页等级表内：请求的 Lv.{target_lv} 没有该档，"
+                                        f"不换邻档；可查档位：{levels_text(avail)}"
+                                    ),
+                                )
+                            )
+                            continue
+                        row = grp.rows_by_level[target_lv]
+                        extra = _row_extra(row)
+                        items.append(
+                            SigilLookupItem(
+                                field_key=fk,
+                                axis=axis,
+                                effect_key=grp.effect_key,
+                                effect_name=grp.effect_name,
+                                level=target_lv,
+                                text=row["value_text"],
+                                content_id=int(row["content_id"]),
+                                source_path=row["source_path"],
+                                source_url=_sigil_row_url(conn, row, entity_url),
+                                available_levels=avail_tuple,
+                                conditions=(),
+                                status="ok",
+                                diagnosis="ok",
+                                ordinal=int(row["ordinal"]),
+                                qualifier=str(row["qualifier"] or ""),
+                                extra=extra,
+                            )
+                        )
+                    continue
+
+                # axis == AXIS_SECONDARY_EFFECT（协奏）
+                if explicit or want_max:
+                    target_levels = explicit if explicit else [avail[-1]]
+                    for target_lv in target_levels:
+                        if target_lv not in grp.rows_by_level:
+                            items.append(
+                                SigilLookupItem(
+                                    field_key=fk,
+                                    axis=axis,
+                                    effect_key=grp.effect_key,
+                                    effect_name=grp.effect_name,
+                                    level=target_lv,
+                                    content_id=entity_cid,
+                                    source_url=entity_url,
+                                    available_levels=avail_tuple,
+                                    status="not_found",
+                                    diagnosis="level_not_in_page",
+                                    reason=(
+                                        f"该等级不在本页等级表内：请求的 Lv.{target_lv} 没有该档，"
+                                        f"不换邻档；可查档位：{levels_text(avail)}"
+                                    ),
+                                )
+                            )
+                            continue
+                        row = grp.rows_by_level[target_lv]
+                        extra = _row_extra(row)
+                        conds = _extract_structured_conditions(extra)
+                        row_url = _sigil_row_url(conn, row, entity_url)
+                        if not note_input.levels and not note_input.conflicts:
+                            diag = "overview"
+                            missing_n: Tuple[str, ...] = ()
+                            unmet_c: Tuple[Dict[str, Any], ...] = ()
+                            conflicts_n: Tuple[str, ...] = ()
+                            diag_reason = "未提供音符等级，仅展示该档效果与门槛（未作激活判定）"
+                        else:
+                            state, missing_n, unmet_c, conflicts_n = _eval_tier_conditions(conds, note_input)
+                            if state == "conflict":
+                                diag = "conflict"
+                                diag_reason = (
+                                    f"音符输入存在矛盾（{'、'.join(conflicts_n)} 重复且等级不一致），"
+                                    "无法判定该档是否激活"
+                                )
+                            elif state == "met":
+                                diag = "active"
+                                diag_reason = f"所报音符已满足 Lv.{target_lv} 全部激活条件"
+                            elif state == "unmet":
+                                diag = "inactive"
+                                diag_reason = (
+                                    f"所报音符未满足 Lv.{target_lv} 门槛（未达标：{format_sigil_conditions(unmet_c)}）"
+                                )
+                            else:
+                                diag = "unknown"
+                                diag_reason = (
+                                    f"缺少音符 {'、'.join(missing_n)}，无法判定 Lv.{target_lv} 是否可激活"
+                                )
+                        items.append(
+                            SigilLookupItem(
+                                field_key=fk,
+                                axis=axis,
+                                effect_key=grp.effect_key,
+                                effect_name=grp.effect_name,
+                                level=target_lv,
+                                text=row["value_text"],
+                                content_id=int(row["content_id"]),
+                                source_path=row["source_path"],
+                                source_url=row_url,
+                                available_levels=avail_tuple,
+                                missing_notes=missing_n,
+                                conditions=conds,
+                                status="ok",
+                                diagnosis=diag,
+                                reason=diag_reason,
+                                conflicts=conflicts_n,
+                                unmet_conditions=unmet_c,
+                                ordinal=int(row["ordinal"]),
+                                qualifier=str(row["qualifier"] or ""),
+                                extra=extra,
+                            )
+                        )
+                    continue
+
+                # 无显式档位也无满叠：若无音符则概览 Lv.1；若有音符则按结构化条件逐档求值
+                lv1 = avail[0]
+                row_lv1 = grp.rows_by_level[lv1]
+                extra_lv1 = _row_extra(row_lv1)
+                conds_lv1 = _extract_structured_conditions(extra_lv1)
+                url_lv1 = _sigil_row_url(conn, row_lv1, entity_url)
+
+                all_group_notes: Set[str] = set()
+                tier_evals: Dict[
+                    int,
+                    Tuple[
+                        str,
+                        Tuple[Dict[str, Any], ...],
+                        Tuple[str, ...],
+                        Tuple[Dict[str, Any], ...],
+                        Tuple[str, ...],
+                    ],
+                ] = {}
+                for lv in avail:
+                    lv_row = grp.rows_by_level[lv]
+                    lv_conds = _extract_structured_conditions(_row_extra(lv_row))
+                    for c in lv_conds:
+                        all_group_notes.add(c["note_name"])
+                    st, miss, unmet, conf = _eval_tier_conditions(lv_conds, note_input)
+                    tier_evals[lv] = (st, lv_conds, miss, unmet, conf)
+
+                relevant_conflicts = tuple(sorted(all_group_notes & note_input.conflicts))
+                if relevant_conflicts:
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=axis,
+                            effect_key=grp.effect_key,
+                            effect_name=grp.effect_name,
+                            level=None,
+                            text=None,
+                            content_id=int(row_lv1["content_id"]),
+                            source_path=row_lv1["source_path"],
+                            source_url=url_lv1,
+                            available_levels=avail_tuple,
+                            conditions=conds_lv1,
+                            status="not_found",
+                            diagnosis="conflict",
+                            reason=(
+                                f"「{grp.effect_name or flabel}」音符输入存在矛盾"
+                                f"（{'、'.join(relevant_conflicts)} 重复且等级不一致），请确认后再查"
+                            ),
+                            conflicts=relevant_conflicts,
+                            ordinal=int(row_lv1["ordinal"]),
+                            extra=extra_lv1,
+                        )
+                    )
+                    continue
+
+                if not note_input.levels:
+                    default_lv = int(DEFAULT_LEVELS[AXIS_SECONDARY_EFFECT] or lv1)
+                    if default_lv not in grp.rows_by_level:
+                        items.append(
+                            SigilLookupItem(
+                                field_key=fk,
+                                axis=axis,
+                                effect_key=grp.effect_key,
+                                effect_name=grp.effect_name,
+                                level=default_lv,
+                                content_id=entity_cid,
+                                source_url=entity_url,
+                                available_levels=avail_tuple,
+                                status="not_found",
+                                diagnosis="level_not_in_page",
+                                reason=(
+                                    f"该条没有 Lv.{default_lv} 档；可查档位：{levels_text(avail)}"
+                                ),
+                            )
+                        )
+                        continue
+                    row_def = grp.rows_by_level[default_lv]
+                    extra_def = _row_extra(row_def)
+                    conds_def = _extract_structured_conditions(extra_def)
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=axis,
+                            effect_key=grp.effect_key,
+                            effect_name=grp.effect_name,
+                            level=default_lv,
+                            text=row_def["value_text"],
+                            content_id=int(row_def["content_id"]),
+                            source_path=row_def["source_path"],
+                            source_url=_sigil_row_url(conn, row_def, entity_url),
+                            available_levels=avail_tuple,
+                            conditions=conds_def,
+                            status="ok",
+                            diagnosis="overview",
+                            reason="未提供音符等级，仅展示 Lv.1 效果与完整门槛（未作激活判定）",
+                            ordinal=int(row_def["ordinal"]),
+                            qualifier=str(row_def["qualifier"] or ""),
+                            extra=extra_def,
+                        )
+                    )
+                    continue
+
+                met_levels = [lv for lv in avail if tier_evals[lv][0] == "met"]
+                unknown_levels = [lv for lv in avail if tier_evals[lv][0] == "unknown"]
+
+                if met_levels:
+                    best_met = max(met_levels)
+                    higher_unknown = [lv for lv in unknown_levels if lv > best_met]
+                    row_best = grp.rows_by_level[best_met]
+                    extra_best = _row_extra(row_best)
+                    conds_best = tier_evals[best_met][1]
+                    url_best = _sigil_row_url(conn, row_best, entity_url)
+                    if higher_unknown:
+                        next_lv = min(higher_unknown)
+                        missing_higher = tuple(
+                            sorted({n for lv in higher_unknown for n in tier_evals[lv][2]})
+                        )
+                        next_conds = tier_evals[next_lv][1]
+                        items.append(
+                            SigilLookupItem(
+                                field_key=fk,
+                                axis=axis,
+                                effect_key=grp.effect_key,
+                                effect_name=grp.effect_name,
+                                level=best_met,
+                                text=row_best["value_text"],
+                                content_id=int(row_best["content_id"]),
+                                source_path=row_best["source_path"],
+                                source_url=url_best,
+                                available_levels=avail_tuple,
+                                missing_notes=missing_higher,
+                                conditions=conds_best,
+                                status="ok",
+                                diagnosis="confirmed_lower_bound",
+                                reason=(
+                                    f"「{grp.effect_name or flabel}」已确认至少可开 Lv.{best_met}；"
+                                    f"因缺少音符 {'、'.join(missing_higher)}，"
+                                    f"暂无法判定更高档 Lv.{next_lv} 是否可激活"
+                                ),
+                                confirmed_level=best_met,
+                                next_level=next_lv,
+                                next_conditions=next_conds,
+                                ordinal=int(row_best["ordinal"]),
+                                qualifier=str(row_best["qualifier"] or ""),
+                                extra=extra_best,
+                            )
+                        )
+                    else:
+                        items.append(
+                            SigilLookupItem(
+                                field_key=fk,
+                                axis=axis,
+                                effect_key=grp.effect_key,
+                                effect_name=grp.effect_name,
+                                level=best_met,
+                                text=row_best["value_text"],
+                                content_id=int(row_best["content_id"]),
+                                source_path=row_best["source_path"],
+                                source_url=url_best,
+                                available_levels=avail_tuple,
+                                conditions=conds_best,
+                                status="ok",
+                                diagnosis="active",
+                                reason=f"所报音符满足最高档 Lv.{best_met}",
+                                ordinal=int(row_best["ordinal"]),
+                                qualifier=str(row_best["qualifier"] or ""),
+                                extra=extra_best,
+                            )
+                        )
+                    continue
+
+                if unknown_levels:
+                    missing_any = tuple(
+                        sorted({n for lv in unknown_levels for n in tier_evals[lv][2]})
+                    )
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=axis,
+                            effect_key=grp.effect_key,
+                            effect_name=grp.effect_name,
+                            level=None,
+                            text=None,
+                            content_id=int(row_lv1["content_id"]),
+                            source_path=row_lv1["source_path"],
+                            source_url=url_lv1,
+                            available_levels=avail_tuple,
+                            missing_notes=missing_any,
+                            conditions=conds_lv1,
+                            status="not_found",
+                            diagnosis="unknown",
+                            reason=(
+                                f"「{grp.effect_name or flabel}」激活状态未知：缺少音符 "
+                                f"{'、'.join(missing_any)}，无法判定能否开启 Lv.{lv1}"
+                                f"（Lv.{lv1} 门槛：{format_sigil_conditions(conds_lv1)}）"
+                            ),
+                            ordinal=int(row_lv1["ordinal"]),
+                            extra=extra_lv1,
+                        )
+                    )
+                else:
+                    unmet_lv1 = tier_evals[lv1][3]
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=axis,
+                            effect_key=grp.effect_key,
+                            effect_name=grp.effect_name,
+                            level=None,
+                            text=None,
+                            content_id=int(row_lv1["content_id"]),
+                            source_path=row_lv1["source_path"],
+                            source_url=url_lv1,
+                            available_levels=avail_tuple,
+                            conditions=conds_lv1,
+                            status="not_found",
+                            diagnosis="inactive",
+                            reason=(
+                                f"「{grp.effect_name or flabel}」未激活：所报音符不满足 Lv.{lv1} 门槛"
+                                f"（未达标：{format_sigil_conditions(unmet_lv1)}；"
+                                f"Lv.{lv1} 完整门槛：{format_sigil_conditions(conds_lv1)}）"
+                            ),
+                            unmet_conditions=unmet_lv1,
+                            ordinal=int(row_lv1["ordinal"]),
+                            extra=extra_lv1,
+                        )
+                    )
+            continue
+
+        # 面板轴 stat.*
+        if axis == AXIS_PANEL:
+            if panel_avail_cache is None:
+                panel_avail_cache = _sigil_gamekee_panel_levels(conn, int(entity_id))
+            panel_rows = _sigil_gamekee_fact_rows(conn, int(entity_id), fk)
+            if not panel_avail_cache and not panel_rows:
+                items.append(
+                    SigilLookupItem(
+                        field_key=fk,
+                        axis=AXIS_PANEL,
+                        effect_name=flabel,
+                        level=None,
+                        content_id=entity_cid,
+                        source_url=entity_url,
+                        available_levels=(),
+                        status="not_found",
+                        diagnosis="no_data",
+                        reason=f"{entity_name} 暂未收录面板（{flabel}）信息",
+                    )
+                )
+                continue
+
+            avail_set = sorted(
+                {
+                    lv
+                    for lv in (
+                        *panel_avail_cache,
+                        *(
+                            lv
+                            for r in panel_rows
+                            for lv in (qualifier_level(r["qualifier"]),)
+                            if lv is not None
+                        ),
+                    )
+                }
+            )
+            avail_tuple = tuple(avail_set)
+            explicit = axis_levels.get(AXIS_PANEL, [])
+            want_max = (AXIS_PANEL in max_axis_set) and not explicit
+
+            if not avail_set:
+                if explicit or want_max:
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=AXIS_PANEL,
+                            effect_name=flabel,
+                            level=explicit[0] if explicit else None,
+                            content_id=entity_cid,
+                            source_url=entity_url,
+                            available_levels=(),
+                            status="not_found",
+                            diagnosis="no_data",
+                            reason=f"{entity_name} 暂未收录分档面板（{flabel}）信息",
+                        )
+                    )
+                continue
+
+            if explicit:
+                target_levels = explicit
+            elif want_max:
+                target_levels = [avail_set[-1]]
+            else:
+                target_levels = [int(DEFAULT_LEVELS[AXIS_PANEL] or 90)]
+
+            rows_by_lv: Dict[int, List[sqlite3.Row]] = {}
+            for r in panel_rows:
+                rlv = qualifier_level(r["qualifier"])
+                if rlv is not None:
+                    rows_by_lv.setdefault(rlv, []).append(r)
+
+            for target_lv in target_levels:
+                if target_lv not in avail_set:
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=AXIS_PANEL,
+                            effect_name=flabel,
+                            level=target_lv,
+                            content_id=entity_cid,
+                            source_url=entity_url,
+                            available_levels=avail_tuple,
+                            status="not_found",
+                            diagnosis="level_not_in_page",
+                            reason=(
+                                f"该等级不在本页等级表内：请求的 Lv.{target_lv} 没有该档，"
+                                f"不换邻档；可查档位：{levels_text(avail_set)}"
+                            ),
+                        )
+                    )
+                    continue
+                matched_rows = rows_by_lv.get(target_lv, [])
+                if not matched_rows:
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=AXIS_PANEL,
+                            effect_name=flabel,
+                            level=target_lv,
+                            content_id=entity_cid,
+                            source_url=entity_url,
+                            available_levels=avail_tuple,
+                            status="not_found",
+                            diagnosis="field_absent_at_level",
+                            reason=(
+                                f"等级 {target_lv} 在等级表中有效，但该等级没有 {fk} 这一项数据"
+                                "（不是等级无效）"
+                            ),
+                        )
+                    )
+                    continue
+                for r in matched_rows:
+                    extra = _row_extra(r)
+                    lbl = str(extra.get("label") or flabel)
+                    items.append(
+                        SigilLookupItem(
+                            field_key=fk,
+                            axis=AXIS_PANEL,
+                            effect_name=lbl,
+                            level=target_lv,
+                            text=r["value_text"],
+                            content_id=int(r["content_id"]),
+                            source_path=r["source_path"],
+                            source_url=_sigil_row_url(conn, r, entity_url),
+                            available_levels=avail_tuple,
+                            status="ok",
+                            diagnosis="ok",
+                            ordinal=int(r["ordinal"]),
+                            qualifier=str(r["qualifier"] or ""),
+                            extra=extra,
+                        )
+                    )
+            continue
+
+        # 其它非效果/非面板字段若传入 lookup_sigil
+        other_rows = _sigil_gamekee_fact_rows(conn, int(entity_id), fk)
+        if not other_rows:
+            items.append(
+                SigilLookupItem(
+                    field_key=fk,
+                    axis=axis,
+                    content_id=entity_cid,
+                    source_url=entity_url,
+                    status="not_found",
+                    diagnosis="no_data",
+                    reason=f"{entity_name} 暂未收录{flabel}信息",
+                )
+            )
+        else:
+            for r in other_rows:
+                extra = _row_extra(r)
+                items.append(
+                    SigilLookupItem(
+                        field_key=fk,
+                        axis=axis,
+                        level=qualifier_level(r["qualifier"]),
+                        text=r["value_text"],
+                        content_id=int(r["content_id"]),
+                        source_path=r["source_path"],
+                        source_url=_sigil_row_url(conn, r, entity_url),
+                        status="ok",
+                        diagnosis="ok",
+                        ordinal=int(r["ordinal"]),
+                        qualifier=str(r["qualifier"] or ""),
+                        extra=extra,
+                    )
+                )
+
+    if wanted_effect_norms and requested_effect_fields and not any(
+        it.field_key in _SIGIL_EFFECT_FIELDS for it in items
+    ):
+        items.append(
+            SigilLookupItem(
+                field_key=requested_effect_fields[0],
+                axis=axis_for_field(requested_effect_fields[0]),
+                effect_name=wanted_effects[0],
+                content_id=entity_cid,
+                source_url=entity_url,
+                status="not_found",
+                diagnosis="no_data",
+                reason=f"{entity_name} 未收录名为「{'、'.join(wanted_effects)}」的秘纹效果",
+            )
+        )
+
+    overall_status = "ok" if any(it.status == "ok" for it in items) else "not_found"
+    overall_reason = ""
+    if overall_status == "not_found":
+        overall_reason = "；".join(it.reason for it in items if it.reason)
+    return SigilLookup(
+        entity_id=int(entity_id),
+        entity_name=entity_name,
+        entity_kind=entity_kind,
+        content_id=entity_cid,
+        source_url=entity_url,
+        status=overall_status,
+        items=tuple(items),
+        notes=tuple(agg_notes),
+        reason=overall_reason,
+    )
+
+
+def _sigil_item_note(item: SigilLookupItem) -> str:
+    if item.axis == AXIS_SECONDARY_EFFECT:
+        if item.diagnosis == "overview":
+            return "未提供音符，仅展示该档效果与完整门槛（未作激活判定）"
+        if item.diagnosis == "confirmed_lower_bound":
+            return item.reason
+        if item.level is not None and item.diagnosis in ("inactive", "unknown", "conflict"):
+            return item.reason
+    return ""
+
+
 def _collect_facts(
     conn: sqlite3.Connection,
     result: QueryResult,
@@ -1181,14 +3050,195 @@ def _collect_facts(
     *,
     want_max: bool = False,
     note_levels: Optional[Dict[str, int]] = None,
+    note_input: Optional[NoteInput] = None,
+    effect_names: Sequence[str] = (),
 ) -> None:
-    """按字段等级轴取事实：先认字段，再挂等级；缺档不换邻档、不静默降档。"""
-    rows = _fact_rows(conn, hit["entity_id"], field_key)
+    """按字段等级轴取事实：秘纹走统一 `lookup_sigil`，其余先认字段再挂等级。"""
+    if hit.get("kind") != "sigil" and field_key.startswith("sigil."):
+        result.rejected.append(
+            {
+                "reason": "not_a_sigil",
+                "field_key": field_key,
+                "entity_id": hit["entity_id"],
+            }
+        )
+        result.field_notes.append(
+            {
+                "field_key": field_key,
+                "status": "level_note",
+                "note": f"{field_key}：「{hit['canonical_name']}」属于{hit['kind']}，不是秘纹",
+            }
+        )
+        return
+
     axis = axis_for_field(field_key)
+    if hit.get("kind") == "sigil" and (
+        field_key.startswith("sigil.") or field_key.startswith("stat.")
+    ):
+        notes_obj = (
+            note_input
+            if note_input is not None
+            else NoteInput(levels=dict(note_levels or {}), conflicts=frozenset())
+        )
+        levels_map: Dict[str, Sequence[int]] = {}
+        if wanted_levels:
+            levels_map[axis] = list(wanted_levels)
+        max_axes: Tuple[str, ...] = (axis,) if (want_max and not wanted_levels) else ()
+        lookup = lookup_sigil(
+            conn,
+            entity_id=int(hit["entity_id"]),
+            fields=[field_key],
+            levels_by_axis=levels_map,
+            max_axes=max_axes,
+            effect_names=effect_names,
+            notes=notes_obj,
+        )
+        for lv_set in (it.available_levels for it in lookup.items):
+            for lv in lv_set:
+                if lv not in result.available_levels:
+                    result.available_levels.append(lv)
+        result.available_levels.sort()
+
+        for item in lookup.items:
+            if item.status == "ok" and item.content_id is not None:
+                art = _article_row(conn, item.content_id)
+                title = (art["title"] or art["title_alt"]) if art else lookup.entity_name
+                note = _sigil_item_note(item)
+                result.candidates.append(
+                    Candidate(
+                        kind="fact",
+                        content_id=int(item.content_id),
+                        title=title or "",
+                        entity_id=int(hit["entity_id"]),
+                        entity_name=hit["canonical_name"],
+                        entity_kind=hit["kind"],
+                        field_key=item.field_key,
+                        qualifier=item.qualifier,
+                        ordinal=item.ordinal,
+                        value=item.text or "",
+                        source_path=item.source_path or "",
+                        source=SOURCE_GAMEKEE,
+                        source_label=_citation_label(conn, int(item.content_id), SOURCE_GAMEKEE),
+                        source_url=item.source_url or primary_source_url(conn, int(item.content_id)),
+                        level_note=note,
+                        heading=format_sigil_conditions(item.conditions),
+                    )
+                )
+                if item.diagnosis == "confirmed_lower_bound":
+                    result.field_notes.append(
+                        {
+                            "field_key": item.field_key,
+                            "status": "level_note",
+                            "note": f"{item.field_key}：{item.reason}",
+                        }
+                    )
+                elif item.level is not None and item.diagnosis in ("inactive", "unknown", "conflict"):
+                    result.field_notes.append(
+                        {
+                            "field_key": item.field_key,
+                            "status": "level_note",
+                            "note": f"{item.field_key}：{item.reason}",
+                        }
+                    )
+            else:
+                if item.diagnosis == "level_not_in_page":
+                    result.rejected.append(
+                        {
+                            "reason": "level_not_in_page",
+                            "field_key": item.field_key,
+                            "level": item.level,
+                            "available_levels": list(item.available_levels),
+                            "entity_id": hit["entity_id"],
+                        }
+                    )
+                    result.field_notes.append(
+                        {
+                            "field_key": item.field_key,
+                            "status": "level_note",
+                            "note": f"{item.field_key}：{item.reason}",
+                        }
+                    )
+                elif item.diagnosis == "field_absent_at_level" and item.level is not None:
+                    _record_field_absent(
+                        result,
+                        item.field_key,
+                        int(hit["entity_id"]),
+                        item.available_levels,
+                        int(item.level),
+                    )
+                elif item.diagnosis == "conflict":
+                    result.rejected.append(
+                        {
+                            "reason": "note_conflict",
+                            "field_key": item.field_key,
+                            "conflicts": list(item.conflicts),
+                            "entity_id": hit["entity_id"],
+                        }
+                    )
+                    result.field_notes.append(
+                        {
+                            "field_key": item.field_key,
+                            "status": "note_conflict",
+                            "note": f"{item.field_key}：{item.reason}",
+                        }
+                    )
+                elif item.diagnosis == "inactive":
+                    result.rejected.append(
+                        {
+                            "reason": "resonance_inactive",
+                            "field_key": item.field_key,
+                            "effect_name": item.effect_name,
+                            "unmet_conditions": list(item.unmet_conditions),
+                            "entity_id": hit["entity_id"],
+                        }
+                    )
+                    result.field_notes.append(
+                        {
+                            "field_key": item.field_key,
+                            "status": "level_note",
+                            "note": f"{item.field_key}：{item.reason}",
+                        }
+                    )
+                elif item.diagnosis == "unknown":
+                    result.rejected.append(
+                        {
+                            "reason": "resonance_unknown",
+                            "field_key": item.field_key,
+                            "effect_name": item.effect_name,
+                            "missing_notes": list(item.missing_notes),
+                            "entity_id": hit["entity_id"],
+                        }
+                    )
+                    result.field_notes.append(
+                        {
+                            "field_key": item.field_key,
+                            "status": "level_note",
+                            "note": f"{item.field_key}：{item.reason}",
+                        }
+                    )
+                else:
+                    result.rejected.append(
+                        {
+                            "reason": item.diagnosis or "no_data",
+                            "field_key": item.field_key,
+                            "entity_id": hit["entity_id"],
+                        }
+                    )
+                    if item.reason:
+                        result.field_notes.append(
+                            {
+                                "field_key": item.field_key,
+                                "status": "level_note",
+                                "note": f"{item.field_key}：{item.reason}",
+                            }
+                        )
+        return
+
+    rows = _fact_rows(conn, hit["entity_id"], field_key)
     if not rows:
         # 该字段在这条实体上一条都没有：等级轴上别的档位仍要如实列出可查范围，
         # 但绝不改查相邻字段来「凑」一个值。
-        if axis in (AXIS_NONE, AXIS_TALENT, AXIS_SUB_EFFECT):
+        if axis in (AXIS_NONE, AXIS_TALENT):
             return
         axis_levels = _axis_available_levels(conn, hit["entity_id"], axis)
         if not axis_levels:
@@ -1213,7 +3263,7 @@ def _collect_facts(
                 result.available_levels.append(level)
     result.available_levels.sort()
 
-    if axis in (AXIS_NONE, AXIS_TALENT, AXIS_SUB_EFFECT):
+    if axis in (AXIS_NONE, AXIS_TALENT):
         for row in rows:
             result.candidates.append(_fact_candidate(conn, hit, row))
         return
@@ -1435,12 +3485,36 @@ def _join_items(items: Sequence[str], *, use_and: bool) -> str:
 
 
 @dataclass(slots=True)
+class GiftRequest:
+    """礼物复合问句的统一结构化请求（C6）。"""
+
+    traveler_entity_ids: Tuple[int, ...] = ()
+    item_entity_ids: Tuple[int, ...] = ()
+    intents: Tuple[str, ...] = ()               # bond / preference / reverse / list
+    polarity: Optional[str] = None              # "prefer" | "hate" | None
+
+
+@dataclass(slots=True)
+class GiftAnswerPart:
+    """礼物问答的单个独立子项（偏好 / 反查 / 默契点数 / 喜好列表各自独立）。"""
+
+    intent: str                                 # bond / preference / reverse / list
+    status: str                                 # ok / not_found / clarify
+    traveler_entity_ids: Tuple[int, ...] = ()
+    item_entity_ids: Tuple[int, ...] = ()
+    text: str = ""
+    points: Optional[int] = None
+    source_urls: Tuple[str, ...] = ()
+    candidates: Tuple[Candidate, ...] = ()
+
+
+@dataclass(slots=True)
 class GiftAnswer:
-    """礼物问答的统一结果：答复句 + 结构化候选 + 出处。编年由两条链共用。"""
+    """礼物问答的统一结果：答复句 + 结构化候选 + 出处 + 独立子项 `parts`。"""
 
     status: str
     text: str
-    kind: str                                   # list_prefer / list_hate / reverse / yes_no / bond
+    kind: str                                   # list_prefer / list_hate / reverse / yes_no / bond / composite
     travel: str = ""
     polarity: str = ""
     item: str = ""
@@ -1448,6 +3522,7 @@ class GiftAnswer:
     points: Optional[int] = None
     candidates: List[Candidate] = field(default_factory=list)
     source_urls: List[str] = field(default_factory=list)
+    parts: Tuple[GiftAnswerPart, ...] = ()
 
 
 def _gift_field_candidates(
@@ -1465,169 +3540,615 @@ def _gift_field_candidates(
 
 
 def _item_display_name(
-    conn: sqlite3.Connection, item_cid: int, item_hit: Dict[str, Any]
+    conn: sqlite3.Connection, item_cid: Optional[int], item_hit: Mapping[str, Any]
 ) -> str:
     """道具的正式名：优先实体规范名（去掉了「道具详情:」这类页面前缀）。"""
     name = str(item_hit.get("canonical_name") or "").strip()
     if name:
         return name
+    if item_cid is None:
+        return ""
     row = conn.execute("SELECT title FROM article WHERE content_id=?", (int(item_cid),)).fetchone()
     return str(row["title"]) if row else ""
 
 
+def _entity_hit_by_id(conn: sqlite3.Connection, entity_id: int) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT entity_id, kind, canonical_name, content_id FROM entity WHERE entity_id=?",
+        (int(entity_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "entity_id": int(row["entity_id"]),
+        "kind": str(row["kind"]),
+        "canonical_name": str(row["canonical_name"]),
+        "content_id": int(row["content_id"]) if row["content_id"] is not None else None,
+        "origin": "entity_id",
+    }
+
+
 def _traveler_gift_candidates(conn: sqlite3.Connection, item_cid: int, polarity: str) -> List[Candidate]:
-    """按道具和喜恶反查，引用记录关系的旅人详情，不引用只描述道具的页面。"""
+    """按道具游戏 ID（`item_id`）与喜恶反查旅人，严格不按 `content_id` 充当游戏 ID。"""
     if schema_version(conn) < 3:
+        return []
+    item_id = _item_game_id(conn, int(item_cid))
+    if not item_id:
         return []
     rows = conn.execute(
         "SELECT fact.source,e.entity_id,e.canonical_name," + _FACT_COLUMNS + _FACT_JOIN
         + " JOIN gift_relation gr ON fact.content_id=gr.traveler_cid"
         "     AND fact.qualifier='item:' || gr.item_id"
         " JOIN entity e ON e.entity_id=fact.entity_id"
-        " WHERE gr.item_cid=? AND gr.polarity=? AND gr.status='linked' AND fact.field_key=?"
+        " WHERE gr.item_id=? AND gr.polarity=? AND gr.status='linked' AND fact.field_key=?"
         " ORDER BY fact.rowid",
-        (int(item_cid), polarity, f"gift.{polarity}"),
+        (item_id, polarity, f"gift.{polarity}"),
     ).fetchall()
     return [
-        _fact_candidate(conn, {"entity_id": row["entity_id"], "canonical_name": row["canonical_name"], "kind": "traveler"}, row)
+        _fact_candidate(
+            conn,
+            {"entity_id": row["entity_id"], "canonical_name": row["canonical_name"], "kind": "traveler"},
+            row,
+        )
         for row in rows
     ]
 
 
-def _resolve_item_in_query(
+def _resolve_items_in_query(
     conn: sqlite3.Connection, query: str, alias_index: Optional[Dict[str, List[Dict[str, Any]]]] = None
-) -> Optional[Dict[str, Any]]:
-    """问句里点名的道具（道具页正式名或别名都算）；没点名返回 None。"""
+) -> List[Dict[str, Any]]:
+    """问句里点名的全部道具实体（去重保序）；没点名返回空列表。"""
     if not query:
-        return None
+        return []
     index = alias_index if alias_index is not None else load_alias_index(conn)
     hits = find_entities(index, query, kind="item")
-    return hits[0] if hits else None
+    out: List[Dict[str, Any]] = []
+    seen: Set[int] = set()
+    for hit in hits:
+        eid = int(hit["entity_id"])
+        if eid not in seen:
+            seen.add(eid)
+            out.append(hit)
+    return out
+
+
+def _dedup_entity_ids(raw_ids: Sequence[int]) -> Tuple[int, ...]:
+    out: List[int] = []
+    seen: Set[int] = set()
+    for raw in raw_ids:
+        eid = int(raw)
+        if eid not in seen:
+            seen.add(eid)
+            out.append(eid)
+    return tuple(out)
+
+
+def _extract_typed_gift_ids(
+    conn: sqlite3.Connection,
+    candidates: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """从已解析的 typed span 候选提取 `(traveler_entity_ids, item_entity_ids)`。"""
+    traveler_ids: List[int] = []
+    item_ids: List[int] = []
+
+    def _consume_item(entry: Any) -> None:
+        if isinstance(entry, int) and not isinstance(entry, bool):
+            row = conn.execute("SELECT kind FROM entity WHERE entity_id=?", (entry,)).fetchone()
+            if row is not None:
+                if row["kind"] == "traveler":
+                    traveler_ids.append(entry)
+                elif row["kind"] == "item":
+                    item_ids.append(entry)
+            return
+        if not isinstance(entry, Mapping):
+            return
+        raw_eid = entry.get("entity_id")
+        if raw_eid is None or isinstance(raw_eid, bool):
+            return
+        eid = int(raw_eid)
+        kind = str(entry.get("kind") or entry.get("entity_kind") or "").strip()
+        if not kind:
+            row = conn.execute("SELECT kind FROM entity WHERE entity_id=?", (eid,)).fetchone()
+            kind = str(row["kind"]) if row is not None else ""
+        if kind == "traveler":
+            traveler_ids.append(eid)
+        elif kind == "item":
+            item_ids.append(eid)
+
+    if isinstance(candidates, Mapping):
+        if "traveler_entity_ids" in candidates:
+            for eid in candidates.get("traveler_entity_ids") or ():
+                if isinstance(eid, int) and not isinstance(eid, bool):
+                    traveler_ids.append(eid)
+        if "item_entity_ids" in candidates:
+            for eid in candidates.get("item_entity_ids") or ():
+                if isinstance(eid, int) and not isinstance(eid, bool):
+                    item_ids.append(eid)
+        for key in ("traveler", "travelers"):
+            for entry in candidates.get(key) or ():
+                if isinstance(entry, int) and not isinstance(entry, bool):
+                    traveler_ids.append(entry)
+                else:
+                    _consume_item(entry)
+        for key in ("item", "items"):
+            for entry in candidates.get(key) or ():
+                if isinstance(entry, int) and not isinstance(entry, bool):
+                    item_ids.append(entry)
+                else:
+                    _consume_item(entry)
+        for key in ("entities", "spans"):
+            for entry in candidates.get(key) or ():
+                _consume_item(entry)
+        if "entity_id" in candidates:
+            _consume_item(candidates)
+    else:
+        for entry in candidates:
+            _consume_item(entry)
+
+    return _dedup_entity_ids(traveler_ids), _dedup_entity_ids(item_ids)
+
+
+_GIFT_BOND_KEYWORDS: Tuple[str, ...] = ("默契", "多少点", "加多少", "加几点", "好感", "羁绊点数")
+_GIFT_WHO_KEYWORDS: Tuple[str, ...] = (
+    "谁", "适合送", "送谁", "谁喜欢", "谁不喜欢", "谁讨厌", "谁能送", "哪些人", "哪个角色", "哪位旅人",
+)
+_GIFT_PREF_KEYWORDS: Tuple[str, ...] = (
+    "喜不喜欢", "喜欢还是不喜欢", "喜欢或不喜欢", "喜欢与否", "爱不爱",
+    "喜欢", "喜好", "喜爱", "讨厌", "不喜欢", "厌恶", "反感", "合适", "适合", "偏好", "爱吃",
+)
+_GIFT_NEUTRAL_PAIR_PHRASES: Tuple[str, ...] = (
+    "喜不喜欢", "喜欢还是不喜欢", "喜欢或不喜欢", "喜欢与否", "爱不爱",
+)
+_GIFT_HATE_KEYWORDS: Tuple[str, ...] = ("不喜欢", "讨厌", "厌恶", "不想要", "反感", "雷区", "忌口")
+_GIFT_PREFER_KEYWORDS: Tuple[str, ...] = ("喜欢", "喜好", "喜爱", "想要", "爱用", "偏好", "适合送", "送给谁", "爱吃", "最爱")
+
+
+def _first_keyword_pos(text: str, keywords: Sequence[str]) -> int:
+    positions = [text.find(kw) for kw in keywords if kw in text]
+    return min(positions) if positions else len(text) + 1
+
+
+def _detect_gift_polarity(text: str) -> Optional[str]:
+    if not text:
+        return None
+    cleaned = text
+    for phrase in _GIFT_NEUTRAL_PAIR_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+    if any(word in cleaned for word in _GIFT_HATE_KEYWORDS):
+        return "hate"
+    if any(word in text for word in _GIFT_PREFER_KEYWORDS):
+        return "prefer"
+    return None
+
+
+def resolve_gift_request(
+    conn: sqlite3.Connection,
+    query: str,
+    candidates: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> GiftRequest:
+    """将问句与已解析实体候选归一为 `GiftRequest`（识别多形态与组合意图）。"""
+    text = (query or "").strip()
+    traveler_ids, item_ids = _extract_typed_gift_ids(conn, candidates)
+
+    asks_bond = any(word in text for word in _GIFT_BOND_KEYWORDS)
+    asks_who = any(word in text for word in _GIFT_WHO_KEYWORDS)
+    asks_pref = any(word in text for word in _GIFT_PREF_KEYWORDS)
+
+    intents: List[str] = []
+    if traveler_ids and item_ids:
+        if asks_bond and asks_pref:
+            bond_pos = _first_keyword_pos(text, _GIFT_BOND_KEYWORDS)
+            pref_pos = _first_keyword_pos(text, _GIFT_PREF_KEYWORDS)
+            intents = ["bond", "preference"] if bond_pos <= pref_pos else ["preference", "bond"]
+        elif asks_bond:
+            intents = ["bond"]
+        else:
+            intents = ["preference"]
+    elif item_ids:
+        if asks_bond and (asks_who or asks_pref):
+            bond_pos = _first_keyword_pos(text, _GIFT_BOND_KEYWORDS)
+            who_pos = _first_keyword_pos(text, (*_GIFT_WHO_KEYWORDS, *_GIFT_PREF_KEYWORDS))
+            intents = ["bond", "reverse"] if bond_pos <= who_pos else ["reverse", "bond"]
+        elif asks_bond:
+            intents = ["bond"]
+        else:
+            intents = ["reverse"]
+    elif traveler_ids:
+        intents = ["list"]
+
+    polarity = _detect_gift_polarity(text)
+    if polarity is None and any(intent in ("preference", "reverse", "list") for intent in intents):
+        polarity = "prefer"
+
+    return GiftRequest(
+        traveler_entity_ids=traveler_ids,
+        item_entity_ids=item_ids,
+        intents=tuple(intents),
+        polarity=polarity,
+    )
+
+
+def _item_bond_info(
+    conn: sqlite3.Connection,
+    item_hit: Mapping[str, Any],
+) -> Tuple[Optional[int], Optional[str]]:
+    item_cid = item_hit.get("content_id")
+    if item_cid is not None:
+        pts = bond_points_of(conn, int(item_cid))
+        url = primary_source_url(conn, int(item_cid))
+        if pts is not None:
+            return pts, url
+    item_eid = item_hit.get("entity_id")
+    if item_eid is not None:
+        row = conn.execute(
+            "SELECT content_id, value_text, extra_json FROM fact WHERE entity_id=? AND field_key='item.desc' LIMIT 1",
+            (int(item_eid),),
+        ).fetchone()
+        if row is not None:
+            cid = int(row["content_id"])
+            pts = bond_points_of(conn, cid)
+            return pts, primary_source_url(conn, cid)
+    url = primary_source_url(conn, int(item_cid)) if item_cid is not None else None
+    return None, url
 
 
 def answer_gift_question(
     conn: sqlite3.Connection,
-    query: str,
+    query: str = "",
     *,
+    request: Optional[GiftRequest] = None,
     subject: str = "",
     item: str = "",
     polarity: str = "",
 ) -> Optional[GiftAnswer]:
-    """礼物问答（两条链共用）。
+    """礼物问答（两条链共用）：支持多形态并列与多意图独立 `GiftAnswerPart` 组合。
 
-    只答具体道具名：类别名只在 internal_note，玩家可见文本里永不出现；有明确数量时
-    直接报数，不追加数据缺口说明；缺项不等于不能赠送或讨厌。
+    只答具体道具名：类别名只在 internal_note，玩家可见文本里永不出现；缺偏好证据
+    只说「未标注」不说「不能送」；不凭喜恶猜实际结算乘数。
     """
     text = (query or "").strip()
-    low = str(subject or "") + text
-    # 否定词先判：「不喜欢」不能被「喜欢」吃掉
-    if not polarity:
-        if any(word in text for word in ("不喜欢", "讨厌", "厌恶", "不想要", "反感")):
-            polarity = "hate"
-        elif any(word in text for word in ("喜欢", "喜好", "想要", "爱用", "偏好", "适合送", "送给谁", "爱吃")):
-            polarity = "prefer"
-    if polarity not in ("prefer", "hate"):
-        polarity = "prefer"
 
-    index = load_alias_index(conn)
-    item_hit = None
-    if item:
-        item_hits = find_entities(index, item, kind="item")
-        item_hit = item_hits[0] if item_hits else None
-    if item_hit is None:
-        item_hit = _resolve_item_in_query(conn, text, index)
-    traveler_hit = None
-    if subject:
-        traveler_hits = find_entities(index, subject, kind="traveler")
-        traveler_hit = traveler_hits[0] if traveler_hits else None
-    if traveler_hit is None:
-        traveler_hits = find_entities(index, text, kind="traveler")
-        traveler_hit = traveler_hits[0] if traveler_hits else None
+    if request is not None:
+        req = request
+        eff_polarity = req.polarity or (polarity if polarity in ("prefer", "hate") else "prefer")
+    else:
+        index = load_alias_index(conn)
+        item_hits: List[Dict[str, Any]] = []
+        if item:
+            seen_i: Set[int] = set()
+            for h in find_entities(index, item, kind="item"):
+                eid = int(h["entity_id"])
+                if eid not in seen_i:
+                    seen_i.add(eid)
+                    item_hits.append(h)
+        if not item_hits:
+            item_hits = _resolve_items_in_query(conn, text, index)
 
-    asks_bond = any(word in text for word in ("默契", "多少点", "加多少"))
-    asks_who = any(word in text for word in ("谁", "适合送", "送谁", "谁喜欢", "谁能送"))
+        traveler_hits: List[Dict[str, Any]] = []
+        if subject:
+            seen_t: Set[int] = set()
+            for h in find_entities(index, subject, kind="traveler"):
+                eid = int(h["entity_id"])
+                if eid not in seen_t:
+                    seen_t.add(eid)
+                    traveler_hits.append(h)
+        if not traveler_hits:
+            seen_t = set()
+            for h in find_entities(index, text, kind="traveler"):
+                eid = int(h["entity_id"])
+                if eid not in seen_t:
+                    seen_t.add(eid)
+                    traveler_hits.append(h)
 
-    # 1) 旅人 + 道具 + 默契点数：照道具说明报数
-    if traveler_hit is not None and item_hit is not None and asks_bond:
-        points = bond_points_of(conn, int(item_hit["content_id"]))
-        if points is None:
-            return None
-        item_name = _item_display_name(conn, int(item_hit["content_id"]), item_hit)
-        return GiftAnswer(
-            status="ok",
-            text=f"{item_name}能增加 {points} 点默契。",
-            kind="bond",
-            travel=item_hit.get("canonical_name") or "",
-            polarity=polarity,
-            item=item_name,
-            points=points,
-            source_urls=[primary_source_url(conn, int(item_hit["content_id"])) or ""],
+        req = resolve_gift_request(
+            conn,
+            text,
+            {"traveler": traveler_hits, "item": item_hits},
         )
+        if polarity in ("prefer", "hate"):
+            eff_polarity = polarity
+        else:
+            eff_polarity = req.polarity or "prefer"
 
-    # 2) 旅人 + 道具：喜欢 / 不喜欢
-    if traveler_hit is not None and item_hit is not None:
-        qualifier = f"item:{_item_game_id(conn, int(item_hit['content_id']))}"
-        row = conn.execute(
-            _fact_select(conn) + " WHERE fact.entity_id=? AND fact.qualifier=?"
-            " AND fact.field_key IN ('gift.prefer','gift.hate') ORDER BY fact.field_key=? DESC LIMIT 1",
-            (int(traveler_hit["entity_id"]), qualifier, f"gift.{polarity}"),
-        ).fetchone()
-        item_name = _item_display_name(conn, int(item_hit["content_id"]), item_hit)
-        candidate = _fact_candidate(conn, traveler_hit, row) if row is not None else None
-        actual = candidate.field_key.split(".", 1)[1] if candidate else ""
-        return GiftAnswer(
-            status="ok" if candidate else "not_found",
-            text=f"{_GIFT_POLARITY_LABEL[actual]}。" if candidate else "未标注。",
-            kind="yes_no",
-            travel=traveler_hit["canonical_name"],
-            polarity=actual,
-            item=item_name,
-            items=[item_name] if candidate else [],
-            candidates=[candidate] if candidate else [],
-            source_urls=[candidate.source_url] if candidate and candidate.source_url else [],
-        )
+    if not req.intents:
+        return None
 
-    # 3) 只有道具：按道具反查旅人（不需要反向事实）
-    if item_hit is not None:
-        candidates = _traveler_gift_candidates(conn, int(item_hit["content_id"]), polarity)
-        names = list(dict.fromkeys(c.entity_name for c in candidates if c.entity_name))
-        item_name = _item_display_name(conn, int(item_hit["content_id"]), item_hit)
-        if names:
-            return GiftAnswer(
-                status="ok",
-                text=f"{_join_items(names, use_and=True)}都{_GIFT_POLARITY_LABEL[polarity]}{item_name}。",
-                kind="reverse",
-                polarity=polarity,
-                item=item_name,
-                items=names,
-                candidates=candidates,
-                source_urls=list(dict.fromkeys(c.source_url for c in candidates if c.source_url)),
+    multi_intent = len(req.intents) > 1
+    parts: List[GiftAnswerPart] = []
+
+    traveler_map: Dict[int, Dict[str, Any]] = {}
+    for teid in req.traveler_entity_ids:
+        hit = _entity_hit_by_id(conn, teid)
+        if hit is not None:
+            traveler_map[teid] = hit
+
+    item_map: Dict[int, Dict[str, Any]] = {}
+    for ieid in req.item_entity_ids:
+        hit = _entity_hit_by_id(conn, ieid)
+        if hit is not None:
+            item_map[ieid] = hit
+
+    for intent_kind in req.intents:
+        if intent_kind == "bond":
+            for ieid in req.item_entity_ids:
+                item_hit = item_map.get(ieid)
+                if item_hit is None:
+                    continue
+                item_cid = item_hit.get("content_id")
+                item_name = _item_display_name(conn, item_cid, item_hit)
+                points, item_url = _item_bond_info(conn, item_hit)
+                urls = (item_url,) if item_url else ()
+                if points is None:
+                    if request is None and not multi_intent and len(req.item_entity_ids) == 1:
+                        return None
+                    parts.append(
+                        GiftAnswerPart(
+                            intent="bond",
+                            status="not_found",
+                            traveler_entity_ids=(),
+                            item_entity_ids=(ieid,),
+                            text=f"{item_name}未标注默契点数。",
+                            points=None,
+                            source_urls=urls,
+                            candidates=(),
+                        )
+                    )
+                else:
+                    parts.append(
+                        GiftAnswerPart(
+                            intent="bond",
+                            status="ok",
+                            traveler_entity_ids=(),
+                            item_entity_ids=(ieid,),
+                            text=f"{item_name}能增加 {points} 点默契。",
+                            points=points,
+                            source_urls=urls,
+                            candidates=(),
+                        )
+                    )
+
+        elif intent_kind == "preference":
+            single_pair = (
+                not multi_intent
+                and len(req.traveler_entity_ids) == 1
+                and len(req.item_entity_ids) == 1
             )
-        if asks_who:
-            return None
+            for teid in req.traveler_entity_ids:
+                traveler_hit = traveler_map.get(teid)
+                if traveler_hit is None:
+                    continue
+                t_name = str(traveler_hit["canonical_name"])
+                t_cid = traveler_hit.get("content_id")
+                t_url = primary_source_url(conn, int(t_cid)) if t_cid is not None else None
+                for ieid in req.item_entity_ids:
+                    item_hit = item_map.get(ieid)
+                    if item_hit is None:
+                        continue
+                    item_cid = item_hit.get("content_id")
+                    item_name = _item_display_name(conn, item_cid, item_hit)
+                    item_id = _item_game_id(conn, int(item_cid)) if item_cid is not None else ""
+                    row = None
+                    if item_id:
+                        qualifier = f"item:{item_id}"
+                        row = conn.execute(
+                            _fact_select(conn)
+                            + " WHERE fact.entity_id=? AND fact.qualifier=?"
+                            " AND fact.field_key IN ('gift.prefer','gift.hate')"
+                            " ORDER BY fact.field_key=? DESC LIMIT 1",
+                            (teid, qualifier, f"gift.{eff_polarity}"),
+                        ).fetchone()
+                    candidate = _fact_candidate(conn, traveler_hit, row) if row is not None else None
+                    if candidate is not None and candidate.field_key:
+                        actual = candidate.field_key.split(".", 1)[1]
+                        part_text = (
+                            f"{_GIFT_POLARITY_LABEL[actual]}。"
+                            if single_pair
+                            else f"{t_name}{_GIFT_POLARITY_LABEL[actual]}{item_name}。"
+                        )
+                        c_url = candidate.source_url or t_url
+                        parts.append(
+                            GiftAnswerPart(
+                                intent="preference",
+                                status="ok",
+                                traveler_entity_ids=(teid,),
+                                item_entity_ids=(ieid,),
+                                text=part_text,
+                                source_urls=(c_url,) if c_url else (),
+                                candidates=(candidate,),
+                            )
+                        )
+                    else:
+                        part_text = (
+                            "未标注。"
+                            if single_pair
+                            else f"{t_name}对{item_name}的礼物偏好未标注。"
+                        )
+                        parts.append(
+                            GiftAnswerPart(
+                                intent="preference",
+                                status="not_found",
+                                traveler_entity_ids=(teid,),
+                                item_entity_ids=(ieid,),
+                                text=part_text,
+                                source_urls=(t_url,) if t_url else (),
+                                candidates=(),
+                            )
+                        )
 
-    # 4) 只有旅人：列出该旅人喜欢 / 不喜欢的全部具体道具
-    if traveler_hit is not None and not asks_who:
-        field_key = f"gift.{polarity}"
-        candidates = _gift_field_candidates(
-            conn, entity_id=int(traveler_hit["entity_id"]), field_key=field_key
+        elif intent_kind == "reverse":
+            asks_who = any(word in text for word in _GIFT_WHO_KEYWORDS)
+            for ieid in req.item_entity_ids:
+                item_hit = item_map.get(ieid)
+                if item_hit is None:
+                    continue
+                item_cid = item_hit.get("content_id")
+                item_name = _item_display_name(conn, item_cid, item_hit)
+                cands = (
+                    _traveler_gift_candidates(conn, int(item_cid), eff_polarity)
+                    if item_cid is not None
+                    else []
+                )
+                names = list(dict.fromkeys(c.entity_name for c in cands if c.entity_name))
+                if names:
+                    matched_teids = tuple(
+                        dict.fromkeys(int(c.entity_id) for c in cands if c.entity_id is not None)
+                    )
+                    urls = tuple(dict.fromkeys(c.source_url for c in cands if c.source_url))
+                    parts.append(
+                        GiftAnswerPart(
+                            intent="reverse",
+                            status="ok",
+                            traveler_entity_ids=matched_teids,
+                            item_entity_ids=(ieid,),
+                            text=f"{_join_items(names, use_and=True)}都{_GIFT_POLARITY_LABEL[eff_polarity]}{item_name}。",
+                            source_urls=urls,
+                            candidates=tuple(cands),
+                        )
+                    )
+                else:
+                    if request is None and not multi_intent and asks_who:
+                        return None
+                    item_url = primary_source_url(conn, int(item_cid)) if item_cid is not None else None
+                    parts.append(
+                        GiftAnswerPart(
+                            intent="reverse",
+                            status="not_found",
+                            traveler_entity_ids=(),
+                            item_entity_ids=(ieid,),
+                            text=f"暂未标注{_GIFT_POLARITY_LABEL[eff_polarity]}{item_name}的旅人。",
+                            source_urls=(item_url,) if item_url else (),
+                            candidates=(),
+                        )
+                    )
+
+        elif intent_kind == "list":
+            field_key = f"gift.{eff_polarity}"
+            for teid in req.traveler_entity_ids:
+                traveler_hit = traveler_map.get(teid)
+                if traveler_hit is None:
+                    continue
+                t_name = str(traveler_hit["canonical_name"])
+                t_cid = traveler_hit.get("content_id")
+                t_url = primary_source_url(conn, int(t_cid)) if t_cid is not None else None
+                cands = _gift_field_candidates(conn, entity_id=teid, field_key=field_key)
+                names = [c.value for c in cands if c.value]
+                if names:
+                    urls = tuple(dict.fromkeys(c.source_url for c in cands if c.source_url))
+                    parts.append(
+                        GiftAnswerPart(
+                            intent="list",
+                            status="ok",
+                            traveler_entity_ids=(teid,),
+                            item_entity_ids=(),
+                            text=f"{t_name}{_GIFT_POLARITY_LABEL[eff_polarity]}{_join_items(names, use_and=eff_polarity != 'prefer')}。",
+                            source_urls=urls,
+                            candidates=tuple(cands),
+                        )
+                    )
+                else:
+                    if request is None and not multi_intent and len(req.traveler_entity_ids) == 1:
+                        return None
+                    parts.append(
+                        GiftAnswerPart(
+                            intent="list",
+                            status="not_found",
+                            traveler_entity_ids=(teid,),
+                            item_entity_ids=(),
+                            text=f"{t_name}暂未标注{_GIFT_POLARITY_LABEL[eff_polarity]}的礼物。",
+                            source_urls=(t_url,) if t_url else (),
+                            candidates=(),
+                        )
+                    )
+
+    if not parts:
+        return None
+
+    overall_status = "ok" if any(p.status == "ok" for p in parts) else (
+        "clarify" if any(p.status == "clarify" for p in parts) else "not_found"
+    )
+    combined_text = " ".join(p.text for p in parts if p.text)
+    combined_candidates: List[Candidate] = []
+    combined_urls: List[str] = []
+    seen_urls: Set[str] = set()
+    for part in parts:
+        combined_candidates.extend(part.candidates)
+        for u in part.source_urls:
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                combined_urls.append(u)
+
+    if len(req.intents) > 1:
+        kind = "composite"
+    else:
+        only_intent = req.intents[0]
+        if only_intent == "bond":
+            kind = "bond"
+        elif only_intent == "preference":
+            kind = "yes_no"
+        elif only_intent == "reverse":
+            kind = "reverse"
+        else:
+            kind = "list_hate" if eff_polarity == "hate" else "list_prefer"
+
+    travel_names = [
+        str(traveler_map[teid]["canonical_name"])
+        for teid in req.traveler_entity_ids
+        if teid in traveler_map
+    ]
+    item_names = [
+        _item_display_name(conn, item_map[ieid].get("content_id"), item_map[ieid])
+        for ieid in req.item_entity_ids
+        if ieid in item_map
+    ]
+    primary_item = item_names[0] if item_names else ""
+
+    agg_items: List[str] = []
+    for part in parts:
+        if part.intent == "list":
+            for c in part.candidates:
+                if c.value and c.value not in agg_items:
+                    agg_items.append(c.value)
+        elif part.intent == "reverse":
+            for c in part.candidates:
+                if c.entity_name and c.entity_name not in agg_items:
+                    agg_items.append(c.entity_name)
+        elif part.intent == "preference" and part.status == "ok":
+            for ieid in part.item_entity_ids:
+                if ieid in item_map:
+                    iname = _item_display_name(conn, item_map[ieid].get("content_id"), item_map[ieid])
+                    if iname and iname not in agg_items:
+                        agg_items.append(iname)
+
+    points_val = next((p.points for p in parts if p.points is not None), None)
+
+    if kind == "yes_no" and len(parts) == 1:
+        part0 = parts[0]
+        actual_pol = (
+            part0.candidates[0].field_key.split(".", 1)[1]
+            if part0.candidates and part0.candidates[0].field_key
+            else ""
         )
-        names = [candidate.value for candidate in candidates]
-        if names:
-            return GiftAnswer(
-                status="ok",
-                text=(
-                    f"{traveler_hit['canonical_name']}{_GIFT_POLARITY_LABEL[polarity]}"
-                    f"{_join_items(names, use_and=polarity != 'prefer')}。"
-                ),
-                kind="list_hate" if polarity == "hate" else "list_prefer",
-                travel=traveler_hit["canonical_name"],
-                polarity=polarity,
-                items=names,
-                candidates=candidates,
-                source_urls=list(dict.fromkeys(c.source_url for c in candidates if c.source_url)),
-            )
-    return None
+        out_polarity = actual_pol
+    else:
+        out_polarity = eff_polarity
+
+    travel_label = "、".join(travel_names)
+    if not travel_label and kind == "bond" and primary_item:
+        travel_label = primary_item
+
+    return GiftAnswer(
+        status=overall_status,
+        text=combined_text,
+        kind=kind,
+        travel=travel_label,
+        polarity=out_polarity,
+        item=primary_item,
+        items=agg_items,
+        points=points_val,
+        candidates=combined_candidates,
+        source_urls=combined_urls,
+        parts=tuple(parts),
+    )
 
 
 def _item_game_id(conn: sqlite3.Connection, content_id: int) -> str:
@@ -1663,6 +4184,8 @@ _SLOT_FIELDS = {
     "辅位": "sigil.sub_effect",
     "辅位效果": "sigil.sub_effect",
     "辅": "sigil.sub_effect",
+    "协奏": "sigil.secondary_effect",
+    "协奏效果": "sigil.secondary_effect",
 }
 
 
@@ -1704,20 +4227,39 @@ def _query_gift(
         polarity = "hate"
     if "gift.prefer" in fields and "gift.hate" not in fields:
         polarity = "prefer"
-    somebody = hits[0] if hits else None
-    subject = str(somebody["canonical_name"]) if somebody else name
-    answer = answer_gift_question(
-        conn,
-        text,
-        subject=subject,
-        item=str(intent.get("item") or ""),
-        polarity=polarity,
-    )
+
+    traveler_hits = [h for h in hits if h.get("kind") == "traveler"]
+    if traveler_hits:
+        index = load_alias_index(conn)
+        item_raw = str(intent.get("item") or "").strip()
+        item_hits = find_entities(index, item_raw, kind="item") if item_raw else _resolve_items_in_query(conn, text, index)
+        req = resolve_gift_request(conn, text, {"traveler": traveler_hits, "item": item_hits})
+        if req.polarity is None or ("gift.hate" in fields and "gift.prefer" not in fields and not text):
+            req = GiftRequest(
+                traveler_entity_ids=req.traveler_entity_ids,
+                item_entity_ids=req.item_entity_ids,
+                intents=req.intents,
+                polarity=polarity,
+            )
+        answer = answer_gift_question(conn, text, request=req, polarity=polarity)
+        if answer is not None and answer.status == "not_found" and len(answer.parts) == 1 and answer.parts[0].intent == "list":
+            answer = None
+    else:
+        somebody = hits[0] if hits else None
+        subject = str(somebody["canonical_name"]) if somebody else name
+        answer = answer_gift_question(
+            conn,
+            text,
+            subject=subject,
+            item=str(intent.get("item") or ""),
+            polarity=polarity,
+        )
     if answer is None:
+        subject_label = str(hits[0]["canonical_name"]) if hits else name
         return QueryResult(
             "field",
             "not_found",
-            f"「{subject}」的礼物喜好没有可答的具体道具",
+            f"「{subject_label}」的礼物喜好没有可答的具体道具",
             subject_name=name,
         )
     result = QueryResult("field", answer.status, answer.text, subject_name=name)

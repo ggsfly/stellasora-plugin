@@ -52,17 +52,14 @@ if str(_HERE) not in sys.path:
 import what_db  # noqa: E402
 import what_parse  # noqa: E402
 import what_query  # noqa: E402
+import what_source_policy  # noqa: E402
 
 DEFAULT_SNAPSHOT = _HERE.parent / ".zcode" / "what-research" / "20261125-full"
 DEFAULT_BUILD_DIR = _HERE.parent / ".zcode" / "what-research" / "20261125-offline-build"
 
-# xtlrwiki 只处理这三族：任何其它命名空间都算清单异常，不静默跳过
+# xtlrwiki 现役只处理两族（ns3000 旅人、ns3004 道具）；任何其它命名空间都算清单异常
 WIKI_MANIFEST_NAME = "manifest.json"
-WIKI_SOURCE_NAMESPACES = (
-    what_parse.WIKI_NS_TRAVELER,
-    what_parse.WIKI_NS_SIGIL,
-    what_parse.WIKI_NS_ITEM,
-)
+WIKI_SOURCE_NAMESPACES = tuple(sorted(what_source_policy.ACTIVE_WIKI_NAMESPACES))
 
 EXIT_OK = 0
 EXIT_PRECONDITION = 2
@@ -238,20 +235,18 @@ def _extra_detail_files(detail_dir: Path, targets: Set[int]) -> List[int]:
 def parse_wiki_snapshot(
     snapshot: Path,
 ) -> Tuple[List[what_parse.ParsedWikiPage], Dict[str, Any]]:
-    """按清单对账后解析 xtlrwiki 三族快照（离线，零网络）。
+    """按清单对账后解析 xtlrwiki 现役两族快照（离线，零网络）。
 
-    与 `what_db.load_wiki_snapshot` 的分工：那边一趟读出正文（缺文件/字节不符进
-    `body_issues`，坏 JSON 记页级状态）并给出共用的对账事实；这里负责**发布前的整批
-    裁决**——把共用事实（页数、命名空间、页级状态）与离线独有的逐族声明计数、撤页
-    计数一起映射成结构化 `manifest_errors`，任何一条都是阻断项，因此调用方拿到
-    `blocking=False` 就说明这一批可以整批入库。
-
-    清单口径（P1 契约）：`namespaces[].removed` 是撤页明细数组，`totals.removed`
-    是撤页计数，两者同名不同型，不能互相顶替。
+    调用 `what_db.load_wiki_snapshot` 一趟读出正文，再由
+    `what_source_policy.validate_wiki_snapshot` 做完整生产校验（策略标识、`partial=False`、
+    `{3000, 3004}` 两族齐全、无 `ns3002`、逐族 `scanned` 与 `totals` 一致、哈希与页状态均 `ok`）。
+    任何一条问题都会映射进 `manifest_errors` 并置 `blocking=True`。
     """
     manifest_errors: List[Dict[str, Any]] = []
     empty_report: Dict[str, Any] = {
         "snapshot": str(snapshot),
+        "source_policy": None,
+        "partial": None,
         "pages": 0,
         "namespaces": {},
         "status_counts": {},
@@ -273,99 +268,23 @@ def parse_wiki_snapshot(
         )
         return [], empty_report
 
+    issues = what_source_policy.validate_wiki_snapshot(loaded)
     facts = what_db.audit_wiki_snapshot(loaded, expected_namespaces=WIKI_SOURCE_NAMESPACES)
     meta = loaded.snapshot
     pages = loaded.pages
-    declared = meta.totals
-    ns_rows = meta.namespaces
 
-    # 0) 缺正文/字节不符与坏 JSON 分开报：别让「正文没了」看起来像解析问题
-    if loaded.body_issues:
-        manifest_errors.append(
-            {
-                "code": "wiki_page_missing",
-                "count": len(loaded.body_issues),
-                "items": [
-                    {"ns": issue.ns, "pageid": issue.pageid, "detail": issue.detail}
-                    for issue in loaded.body_issues[:20]
-                ],
-            }
-        )
-
-    # 1) 三族必须齐全：只有一族也要建库就等于是「缩水清单」，宁可判失败
-    if facts.unexpected_namespaces:
-        manifest_errors.append(
-            {"code": "wiki_unexpected_namespace", "namespaces": facts.unexpected_namespaces}
-        )
-    if facts.missing_namespaces:
-        manifest_errors.append(
-            {"code": "wiki_namespace_missing", "namespaces": facts.missing_namespaces}
-        )
-
-    # 2) 清单声明的页数与实际解析页数必须一致
-    if facts.page_count_mismatch:
-        manifest_errors.append(
-            {
-                "code": "wiki_page_count_mismatch",
-                "declared": facts.declared_pages,
-                "parsed": len(pages),
-            }
-        )
-
-    # 3) 逐族核对声明条数；removed 明细只作报告，不影响是否发布
-    removed_items = facts.removed
-    for row in ns_rows:
-        if not isinstance(row, dict):
-            continue
-        ns = row.get("ns")
-        count = row.get("count")
-        actual = facts.namespace_counts.get(int(ns), 0) if isinstance(ns, int) else 0
-        if isinstance(count, int) and count != actual:
-            manifest_errors.append(
-                {"code": "wiki_namespace_count_mismatch", "ns": ns, "declared": count, "parsed": actual}
-            )
-    declared_removed = declared.get("removed")
-    if isinstance(declared_removed, int) and declared_removed != len(removed_items):
-        manifest_errors.append(
-            {
-                "code": "wiki_removed_count_mismatch",
-                "declared": declared_removed,
-                "items": len(removed_items),
-            }
-        )
-
-    # 4) 页级状态：任何非 ok 都是阻断项（坏 JSON/未知结构/撤页残留）。
-    #    已归入 body_issues 的缺页/字节不符只在 wiki_page_missing 报一次，
-    #    不再重复成「解析问题」；坏 JSON/结构不合格照旧单独报 wiki_page_not_ok。
-    body_issue_keys = {(issue.ns, issue.pageid) for issue in loaded.body_issues}
-    not_ok_pages = [
-        page for page in facts.not_ok if (page.namespace, page.pageid) not in body_issue_keys
-    ]
-    if not_ok_pages:
-        manifest_errors.append(
-            {
-                "code": "wiki_page_not_ok",
-                "count": len(not_ok_pages),
-                "items": [
-                    {
-                        "ns": page.namespace,
-                        "pageid": page.pageid,
-                        "title": page.title,
-                        "status": page.status,
-                        "notes": [note.code for note in page.notes][:6],
-                    }
-                    for page in not_ok_pages[:20]
-                ],
-            }
-        )
+    for issue in issues:
+        manifest_errors.append(issue.to_dict())
 
     report = {
         "snapshot": str(snapshot),
+        "source_policy": meta.source_policy,
+        "partial": meta.partial,
         "generated_at": meta.generated_at,
         "pages": len(pages),
         "namespaces": {str(ns): n for ns, n in sorted(facts.namespace_counts.items())},
         "status_counts": facts.status_counts,
-        "removed": removed_items,
+        "removed": facts.removed,
         "anomalies": meta.anomalies,
         "manifest_errors": manifest_errors,
         "blocking": bool(manifest_errors),
@@ -402,6 +321,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         )
         return EXIT_PRECONDITION
 
+    source_mode = (
+        what_source_policy.SOURCE_MODE_DUAL
+        if wiki_snapshot is not None
+        else what_source_policy.SOURCE_MODE_GAMEKEE_ONLY
+    )
+
     articles, entries, report = parse_snapshot(snapshot)
     wiki_pages: List[Any] = []
     wiki_report: Optional[Dict[str, Any]] = None
@@ -416,10 +341,16 @@ def cmd_build(args: argparse.Namespace) -> int:
             print(f"       {err['code']}: {json.dumps(err, ensure_ascii=False)[:400]}", file=sys.stderr)
         for err in (wiki_report or {}).get("manifest_errors") or []:
             print(f"       {err['code']}: {json.dumps(err, ensure_ascii=False)[:400]}", file=sys.stderr)
-        (build_dir).mkdir(parents=True, exist_ok=True)
+        build_dir.mkdir(parents=True, exist_ok=True)
         (build_dir / "build-report.json").write_text(
             json.dumps(
-                {"published": False, "snapshot_report": report, "wiki_report": wiki_report},
+                {
+                    "published": False,
+                    "source_policy": what_source_policy.SOURCE_POLICY,
+                    "source_mode": source_mode,
+                    "snapshot_report": report,
+                    "wiki_report": wiki_report,
+                },
                 ensure_ascii=False,
                 indent=1,
             ),
@@ -439,16 +370,30 @@ def cmd_build(args: argparse.Namespace) -> int:
         "parsed": report["parsed"],
         "schema": f"what-{what_db.SCHEMA_VERSION}",
         "seg_separator": "U+0001",
+        "source_policy": what_source_policy.SOURCE_POLICY,
+        "source_mode": source_mode,
     }
     if wiki_report is not None:
         meta["wiki_snapshot"] = str(wiki_snapshot)
         meta["wiki_pages"] = wiki_report["pages"]
 
-    # 先把所有解析/写库异常挡在发布之前：身份歧义与礼物关联失败在这里就抛出来
+    # 先把所有解析/写库异常挡在发布之前：策略门禁、身份歧义与礼物关联失败在这里就抛出来
     try:
         stats = what_db.build_from_articles(
             staging_path, articles, entries=entries, meta=meta, wiki_pages=wiki_pages
         )
+    except what_source_policy.SourcePolicyError as exc:
+        print(f"[FAIL] 来源策略门禁被拦下，未发布：{exc.code}: {exc.detail}", file=sys.stderr)
+        _write_failure_report(
+            build_dir,
+            report=report,
+            wiki_report=wiki_report,
+            error_code=exc.code,
+            error=exc.detail,
+            staging=staging_path,
+            source_mode=source_mode,
+        )
+        return EXIT_MANIFEST
     except (what_db.IdentityAmbiguityError, what_db.GiftLinkError) as exc:
         print(f"[FAIL] 两源合库被拦下，未发布：{type(exc).__name__}: {exc}", file=sys.stderr)
         _write_failure_report(
@@ -458,6 +403,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             error_code="merge_rejected",
             error=str(exc),
             staging=staging_path,
+            source_mode=source_mode,
         )
         return EXIT_MANIFEST
     except (sqlite3.Error, OSError) as exc:
@@ -469,6 +415,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             error_code="build_failed",
             error=f"{type(exc).__name__}: {exc}",
             staging=staging_path,
+            source_mode=source_mode,
         )
         return EXIT_MANIFEST
 
@@ -480,22 +427,38 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     expected_articles = report["unique_targets"] + len(wiki_pages)
     if summary["articles"] != expected_articles:
-        print(
-            f"[FAIL] 入库篇数 {summary['articles']} 与清单 {expected_articles}"
-            f"（GameKee {report['unique_targets']} + xtlrwiki {len(wiki_pages)}）不一致，未发布",
-            file=sys.stderr,
+        msg = (
+            f"入库篇数 {summary['articles']} 与清单 {expected_articles}"
+            f"（GameKee {report['unique_targets']} + xtlrwiki {len(wiki_pages)}）不一致，未发布"
+        )
+        print(f"[FAIL] {msg}", file=sys.stderr)
+        _write_failure_report(
+            build_dir,
+            report=report,
+            wiki_report=wiki_report,
+            error_code="verify_failed",
+            error=msg,
+            staging=staging_path,
+            source_mode=source_mode,
         )
         return EXIT_MANIFEST
     # 双源发布不许出现未决主体映射：identity_ambiguity 非空就是该代不该发布
     if summary["identity_ambiguities"]:
-        print(
-            f"[FAIL] 本代存在 {summary['identity_ambiguities']} 条未决主体映射，未发布",
-            file=sys.stderr,
+        msg = f"本代存在 {summary['identity_ambiguities']} 条未决主体映射，未发布"
+        print(f"[FAIL] {msg}", file=sys.stderr)
+        _write_failure_report(
+            build_dir,
+            report=report,
+            wiki_report=wiki_report,
+            error_code="merge_rejected",
+            error=msg,
+            staging=staging_path,
+            source_mode=source_mode,
         )
         return EXIT_MANIFEST
 
-    # 整批校验：SQLite 完整性、外键、两个 FTS 与原文回读必须同代自洽
-    verify_error = _verify_staging_db(staging_path)
+    # 整批校验：SQLite 完整性、外键、来源策略/无 ns3002 污染、两个 FTS 与原文回读必须同代自洽
+    verify_error = _verify_staging_db(staging_path, source_mode=source_mode)
     if verify_error is not None:
         print(f"[FAIL] 发布前校验未通过，未发布：{verify_error}", file=sys.stderr)
         _write_failure_report(
@@ -505,6 +468,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             error_code="verify_failed",
             error=verify_error,
             staging=staging_path,
+            source_mode=source_mode,
         )
         return EXIT_MANIFEST
 
@@ -513,17 +477,37 @@ def cmd_build(args: argparse.Namespace) -> int:
     try:
         os.link(staging_path, final_path)
     except FileExistsError:
+        msg = f"发布前目标正式库被创建（并发或晚到），未覆盖：{final_path}"
         print(
-            f"[FAIL] 发布前目标正式库被创建（并发或晚到），未覆盖：{final_path}\n"
+            f"[FAIL] {msg}\n"
             f"       对方文件保持原样；本次结果保留在 {staging_path}",
             file=sys.stderr,
         )
+        _write_failure_report(
+            build_dir,
+            report=report,
+            wiki_report=wiki_report,
+            error_code="publish_clobber_prevented",
+            error=msg,
+            staging=staging_path,
+            source_mode=source_mode,
+        )
         return EXIT_PUBLISH
     except OSError as exc:
+        msg = f"发布切换失败：{exc}"
         print(
-            f"[FAIL] 发布切换失败：{exc}\n"
+            f"[FAIL] {msg}\n"
             f"       未留下半截正式库；本次结果保留在 {staging_path}",
             file=sys.stderr,
+        )
+        _write_failure_report(
+            build_dir,
+            report=report,
+            wiki_report=wiki_report,
+            error_code="publish_failed",
+            error=msg,
+            staging=staging_path,
+            source_mode=source_mode,
         )
         return EXIT_PUBLISH
     staging_path.unlink()
@@ -532,6 +516,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     payload = {
         "published": published,
+        "source_policy": what_source_policy.SOURCE_POLICY,
+        "source_mode": source_mode,
         "snapshot_report": report,
         "wiki_report": wiki_report,
         "build_stats": stats.as_dict(),
@@ -547,6 +533,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         f" + xtlrwiki {len(wiki_pages)} 篇 = {summary['articles']} 篇入库；"
         f"schema {summary['by_schema']}；状态 {summary['by_status']}"
     )
+    print(f"  策略 {what_source_policy.SOURCE_POLICY}　模式 {source_mode}")
     print(
         f"  facts {summary['facts']}　media {summary['media']}　chunks {summary['chunks']}"
         f"　terms {summary['terms']}　entities {summary['entities']}　aliases {summary['aliases']}"
@@ -584,30 +571,32 @@ def _write_failure_report(
     error_code: str,
     error: str,
     staging: Path,
+    source_mode: Optional[str] = None,
 ) -> None:
     """失败也留证据：报告写明未发布、失败阶段与 staging 位置，正式库一个字节都不动。"""
+    build_dir.mkdir(parents=True, exist_ok=True)
+    payload: Dict[str, Any] = {
+        "published": False,
+        "source_policy": what_source_policy.SOURCE_POLICY,
+        "source_mode": source_mode,
+        "error_code": error_code,
+        "error": error,
+        "staging": str(staging),
+        "snapshot_report": report,
+        "wiki_report": wiki_report,
+    }
     (build_dir / "build-report.json").write_text(
-        json.dumps(
-            {
-                "published": False,
-                "error_code": error_code,
-                "error": error,
-                "staging": str(staging),
-                "snapshot_report": report,
-                "wiki_report": wiki_report,
-            },
-            ensure_ascii=False,
-            indent=1,
-        ),
+        json.dumps(payload, ensure_ascii=False, indent=1),
         encoding="utf-8",
     )
 
 
-def _verify_staging_db(path: Path) -> Optional[str]:
+def _verify_staging_db(path: Path, *, source_mode: Optional[str] = None) -> Optional[str]:
     """发布前整批校验；返回 None 表示全部通过，否则返回可读原因。
 
-    与 `what_library.verify_staging` 同一套判据（完整性、外键、两个 FTS 回读、
-    `user_version`），离线路径要独立跑一遍——它是 no-clobber 发布前的最后一道闸。
+    与 `what_library.verify_staging` 同一套判据（完整性、外键、来源策略与无 `ns3002`
+    污染、两个 FTS 回读、`user_version`），离线路径要独立跑一遍——它是 no-clobber
+    发布前的最后一道闸。
     """
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
@@ -629,6 +618,21 @@ def _verify_staging_db(path: Path) -> Optional[str]:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version != what_db.SCHEMA_VERSION:
             return f"user_version {version} != {what_db.SCHEMA_VERSION}"
+
+        effective_mode = source_mode
+        if effective_mode is None:
+            mode_row = conn.execute("SELECT value FROM meta WHERE key='source_mode'").fetchone()
+            if mode_row is None:
+                return f"{what_source_policy.ERR_SOURCE_POLICY_MISMATCH}: meta.source_mode 缺失"
+            try:
+                effective_mode = str(json.loads(mode_row[0]))
+            except (TypeError, ValueError) as exc:
+                return f"{what_source_policy.ERR_STAGING_INTEGRITY_FAILED}: meta.source_mode 非法 JSON: {exc}"
+
+        try:
+            what_source_policy.validate_staging(conn, source_mode=effective_mode)
+        except what_source_policy.SourcePolicyError as exc:
+            return f"{exc.code}: {exc.detail}"
 
         return _verify_fts_probe(conn)
     finally:

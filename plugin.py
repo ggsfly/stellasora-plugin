@@ -2239,7 +2239,8 @@ class StellaSoraPlugin(MaiBotPlugin):
         done, total = progress.get("done"), progress.get("total")
         stage_cn = {
             "tree": "目录", "list": "清单", "detail": "详情",
-            "build": "建库", "verify": "校验", "publish": "发布",
+            "wiki": "WIKI", "build": "建库", "verify": "校验",
+            "embed": "向量", "publish": "发布",
         }.get(stage, stage or "准备中")
         if isinstance(total, int) and total > 0 and isinstance(done, int):
             return f"{stage_cn} {done}/{total}"
@@ -2317,9 +2318,10 @@ class StellaSoraPlugin(MaiBotPlugin):
         """标准刷新流水线（租约唯一路径，无任何兼容分支）。
 
         取消语义：进入前、acquire 之后、prepare 之后三处都检查 `stop_event`，
-        命中即返回 cancelled 结果且**不启动后续阶段**；租约只在
-        `acquired` 为真时由 `finally` 释放——因此无论 acquire/prepare/commit
-        的哪一段被取消，都不会提前释放租约，也不会泄漏。
+        命中即返回 cancelled 结果且**不启动后续阶段**；对于进入 `to_thread` 的
+        同步工作（acquire / prepare / commit），即使外层任务直接收到 `CancelledError`
+        也会屏蔽等待该工作线程退出后才在 `finally` 释放租约（且只在 `acquired`
+        为真时释放），防止写锁悬空或提前释放。
         """
         import what_library
 
@@ -2333,8 +2335,14 @@ class StellaSoraPlugin(MaiBotPlugin):
 
         library: Optional[what_library.WhatLibrary] = None
         acquired = False
+        acquire_fut: Optional[asyncio.Future[Tuple[Any, bool]]] = None
+        active_fut: Optional[asyncio.Future[Any]] = None
         try:
-            library, acquired = await asyncio.to_thread(self._what_acquire_lease_sync)
+            acquire_fut = asyncio.ensure_future(asyncio.to_thread(self._what_acquire_lease_sync))
+            active_fut = acquire_fut
+            self._retire_what_future(acquire_fut)
+            library, acquired = await asyncio.shield(acquire_fut)
+            active_fut = None
             if not acquired:
                 return what_library.RefreshResult(
                     status=what_library.STATUS_FAILED,
@@ -2350,13 +2358,29 @@ class StellaSoraPlugin(MaiBotPlugin):
                     error_code="cancelled",
                 )
 
-            prep, early = await asyncio.to_thread(
-                library.prepare_staging_with_lease,
-                should_stop=stop_event.is_set,
-                progress=self._what_progress_sink,
+            active_fut = asyncio.ensure_future(
+                asyncio.to_thread(
+                    library.prepare_staging_with_lease,
+                    should_stop=stop_event.is_set,
+                    progress=self._what_progress_sink,
+                )
             )
+            self._retire_what_future(active_fut)
+            prep, early = await asyncio.shield(active_fut)
+            active_fut = None
             if prep is None:
                 return early
+
+            old_ready = (
+                prep.previous_pointer is not None
+                if hasattr(prep, "previous_pointer")
+                else prep.result.old_generation_ready
+            )
+            prev_last_ver = (
+                (prep.previous_pointer or {}).get("last_verified")
+                if hasattr(prep, "previous_pointer")
+                else prep.result.previous_last_verified
+            )
             if stop_event.is_set():
                 # 阶段 A 已产出 staging，但取消已置位：不进入 Stage B（不消耗 embedding）
                 return what_library.RefreshResult(
@@ -2364,6 +2388,8 @@ class StellaSoraPlugin(MaiBotPlugin):
                     stage="cancel",
                     error="已取消，未发布新代",
                     error_code="cancelled",
+                    old_generation_ready=old_ready,
+                    previous_last_verified=prev_last_ver,
                 )
 
             if self._what_embedding_enabled():
@@ -2376,6 +2402,34 @@ class StellaSoraPlugin(MaiBotPlugin):
                     embed_fn=self.ctx.llm.embed,
                     stop_event=stop_event,
                 )
+                if vec_out.failure_code:
+                    if vec_out.failure_code == "cancelled":
+                        return what_library.RefreshResult(
+                            status=what_library.STATUS_CANCELLED,
+                            stage="cancel",
+                            error="已取消，未发布新代",
+                            error_code="cancelled",
+                            old_generation_ready=old_ready,
+                            previous_last_verified=prev_last_ver,
+                        )
+                    if hasattr(prep.result, "source_policy"):
+                        return what_library.RefreshResult(
+                            status=what_library.STATUS_FAILED,
+                            stage="embed",
+                            error=vec_out.degraded_reason or vec_out.failure_code,
+                            error_code=vec_out.failure_code,
+                            old_generation_ready=old_ready,
+                            previous_last_verified=prev_last_ver,
+                            source_policy=prep.result.source_policy,
+                        )
+                    return what_library.RefreshResult(
+                        status=what_library.STATUS_FAILED,
+                        stage="embed",
+                        error=vec_out.degraded_reason or vec_out.failure_code,
+                        error_code=vec_out.failure_code,
+                        old_generation_ready=old_ready,
+                        previous_last_verified=prev_last_ver,
+                    )
                 fp_dict = vec_out.fingerprint.as_dict() if vec_out.fingerprint else {}
                 commit_kwargs: Dict[str, Any] = {
                     "faiss_staging_path": vec_out.faiss_staging_path,
@@ -2396,15 +2450,41 @@ class StellaSoraPlugin(MaiBotPlugin):
                     "embed_computed": 0,
                     "embed_failed": 0,
                 }
-            return await asyncio.to_thread(
-                library.commit_prepared_with_lease,
-                prep,
-                should_stop=stop_event.is_set,
-                progress=self._what_progress_sink,
-                **commit_kwargs,
+            active_fut = asyncio.ensure_future(
+                asyncio.to_thread(
+                    library.commit_prepared_with_lease,
+                    prep,
+                    should_stop=stop_event.is_set,
+                    progress=self._what_progress_sink,
+                    **commit_kwargs,
+                )
             )
+            self._retire_what_future(active_fut)
+            result = await asyncio.shield(active_fut)
+            active_fut = None
+            return result
+        except asyncio.CancelledError:
+            stop_event.set()
+            raise
         finally:
-            if acquired:
+            if active_fut is not None and not active_fut.done():
+                stop_event.set()
+                while not active_fut.done():
+                    try:
+                        await asyncio.shield(active_fut)
+                    except asyncio.CancelledError:
+                        pass
+            if active_fut is not None and active_fut.done() and not active_fut.cancelled():
+                _ = active_fut.exception()
+            if (
+                not acquired
+                and acquire_fut is not None
+                and acquire_fut.done()
+                and not acquire_fut.cancelled()
+                and acquire_fut.exception() is None
+            ):
+                library, acquired = acquire_fut.result()
+            if acquired and library is not None:
                 library.release_write_lease()
 
     def _what_acquire_lease_sync(self) -> Tuple["what_library.WhatLibrary", bool]:
@@ -2451,6 +2531,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             "wiki": "WIKI",
             "build": "建库",
             "verify": "校验",
+            "embed": "向量",
             "publish": "发布",
             "cancel": "收尾",
         }.get(stage, stage or "未知")
@@ -3307,8 +3388,14 @@ class StellaSoraPlugin(MaiBotPlugin):
                 fresh_str = f"新鲜（约 {age_h:.1f}h）"
             else:
                 fresh_str = "时效未知"
+            source_policy = gen.source_policy if hasattr(gen, "source_policy") else None
+            policy_part = (
+                f"，策略={source_policy or '未知'}"
+                if (source_policy or gen.schema_version >= 3)
+                else ""
+            )
             gen_line = (
-                f"  - 资料库：{gen.name}（{gen.articles} 篇，schema={gen.schema_version}，"
+                f"  - 资料库：{gen.name}（{gen.articles} 篇，schema={gen.schema_version}{policy_part}，"
                 f"截至 {ver_str}，{fresh_str}）"
             )
 

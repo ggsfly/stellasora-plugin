@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """xtlrwiki（星塔旅人 WIKI）采集器：MediaWiki API → 可复跑快照。
 
-只做采集：不建库、不写正式库、不接 `/st_update`，不碰 GameKee。枚举范围只有
-ns3000/3002/3004 三族详情页；第三方养成计算器（wiki.biligame.com）是本插件之外的
-跳转工具，这里既不枚举也不发任何请求。
+只做采集：不建库、不写正式库、不接 `/st_update`，不碰 GameKee。生产模式默认仅采集
+活动两族（ns3000 旅人详情、ns3004 道具详情），遵循 `what_source_policy.SOURCE_POLICY`；
+历史 ns3002（秘纹详情）仅保留在 `NAMESPACE_SPECS` / `ALL_NAMESPACE_SPECS` 供历史诊断
+使用（须显式传 `allow_partial=True` 且产物明示不可供生产建代）。第三方养成计算器
+（wiki.biligame.com）是本插件之外的跳转工具，这里既不枚举也不发任何请求。
 
-为什么这样省流量：旅人详情单页正文约 100 KB，三族合计数 MB，整轮无脑重拉既慢又浪费。
+为什么这样省流量：旅人详情单页正文约 100 KB，整轮无脑重拉既慢又浪费。
 流程拆成「先轻量查清单和修订号 → 同修订复用已验正文 → 只拉变更页正文」：
 
   1. 轻量清单：`list=allpages` 取 pageid/标题/命名空间，不带正文。
@@ -16,12 +18,15 @@ ns3000/3002/3004 三族详情页；第三方养成计算器（wiki.biligame.com�
      `revisions[0].slots.main.content` 里的内层 JSON 文本。
 
 续页：完整透传 API 返回的整个 `continue` 对象（可能同时含 `gapcontinue` 与 `continue`
-等多个键）直到没有 `continue`。旅人正文大，一批 8 页；秘纹、道具各 50 页。
+等多个键）直到没有 `continue`。旅人正文大，一批 8 页；道具 50 页。
 
 断点与安全：
+  - 预检保护（A4）：在任何写入、剪枝或上游请求之前校验现存 `manifest.json` /
+    `checkpoint.json` 的 `source_policy` 与命名空间集合；若检测到旧三族快照或不兼容
+    外来目录，立即以 `source_policy_mismatch` 拒绝，绝不改动旧文件、不删 `ns3002`
+    正文、不发网络请求。
   - 正文按修订号命名落盘（`pages/ns<N>/<pageid>.r<revid>.json`），中断不会覆盖上一代正文；
-    `manifest.json` 只在整轮全部校验通过后原子替换，所以中断永远保留上一份完整可重放的
-    快照，不会留下「半份清单」。
+    生产路径默认不剪枝旧正文；`manifest.json` 只在整轮全部校验通过后原子替换。
   - `checkpoint.json` 每批原子更新，重跑据此续抓：已抓到的页不再请求正文。
   - 续页标记失效时（MediaWiki 会忽略无效标记、从头发，表现为同一个 pageid 又出现）重扫
     清单一次；重扫后仍不自洽就整轮失败。
@@ -54,6 +59,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import net_common  # noqa: E402
+import what_source_policy  # noqa: E402
 
 SOURCE = "xtlrwiki"
 API_BASE = "https://www.xtlrwiki.cc/api.php"
@@ -365,6 +371,10 @@ NAMESPACE_SPECS: Dict[int, NamespaceSpec] = {
     3002: NamespaceSpec(3002, "秘纹详情", "秘纹详情:", 50),
     3004: NamespaceSpec(3004, "道具详情", "道具详情:", 50),
 }
+ALL_NAMESPACE_SPECS: Dict[int, NamespaceSpec] = NAMESPACE_SPECS
+ACTIVE_NAMESPACE_SPECS: Dict[int, NamespaceSpec] = {
+    ns: NAMESPACE_SPECS[ns] for ns in sorted(what_source_policy.ACTIVE_WIKI_NAMESPACES)
+}
 
 
 # ---------------------------------------------------------------- 快照数据结构
@@ -424,6 +434,8 @@ class Snapshot:
     namespaces: List[Dict[str, Any]]
     totals: Dict[str, Any]
     anomalies: List[Dict[str, Any]]
+    source_policy: Optional[str] = None
+    partial: Optional[bool] = None
 
     def by_namespace(self, ns: int) -> List[PageRecord]:
         return [record for record in self.pages if record.ns == ns]
@@ -485,6 +497,8 @@ def load_snapshot(root: Path, *, verify: bool = True) -> Snapshot:
             raise SnapshotError(f"清单 pageid 重复: {record.pageid}")
         seen.add(record.pageid)
         pages.append(record)
+    raw_policy = payload.get("source_policy")
+    raw_partial = payload.get("partial")
     snapshot = Snapshot(
         root=root,
         source=str(payload.get("source")),
@@ -494,6 +508,8 @@ def load_snapshot(root: Path, *, verify: bool = True) -> Snapshot:
         namespaces=list(payload.get("namespaces") or []),
         totals=dict(payload.get("totals") or {}),
         anomalies=list(payload.get("anomalies") or []),
+        source_policy=raw_policy if isinstance(raw_policy, str) else None,
+        partial=raw_partial if isinstance(raw_partial, bool) else None,
     )
     if verify:
         for record in snapshot.pages:
@@ -519,6 +535,8 @@ def replay_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "schema": SCHEMA,
         "source": snapshot.source,
+        "source_policy": snapshot.source_policy,
+        "partial": snapshot.partial,
         "api_base": snapshot.api_base,
         "generated_at": snapshot.generated_at,
         "namespaces": snapshot.namespaces,
@@ -561,11 +579,18 @@ class CollectReport:
     retries: int
     rescans: int
     resumed: bool
+    source_policy: Optional[str] = None
+    partial: bool = False
+    production_usable: bool = True
+    non_production_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "snapshot": self.snapshot,
             "published": self.published,
+            "source_policy": self.source_policy,
+            "partial": self.partial,
+            "production_usable": self.production_usable,
             "generated_at": self.generated_at,
             "totals": self.totals,
             "namespaces": self.namespaces,
@@ -575,6 +600,9 @@ class CollectReport:
             "rescans": self.rescans,
             "resumed": self.resumed,
         }
+        if self.non_production_reason:
+            payload["non_production_reason"] = self.non_production_reason
+        return payload
 
 
 @dataclass
@@ -604,15 +632,32 @@ class Collector:
         specs: Optional[Dict[int, NamespaceSpec]] = None,
         rescans: int = DEFAULT_RESCANS,
         allow_partial: bool = False,
+        prune_stale: bool = False,
     ) -> None:
         self.root = Path(snapshot_dir)
         self.client = client or WikiClient()
-        self.specs = dict(specs or NAMESPACE_SPECS)
+        self.specs = dict(ACTIVE_NAMESPACE_SPECS) if specs is None else dict(specs)
         self.namespace_order = sorted(self.specs)
         self.rescans = rescans
         self.allow_partial = allow_partial
+        self.prune_stale = prune_stale
         self.anomalies: List[Dict[str, Any]] = []
         self.rescan_count = 0
+        self._preflight_passed = False
+        self.production_usable = (
+            not self.allow_partial
+            and set(self.namespace_order) == set(what_source_policy.ACTIVE_WIKI_NAMESPACES)
+        )
+
+    def _effective_source_policy(self) -> Optional[str]:
+        if set(self.namespace_order) & set(what_source_policy.DEPRECATED_WIKI_NAMESPACES):
+            return None
+        return what_source_policy.SOURCE_POLICY
+
+    def _non_production_reason(self) -> Optional[str]:
+        if self.production_usable:
+            return None
+        return "历史诊断或部分采集输出，非生产可用，不可供生产建代"
 
     # ------------------------------------------------------------ 入口
 
@@ -621,15 +666,19 @@ class Collector:
 
         传输/契约类失败在这里统一收敛成 CollectFailed（原因码见 `_reason_for`），原始异常
         留在 `__cause__` 上：调用方只需判断「有没有拿到已发布的完整代」，不会误用半份结果。
+        预检阶段拒绝（如 `source_policy_mismatch`）绝不覆写既有报告或删改旧文件。
         """
+        self._preflight_passed = False
         try:
             return self._collect()
         except CollectFailed as exc:
-            self._write_failure_report(exc.reason, exc.message)
+            if self._preflight_passed:
+                self._write_failure_report(exc.reason, exc.message)
             raise
         except WikiError as exc:
             reason = _reason_for(exc)
-            self._write_failure_report(reason, str(exc))
+            if self._preflight_passed:
+                self._write_failure_report(reason, str(exc))
             raise CollectFailed(reason, str(exc), self._report()) from exc
 
     def _write_failure_report(self, reason: str, message: str) -> None:
@@ -647,11 +696,13 @@ class Collector:
             pass
 
     def _collect(self) -> CollectReport:
-        self.root.mkdir(parents=True, exist_ok=True)
-        previous = self._load_previous()
+        self._validate_existing_state()
         self._require_full_coverage()
+        previous = self._load_previous()
         checkpoint = self._load_checkpoint()
         known = self._known_records(previous, checkpoint)
+        self._preflight_passed = True
+        self.root.mkdir(parents=True, exist_ok=True)
         records: Dict[int, PageRecord] = {}
         review: List[Dict[str, Any]] = []
         totals = {"pages": 0, "reused": 0, "fetched": 0, "removed": 0}
@@ -690,19 +741,29 @@ class Collector:
             totals["removed"] += len(removed)
 
         self._check_coverage(totals, records)
-        manifest = {
+        is_partial = bool(
+            self.allow_partial
+            or set(self.namespace_order) != set(what_source_policy.ACTIVE_WIKI_NAMESPACES)
+        )
+        non_prod_reason = self._non_production_reason()
+        manifest: Dict[str, Any] = {
             "schema": SCHEMA,
             "source": SOURCE,
+            "source_policy": self._effective_source_policy(),
             "api_base": self.client.api_base,
             "generated_at": _now_iso(),
-            "partial": self.allow_partial,
+            "partial": is_partial,
+            "production_usable": self.production_usable,
             "namespaces": review,
             "totals": totals,
             "anomalies": self.anomalies,
             "pages": [records[pageid].to_dict() for pageid in sorted(records)],
         }
+        if non_prod_reason:
+            manifest["non_production_reason"] = non_prod_reason
         self._write_manifest(manifest)
-        self._prune(records)
+        if self.prune_stale:
+            self._prune(records)
         report = CollectReport(
             snapshot=str(self.root),
             published=True,
@@ -714,6 +775,10 @@ class Collector:
             retries=self.client.retries,
             rescans=self.rescan_count,
             resumed=checkpoint is not None,
+            source_policy=manifest["source_policy"],
+            partial=is_partial,
+            production_usable=self.production_usable,
+            non_production_reason=non_prod_reason,
         )
         self._write_run_report(report)
         self._clear_checkpoint()
@@ -1090,18 +1155,133 @@ class Collector:
             fetched_at=_now_iso(),
         )
 
-    # ------------------------------------------------------------ 落盘
+    # ------------------------------------------------------------ 落盘与预检
+
+    def _validate_existing_state(self) -> None:
+        """A4 预检：在写文件、剪枝或发请求之前校验现存快照与断点策略。"""
+        expected_policy = self._effective_source_policy()
+        expected_active = set(what_source_policy.ACTIVE_WIKI_NAMESPACES)
+
+        manifest_path = self.root / MANIFEST_NAME
+        if manifest_path.exists():
+            try:
+                manifest_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise CollectFailed(
+                    "previous_snapshot_invalid",
+                    f"上一代快照清单不可读，拒绝在其上继续（请人工移至备份目录后再重跑）: {exc}",
+                    self._report(),
+                ) from exc
+            if not isinstance(manifest_payload, dict):
+                raise CollectFailed(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    f"现有快照清单结构异常（非对象）：{manifest_path}；请操作员人工移至备份目录后再重跑",
+                    self._report(),
+                )
+            if manifest_payload.get("source") != SOURCE or manifest_payload.get("schema") != SCHEMA:
+                raise CollectFailed(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    f"现有快照 {manifest_path} 来源或 schema 不匹配（source={manifest_payload.get('source')!r}, "
+                    f"schema={manifest_payload.get('schema')!r}）；请操作员人工移至备份目录后再重跑",
+                    self._report(),
+                )
+            existing_policy = manifest_payload.get("source_policy")
+            if existing_policy != expected_policy:
+                raise CollectFailed(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    f"现有快照 {manifest_path} 来源策略不匹配（source_policy={existing_policy!r}，"
+                    f"当前要求 {expected_policy!r}）；请操作员人工移至备份目录后再重跑",
+                    self._report(),
+                )
+            manifest_ns: Set[int] = set()
+            for row in manifest_payload.get("namespaces") or []:
+                if isinstance(row, dict) and isinstance(row.get("ns"), int) and not isinstance(row.get("ns"), bool):
+                    manifest_ns.add(int(row["ns"]))
+            for item in manifest_payload.get("pages") or []:
+                if isinstance(item, dict) and isinstance(item.get("ns"), int) and not isinstance(item.get("ns"), bool):
+                    manifest_ns.add(int(item["ns"]))
+            if not self.allow_partial:
+                if manifest_payload.get("partial") is True or manifest_ns != expected_active:
+                    raise CollectFailed(
+                        what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                        f"现有快照 {manifest_path} 命名空间集合或 partial 标志不符"
+                        f"（namespaces={sorted(manifest_ns)}, partial={manifest_payload.get('partial')!r}，"
+                        f"当前要求 {sorted(expected_active)}）；请操作员人工移至备份目录后再重跑",
+                        self._report(),
+                    )
+
+        checkpoint_path = self.root / CHECKPOINT_NAME
+        if checkpoint_path.exists():
+            try:
+                cp_payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise CollectFailed(
+                    "checkpoint_invalid",
+                    f"断点文件不可读（请人工确认并移走或清理后重跑）: {checkpoint_path}: {exc}",
+                    self._report(),
+                ) from exc
+            if not isinstance(cp_payload, dict):
+                raise CollectFailed(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    f"断点文件结构异常（非对象）：{checkpoint_path}；请操作员人工移至备份目录后再重跑",
+                    self._report(),
+                )
+            if cp_payload.get("source") != SOURCE or cp_payload.get("source_policy") != expected_policy:
+                raise CollectFailed(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    f"现有断点 {checkpoint_path} 来源策略不匹配（source={cp_payload.get('source')!r}, "
+                    f"source_policy={cp_payload.get('source_policy')!r}，当前要求 {expected_policy!r}）；"
+                    "请操作员人工移至备份目录后再重跑",
+                    self._report(),
+                )
+            cp_ns: Set[int] = set()
+            for ns_item in cp_payload.get("namespaces") or []:
+                if isinstance(ns_item, int) and not isinstance(ns_item, bool):
+                    cp_ns.add(int(ns_item))
+            if not self.allow_partial and cp_ns and cp_ns != expected_active:
+                raise CollectFailed(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    f"现有断点 {checkpoint_path} 命名空间集合不匹配（{sorted(cp_ns)} != {sorted(expected_active)}）；"
+                    "请操作员人工移至备份目录后再重跑",
+                    self._report(),
+                )
+            record_ns: Set[int] = set()
+            for rec_item in cp_payload.get("records") or []:
+                if isinstance(rec_item, dict) and isinstance(rec_item.get("ns"), int) and not isinstance(rec_item.get("ns"), bool):
+                    record_ns.add(int(rec_item["ns"]))
+            allowed_ns = set(self.specs) if self.allow_partial else expected_active
+            if record_ns - allowed_ns:
+                raise CollectFailed(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    f"现有断点 {checkpoint_path} 含非允许命名空间 {sorted(record_ns - allowed_ns)}；"
+                    "请操作员人工移至备份目录后再重跑",
+                    self._report(),
+                )
+
+        if not self.allow_partial:
+            for deprecated_ns in sorted(what_source_policy.DEPRECATED_WIKI_NAMESPACES):
+                deprecated_dir = self.root / PAGES_DIR / f"ns{deprecated_ns}"
+                if deprecated_dir.exists():
+                    raise CollectFailed(
+                        what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                        f"快照目录含历史命名空间目录 {deprecated_dir}；请操作员人工移至备份目录后再重跑",
+                        self._report(),
+                    )
 
     def _require_full_coverage(self) -> None:
-        """三族必须一起采，否则产出的是「缩水清单」——那正是不能发布的部分成功。
-
-        没有上一代时同样要求齐全：首轮只交一族就标成完整快照，下游无从分辨。要单独采
-        某一族做实验，显式传 `allow_partial=True`，清单会如实记下 `partial: true`。
-        """
+        """生产模式仅允许活动两族一起采，禁止缩水清单或包含已弃用命名空间。"""
         if self.allow_partial:
             return
         wanted = set(self.namespace_order)
-        expected = set(NAMESPACE_SPECS)
+        expected = set(ACTIVE_NAMESPACE_SPECS)
+        unexpected = wanted - expected
+        if unexpected:
+            raise CollectFailed(
+                what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                f"请求包含非活动命名空间 {sorted(unexpected)}（当前策略 {what_source_policy.SOURCE_POLICY} "
+                f"仅允许 {sorted(expected)}）；历史诊断请显式传 allow_partial=True 且产物不可供生产建代",
+                self._report(),
+            )
         if wanted != expected:
             raise CollectFailed(
                 "partial_namespace_request",
@@ -1124,20 +1304,28 @@ class Collector:
         )
 
     def _prune(self, records: Dict[int, PageRecord]) -> None:
-        """清掉新清单未引用的正文文件（旧代/撤页遗留）。清单已提交，删不掉也不影响读取。"""
+        """仅在显式开启 `prune_stale=True` 时清理本次采集命名空间内的未引用旧正文。"""
+        if not self.prune_stale:
+            return
         keep = {record.body_path for record in records.values()}
         pages_dir = self.root / PAGES_DIR
         if not pages_dir.exists():
             return
-        for path in sorted(pages_dir.rglob("*.json")):
-            if path.relative_to(self.root).as_posix() in keep:
+        for ns in self.namespace_order:
+            if ns not in what_source_policy.ACTIVE_WIKI_NAMESPACES:
                 continue
-            try:
-                path.unlink()
-            except OSError as exc:
-                self.anomalies.append(
-                    {"code": "prune_failed", "detail": {"path": str(path), "message": str(exc)}}
-                )
+            ns_dir = pages_dir / f"ns{ns}"
+            if not ns_dir.exists():
+                continue
+            for path in sorted(ns_dir.rglob("*.json")):
+                if path.relative_to(self.root).as_posix() in keep:
+                    continue
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    self.anomalies.append(
+                        {"code": "prune_failed", "detail": {"path": str(path), "message": str(exc)}}
+                    )
 
     def _write_run_report(self, report: CollectReport) -> None:
         net_common.atomic_write(
@@ -1173,13 +1361,19 @@ class Collector:
                 f"断点文件不可读（原子写不该出现这种情况，请人工确认后删除）: {path}: {exc}",
                 self._report(),
             ) from exc
-        if not isinstance(payload, dict) or payload.get("source") != SOURCE:
-            raise CollectFailed("checkpoint_invalid", f"断点文件结构不对: {path}", self._report())
+        if (
+            not isinstance(payload, dict)
+            or payload.get("source") != SOURCE
+            or payload.get("source_policy") != self._effective_source_policy()
+        ):
+            raise CollectFailed("checkpoint_invalid", f"断点文件结构或策略不对: {path}", self._report())
         return payload
 
     def _save_checkpoint(self, records: Dict[int, PageRecord]) -> None:
         payload = {
             "source": SOURCE,
+            "source_policy": self._effective_source_policy(),
+            "namespaces": list(self.namespace_order),
             "api_base": self.client.api_base,
             "updated_at": _now_iso(),
             "records": [records[pageid].to_dict() for pageid in sorted(records)],
@@ -1194,6 +1388,10 @@ class Collector:
             path.unlink()
 
     def _report(self) -> CollectReport:
+        is_partial = bool(
+            self.allow_partial
+            or set(self.namespace_order) != set(what_source_policy.ACTIVE_WIKI_NAMESPACES)
+        )
         return CollectReport(
             snapshot=str(self.root),
             published=False,
@@ -1205,14 +1403,26 @@ class Collector:
             retries=self.client.retries,
             rescans=self.rescan_count,
             resumed=False,
+            source_policy=self._effective_source_policy(),
+            partial=is_partial,
+            production_usable=self.production_usable,
+            non_production_reason=self._non_production_reason(),
         )
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{time.time_ns()}.tmp")
-    temp.write_bytes(data)
-    temp.replace(path)
+    try:
+        temp.write_bytes(data)
+        temp.replace(path)
+    except BaseException:
+        if temp.exists():
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def _reason_for(exc: WikiError) -> str:
@@ -1293,9 +1503,10 @@ def collect_snapshot(
     *,
     client: Optional[WikiClient] = None,
     specs: Optional[Dict[int, NamespaceSpec]] = None,
+    allow_partial: bool = False,
 ) -> CollectReport:
     """采集一份完整快照；失败抛 CollectFailed 且不改动已有 manifest。"""
-    return Collector(snapshot_dir, client=client, specs=specs).collect()
+    return Collector(snapshot_dir, client=client, specs=specs, allow_partial=allow_partial).collect()
 
 
 # ---------------------------------------------------------------- CLI
@@ -1313,11 +1524,12 @@ def _namespace_specs(namespaces: Sequence[int]) -> Dict[int, NamespaceSpec]:
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
-    # 三族一起采：跑单族会产出缩水清单，不能提交。
+    # 生产默认只采活动两族；传非活动族或单族需显式 --allow-partial 且明示非生产可用。
     collector = Collector(
         Path(args.snapshot),
         client=WikiClient(max_retries=args.max_retries),
         specs=_namespace_specs(args.namespaces),
+        allow_partial=bool(args.allow_partial),
     )
     try:
         report = collector.collect()
@@ -1335,9 +1547,15 @@ def cmd_collect(args: argparse.Namespace) -> int:
             f"重抓 {item['fetched']}，撤页 {len(item['removed'])}"
         )
     print(
-        f"合计 {report.totals['pages']} 页；请求 {report.requests_by_kind}；"
-        f"重试 {report.retries} 次；重扫 {report.rescans} 次；快照 {report.snapshot}"
+        f"合计 {report.totals['pages']} 页；策略 {report.source_policy or '非生产'}；"
+        f"请求 {report.requests_by_kind}；重试 {report.retries} 次；重扫 {report.rescans} 次；"
+        f"快照 {report.snapshot}"
     )
+    if not report.production_usable:
+        print(
+            f"[WARN] 非生产可用：{report.non_production_reason or '不可供生产建代'}",
+            file=sys.stderr,
+        )
     return EXIT_OK
 
 
@@ -1354,9 +1572,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     counts: Dict[int, int] = {}
     for record in snapshot.pages:
         counts[record.ns] = counts.get(record.ns, 0) + 1
+    policy_label = snapshot.source_policy or "无策略"
+    non_prod = (
+        snapshot.source_policy != what_source_policy.SOURCE_POLICY
+        or snapshot.partial is not False
+        or set(counts) != set(what_source_policy.ACTIVE_WIKI_NAMESPACES)
+    )
+    suffix = " [非生产可用/不可供生产建代]" if non_prod else ""
     print(
-        f"快照 {snapshot.generated_at}（{snapshot.source}）："
-        f"共 {len(snapshot.pages)} 页 {dict(sorted(counts.items()))}"
+        f"快照 {snapshot.generated_at}（{snapshot.source}, 策略={policy_label}）："
+        f"共 {len(snapshot.pages)} 页 {dict(sorted(counts.items()))}{suffix}"
     )
     return EXIT_OK
 
@@ -1383,7 +1608,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="xtlrwiki 三族详情采集器（只采集，不建库）")
+    parser = argparse.ArgumentParser(description="xtlrwiki 活动两族详情采集器（ns3000/3004，只采集，不建库）")
     parser.add_argument("--snapshot", default=str(DEFAULT_SNAPSHOT))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1392,10 +1617,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--namespaces",
         type=int,
         nargs="+",
-        default=sorted(NAMESPACE_SPECS),
+        default=sorted(ACTIVE_NAMESPACE_SPECS),
         choices=sorted(NAMESPACE_SPECS),
     )
     p_collect.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
+    p_collect.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="显式允许部分/历史诊断采集（产物非生产可用，不可供生产建代）",
+    )
     p_collect.set_defaults(func=cmd_collect)
 
     p_verify = sub.add_parser("verify", help="校验快照完整性（离线）")

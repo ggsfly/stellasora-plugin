@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import hashlib
@@ -26,6 +26,7 @@ import sqlite3
 import unicodedata
 
 import what_cards
+import what_source_policy
 
 if TYPE_CHECKING:
     from what_parse import ParsedArticle, ParsedWikiPage
@@ -62,9 +63,8 @@ SOURCE_XTLRWIKI = "xtlrwiki"
 SOURCES = (SOURCE_GAMEKEE, SOURCE_XTLRWIKI)
 
 # 内部文章 ID 分配：`9_<ns>*SPAN + pageid`，与 GameKee 现网 ID（六位整数）不可能撞号。
-# 区间容量按 MediaWiki 实际 pageid 量级留足（现网三族 pageid 仍是四位数）。
-WIKI_CONTENT_ID_BASE = 9_000_000_000
-WIKI_CONTENT_ID_NS_SPAN = 10_000_000
+WIKI_CONTENT_ID_BASE = what_source_policy.WIKI_CONTENT_ID_BASE
+WIKI_CONTENT_ID_NS_SPAN = what_source_policy.WIKI_CONTENT_ID_NS_SPAN
 
 # 跨源同口径相悖时的唯一对外值来源（计划 §6）。数值越大优先级越高。
 SOURCE_PRIORITY = {SOURCE_GAMEKEE: 1, SOURCE_XTLRWIKI: 2}
@@ -968,6 +968,50 @@ def add_internal_note(
     )
 
 
+def _validate_write_boundary(
+    articles: Sequence["ParsedArticle"],
+    wiki_pages: Sequence["ParsedWikiPage"],
+) -> None:
+    """生产写入边界闸门（C3）：严拒任何非活动 wiki 命名空间与 wiki 秘纹入库。"""
+    for art in articles:
+        cid = int(art.content_id)
+        split = split_wiki_content_id(cid)
+        if split is not None:
+            ns, _pageid = split
+            if ns in what_source_policy.DEPRECATED_WIKI_NAMESPACES:
+                raise what_source_policy.SourcePolicyError(
+                    what_source_policy.ERR_WIKI_SIGIL_CONTAMINATION,
+                    f"生产写入拒绝落入弃用 wiki 秘纹区间的 article.content_id={cid} (ns{ns})",
+                )
+            raise what_source_policy.SourcePolicyError(
+                what_source_policy.ERR_WIKI_UNEXPECTED_NAMESPACE,
+                f"生产写入拒绝占用 xtlrwiki 保留区间的 article.content_id={cid} (ns{ns})",
+            )
+
+    for page in wiki_pages:
+        ns = int(page.namespace)
+        cid = wiki_content_id(ns, page.pageid)
+        if (
+            ns in what_source_policy.DEPRECATED_WIKI_NAMESPACES
+            or page.kind == "sigil"
+            or (
+                what_source_policy.DEPRECATED_SIGIL_CID_MIN
+                <= cid
+                < what_source_policy.DEPRECATED_SIGIL_CID_MAX
+            )
+        ):
+            raise what_source_policy.SourcePolicyError(
+                what_source_policy.ERR_WIKI_SIGIL_CONTAMINATION,
+                f"生产写入拒绝非活动 wiki 秘纹页面: ns{ns} pageid={page.pageid} kind={page.kind!r}",
+            )
+        if ns not in what_source_policy.ACTIVE_WIKI_NAMESPACES:
+            raise what_source_policy.SourcePolicyError(
+                what_source_policy.ERR_WIKI_UNEXPECTED_NAMESPACE,
+                f"生产写入拒绝非活动 wiki 命名空间: ns{ns} pageid={page.pageid}"
+                f" (仅允许 {sorted(what_source_policy.ACTIVE_WIKI_NAMESPACES)})",
+            )
+
+
 def insert_articles(
     conn: sqlite3.Connection,
     articles: Sequence["ParsedArticle"],
@@ -981,12 +1025,15 @@ def insert_articles(
     last_checked_at: Optional[str] = None,
     wiki_pages: Optional[Sequence["ParsedWikiPage"]] = None,
 ) -> BuildStats:
-    """把 GameKee `ParsedArticle` 与 xtlrwiki `ParsedWikiPage` 写进同一个查询库。
+    """把 GameKee `ParsedArticle` 与现役两族 xtlrwiki `ParsedWikiPage` 写进同一个查询库。
 
     GameKee 路径保持原行为（含合并页、CV/卡池投影、目录合集）；wiki 页面走
     `_ingest_wiki_pages`，两者共用 `FactWriter` 做「规范实体 + 字段 + 档位」去重、
-    双出处与跨源覆盖。礼物关联与身份歧义在正式写入前先裁决，失败即抛异常，不落半份数据。
+    双出处与跨源覆盖。非活动 wiki 命名空间、礼物关联与身份歧义在正式写入前先裁决，
+    失败即抛异常，不落半份数据。
     """
+    wiki_seq = list(wiki_pages or ())
+    _validate_write_boundary(articles, wiki_seq)
     conn_cfg = connections if connections is not None else what_cards.load_connections()
     trad_cids_set: Set[int] = {int(x) for x in (trad_notice_cids or ())}
     disc_map: Dict[int, str] = {int(k): str(v) for k, v in (discovery_sources or {}).items()}
@@ -1001,7 +1048,6 @@ def insert_articles(
     )
     seen_levels: Set[int] = set()
     indexed_cids: Set[int] = {int(a.content_id) for a in articles}
-    wiki_seq = list(wiki_pages or ())
     for page in wiki_seq:
         indexed_cids.add(wiki_content_id(page.namespace, page.pageid))
     facts = FactWriter(conn, stats)
@@ -1299,7 +1345,7 @@ def insert_articles(
             for cv in art.cv_rows:
                 cv_records.append((cid, cv))
 
-    # 3. xtlrwiki 三族：先按完整道具页建索引，礼物关联与身份裁决通过后才继续
+    # 3. xtlrwiki 现役两族：先按完整道具页建索引，礼物关联与身份裁决通过后才继续
     if wiki_seq:
         _ingest_wiki_pages(conn, wiki_seq, facts=facts, stats=stats, connections=conn_cfg)
 
@@ -1424,18 +1470,33 @@ def insert_articles(
     stats.rag_docs = docs_n
     stats.rag_chunks = chunks_n
     stats.levels_seen = sorted(seen_levels)
+    conn.executemany(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)",
+        [
+            ("source_policy", json.dumps(what_source_policy.SOURCE_POLICY, ensure_ascii=False)),
+            (
+                "source_mode",
+                json.dumps(
+                    what_source_policy.SOURCE_MODE_DUAL
+                    if wiki_seq
+                    else what_source_policy.SOURCE_MODE_GAMEKEE_ONLY,
+                    ensure_ascii=False,
+                ),
+            ),
+        ],
+    )
     return stats
 
 
-# ---------------------------------------------------------------- xtlrwiki 三族入同一库
+# ---------------------------------------------------------------- xtlrwiki 现役两族入同一库
 
 
 # 跨源实体候选：wiki 实体按「实体类型 + 完整规范名」匹配 GameKee 同类型实体。类型必参与，
 # 同名不自动合并；命中恰一个才绑定，命中多个登记身份歧义。
-_WIKI_ENTITY_KIND = {"traveler": "traveler", "sigil": "sigil", "item": "item"}
+_WIKI_ENTITY_KIND = {"traveler": "traveler", "item": "item"}
 
 # wiki 页面文档角色：道具页单独一类，避免与 GameKee 的 article 混。
-_WIKI_DOC_ROLE = {"traveler": "traveler", "sigil": "sigil", "item": "item"}
+_WIKI_DOC_ROLE = {"traveler": "traveler", "item": "item"}
 
 # 礼物 fact 只产这两类；类别名只进 internal_note。
 _GIFT_FACT_FIELD = {"prefer": "gift.prefer", "hate": "gift.hate"}
@@ -1587,10 +1648,11 @@ def _ingest_wiki_pages(
     stats: BuildStats,
     connections: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """三族 wiki 页面入查询库：稳定身份 → 实体 → 事实 → 礼物 → 块与文本。
+    """现役两族 wiki 页面入查询库：策略门禁 → 稳定身份 → 实体 → 事实 → 礼物 → 块与文本。
 
-    礼物关联或身份歧义不通过就抛异常，调用方因此不会提交半份数据。
+    非活动命名空间、礼物关联或身份歧义不通过就抛异常，调用方因此不会提交半份数据。
     """
+    _validate_write_boundary((), pages)
     wiki_links = _wiki_page_links(connections or {})
     item_index = build_wiki_item_index(pages)
     gift_rows = resolve_gift_relations(pages, item_index=item_index)
@@ -1861,7 +1923,7 @@ class WikiBodyIssue:
 
 @dataclass
 class WikiSnapshotLoad:
-    """一趟读出的三族快照：已加载清单、按清单顺序解析的页与正文问题。"""
+    """一趟读出的 wiki 快照：已加载清单、按清单顺序解析的页与正文问题。"""
 
     snapshot: "what_wiki_collect.Snapshot"
     pages: List["ParsedWikiPage"]
@@ -1870,10 +1932,10 @@ class WikiSnapshotLoad:
 
 @dataclass
 class WikiSnapshotFacts:
-    """快照的共用对账事实：三族页数、页级状态与撤页明细。
+    """快照的共用对账事实：基于 manifest.json 声明与两族校验的全部结果。
 
     在线（`what_library`）与离线（`what_offline`）都从这同一份事实出发，各自映射成
-    `_Stop` 或结构化报告；逐族声明计数、撤页计数这类离线独有的对账留在离线侧，不上线。
+    `_Stop` 或结构化报告；`issues` 来自 `what_source_policy.validate_wiki_snapshot`。
     """
 
     expected_namespaces: Tuple[int, ...]
@@ -1885,6 +1947,10 @@ class WikiSnapshotFacts:
     status_counts: Dict[str, int]
     not_ok: List["ParsedWikiPage"]
     removed: List[Dict[str, Any]]
+    issues: List[what_source_policy.WikiIssue] = field(default_factory=list)
+    source_policy: Optional[str] = None
+    partial: Optional[bool] = None
+    declared_namespaces: Tuple[int, ...] = ()
 
 
 def _wiki_unreadable_page(record: "what_wiki_collect.PageRecord", detail: str) -> "ParsedWikiPage":
@@ -1910,13 +1976,21 @@ def _wiki_unreadable_page(record: "what_wiki_collect.PageRecord", detail: str) -
     return page
 
 
+def _is_safe_rel_body_path(body_path: str) -> bool:
+    if not body_path or body_path.startswith("/") or body_path.startswith("\\"):
+        return False
+    normed = body_path.replace("\\", "/")
+    if ":" in normed.split("/")[0]:
+        return False
+    return all(part not in ("", ".", "..") for part in normed.split("/"))
+
+
 def load_wiki_snapshot(root: Path) -> WikiSnapshotLoad:
-    """一趟读出 xtlrwiki 三族快照：清单、逐页正文与页级解析状态。
+    """一趟读出 xtlrwiki 快照：清单（含 source/source_policy/partial/namespaces/totals）、逐页正文与解析状态。
 
     正文只读一遍：长度/哈希核对与 JSON 解析在同一次读取里完成（不再先做全量预扫）。
-    缺文件或与清单对不上的页进 `body_issues`（阻断项，但不在读页阶段抛出：在线报
-    `wiki_page_missing`、离线写结构化报告）；字节合法而 JSON 坏（或结构不合格）的页
-    留在 `pages` 里、各自带页级状态，由调用方据 `status` 裁决。
+    缺文件、非法相对路径或与清单对不上的页进 `body_issues`（阻断项，不在读页阶段抛出）；
+    字节合法而 JSON 坏（或结构不合格）的页留在 `pages` 里、各自带页级状态。
     """
     import what_parse
     import what_wiki_collect
@@ -1925,6 +1999,12 @@ def load_wiki_snapshot(root: Path) -> WikiSnapshotLoad:
     pages: List["ParsedWikiPage"] = []
     body_issues: List[WikiBodyIssue] = []
     for record in snapshot.pages:
+        if not _is_safe_rel_body_path(record.body_path):
+            body_issues.append(
+                WikiBodyIssue(record.ns, record.pageid, record.body_path, f"非法正文路径: {record.body_path!r}")
+            )
+            pages.append(_wiki_unreadable_page(record, f"非法正文路径: {record.body_path}"))
+            continue
         try:
             data = snapshot.read_bytes(record)
         except what_wiki_collect.SnapshotError as exc:
@@ -1962,17 +2042,7 @@ def load_wiki_snapshot(root: Path) -> WikiSnapshotLoad:
 
 
 def load_wiki_pages_from_snapshot(root: Path) -> List["ParsedWikiPage"]:
-    """从 P1 快照目录读出三族页面并解析（离线，零网络）。
-
-    给离线复跑与接线的一行入口：拿到 `wiki_pages` 后直接传给 `build_from_articles`。
-    解析状态（`ok` / `partial_parse` / `bad_json` …）原样写进 `article.availability`，
-    调用方据 `stats.status_counts` 决定是否发布。
-
-    逐页读正文而不走 `verify=True` 的全量校验：哈希与长度仍按清单核对，但**坏 JSON
-    记成该页自己的 `bad_json` 状态**而不是让整轮建库失败（计划 §7 阶段 1 的纪律）。
-    缺文件/字节不符同样按 `bad_json` 占位，所以本入口不会静默丢页；需要把「缺正文」
-    与「坏 JSON」分开裁决时用 `load_wiki_snapshot` 的 `body_issues`。
-    """
+    """从 P1 快照目录读出页面并解析（离线，零网络；生产建库前须再过 `validate_wiki_snapshot`）。"""
     return load_wiki_snapshot(root).pages
 
 
@@ -1981,18 +2051,20 @@ def audit_wiki_snapshot(
     *,
     expected_namespaces: Optional[Sequence[int]] = None,
 ) -> WikiSnapshotFacts:
-    """统计一份已加载快照的三族页数、页级状态与撤页明细。
+    """从 `manifest.json` 与已解析页核对两族快照并运行 `what_source_policy.validate_wiki_snapshot`。
 
-    只产出共用事实，不裁决发布：调用方按自己的失败模型映射（在线 `_Stop`、离线
-    结构化报告）。逐族声明计数与撤页计数对账是离线独有的校验，不在本函数里做。
+    不再仅从解析页反推命名空间集合：同时核对 `manifest.namespaces` 声明、`manifest.pages`
+    记录与解析页集、`partial is False`、`source_policy`、`totals` 及逐页状态。
     """
     import what_parse
 
     expected = (
-        tuple(expected_namespaces)
+        tuple(sorted(expected_namespaces))
         if expected_namespaces is not None
-        else (what_parse.WIKI_NS_TRAVELER, what_parse.WIKI_NS_SIGIL, what_parse.WIKI_NS_ITEM)
+        else tuple(sorted(what_source_policy.ACTIVE_WIKI_NAMESPACES))
     )
+    issues = what_source_policy.validate_wiki_snapshot(load)
+
     namespace_counts: Dict[int, int] = {}
     status_counts: Dict[str, int] = {}
     not_ok: List["ParsedWikiPage"] = []
@@ -2001,7 +2073,30 @@ def audit_wiki_snapshot(
         status_counts[page.status] = status_counts.get(page.status, 0) + 1
         if page.status != what_parse.STATUS_OK:
             not_ok.append(page)
-    declared_pages = load.snapshot.totals.get("pages")
+
+    declared_ns_set: Set[int] = set()
+    for row in load.snapshot.namespaces:
+        if isinstance(row, dict):
+            ns_val = row.get("ns")
+            if isinstance(ns_val, int) and not isinstance(ns_val, bool):
+                declared_ns_set.add(ns_val)
+    manifest_ns_set: Set[int] = {rec.ns for rec in load.snapshot.pages}
+    observed_ns = set(namespace_counts) | manifest_ns_set | declared_ns_set
+    covered_ns = set(namespace_counts) & manifest_ns_set & declared_ns_set
+
+    totals = load.snapshot.totals if isinstance(load.snapshot.totals, dict) else {}
+    declared_pages = totals.get("pages")
+    declared_pages_int = (
+        declared_pages
+        if isinstance(declared_pages, int) and not isinstance(declared_pages, bool)
+        else None
+    )
+    page_count_mismatch = (
+        declared_pages_int is None
+        or declared_pages_int != len(load.pages)
+        or declared_pages_int != len(load.snapshot.pages)
+        or any(issue.code == what_source_policy.ERR_WIKI_PAGE_COUNT_MISMATCH for issue in issues)
+    )
     removed = [
         item
         for row in load.snapshot.namespaces
@@ -2011,13 +2106,17 @@ def audit_wiki_snapshot(
     return WikiSnapshotFacts(
         expected_namespaces=expected,
         namespace_counts=namespace_counts,
-        unexpected_namespaces=sorted(set(namespace_counts) - set(expected)),
-        missing_namespaces=sorted(set(expected) - set(namespace_counts)),
-        declared_pages=declared_pages if isinstance(declared_pages, int) else None,
-        page_count_mismatch=isinstance(declared_pages, int) and declared_pages != len(load.pages),
+        unexpected_namespaces=sorted(observed_ns - set(expected)),
+        missing_namespaces=sorted(set(expected) - covered_ns),
+        declared_pages=declared_pages_int,
+        page_count_mismatch=page_count_mismatch,
         status_counts=status_counts,
         not_ok=not_ok,
         removed=removed,
+        issues=issues,
+        source_policy=load.snapshot.source_policy,
+        partial=load.snapshot.partial,
+        declared_namespaces=tuple(sorted(declared_ns_set)),
     )
 
 
@@ -2268,6 +2367,9 @@ def build_from_articles(
     """
     from pathlib import Path as _Path
 
+    wiki_seq = list(wiki_pages or ())
+    _validate_write_boundary(articles, wiki_seq)
+
     target = _Path(path)
     if target.exists():
         raise FileExistsError(f"目标库已存在，未覆盖：{target}")
@@ -2288,9 +2390,17 @@ def build_from_articles(
                 trad_notice_cids=trad_notice_cids,
                 connections=connections,
                 last_checked_at=last_checked_at,
-                wiki_pages=wiki_pages,
+                wiki_pages=wiki_seq,
             )
-            write_meta(conn, meta or {})
+            effective_meta = dict(meta or {})
+            effective_meta.setdefault("source_policy", what_source_policy.SOURCE_POLICY)
+            effective_meta.setdefault(
+                "source_mode",
+                what_source_policy.SOURCE_MODE_DUAL
+                if wiki_seq
+                else what_source_policy.SOURCE_MODE_GAMEKEE_ONLY,
+            )
+            write_meta(conn, effective_meta)
         conn.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('optimize')")
         conn.execute("INSERT INTO rag_fts(rag_fts) VALUES('optimize')")
         conn.commit()

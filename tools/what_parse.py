@@ -26,11 +26,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, urlsplit
 import hashlib
 import json
 import re
+import sys
+
+if __package__:
+    from . import what_sigil_contract
+else:
+    _HERE = Path(__file__).resolve().parent
+    if str(_HERE) not in sys.path:
+        sys.path.insert(0, str(_HERE))
+    import what_sigil_contract  # noqa: E402
+
+SigilParseError = what_sigil_contract.SigilParseError
 
 # ---------------------------------------------------------------- 状态与角色枚举
 
@@ -41,6 +53,7 @@ STATUS_EMPTY = "empty_content"
 STATUS_NO_TEXT = "no_extractable_text"   # 结构可枚举，但既无文字也无媒体
 STATUS_BAD_JSON = "bad_json"
 STATUS_UNKNOWN_SCHEMA = "unknown_schema"
+STATUS_SIGIL_ERROR = "sigil_parse_error"
 
 SCHEMA_ARRAY = "prosemirror"
 SCHEMA_TJMETA = "tjmeta"
@@ -556,6 +569,10 @@ class _Ctx:
         self.in_team_code_zone = False
         self.table_row: Optional[int] = None
         self.table_col: Optional[int] = None
+        # GameKee 秘纹效果块：按 (cid, axis) 验重与计顺序，绝不跨轴判重
+        self.sigil_keys_by_axis: Dict[str, Set[str]] = {}
+        self.sigil_axis_ordinals: Dict[str, int] = {}
+        self.sigil_block_seq: Dict[str, int] = {}
 
     def heading(self) -> str:
         return " / ".join(h for h in self.headings if h)
@@ -717,12 +734,13 @@ def _entity_from_tree(
     return "article", "", "missing"
 
 
-def parse_detail(
+def _parse_detail_core(
     detail: Dict[str, Any],
     *,
     tree_path: Optional[str] = None,
     list_item: Optional[Dict[str, Any]] = None,
     list_updated_at: Optional[int] = None,
+    catch_sigil_error: bool = False,
 ) -> ParsedArticle:
     """解析一份 `/v1/content/detail/{id}` 响应体（`data` 段）。"""
     data = detail
@@ -777,7 +795,25 @@ def parse_detail(
 
     if isinstance(doc, list):
         art.schema = SCHEMA_ARRAY
-        _parse_array(doc, ctx)
+        try:
+            _parse_array(doc, ctx)
+        except SigilParseError as exc:
+            if not catch_sigil_error:
+                raise
+            art.status = STATUS_SIGIL_ERROR
+            art.notes.append(
+                Note(
+                    exc.code,
+                    exc.path,
+                    (
+                        f"cid={exc.cid} source={art.source_url} "
+                        f"axis={exc.axis or '-'} effect_key={exc.effect_key or '-'} "
+                        f"level={exc.level if exc.level is not None else '-'} "
+                        f"path={exc.path or '/'}: {exc.detail}"
+                    ),
+                )
+            )
+            return art
         _extract_special_tables(doc, art)
     elif isinstance(doc, dict) and doc.get("__tjMeta"):
         art.schema = SCHEMA_TJMETA
@@ -810,6 +846,23 @@ def parse_detail(
     return art
 
 
+def parse_detail(
+    detail: Dict[str, Any],
+    *,
+    tree_path: Optional[str] = None,
+    list_item: Optional[Dict[str, Any]] = None,
+    list_updated_at: Optional[int] = None,
+) -> ParsedArticle:
+    """解析一份 `/v1/content/detail/{id}` 响应体（`data` 段）；秘纹结构错误直接抛 `SigilParseError`。"""
+    return _parse_detail_core(
+        detail,
+        tree_path=tree_path,
+        list_item=list_item,
+        list_updated_at=list_updated_at,
+        catch_sigil_error=False,
+    )
+
+
 def _first_page_title(doc: Dict[str, Any]) -> Optional[str]:
     for page in doc.get("pages") or []:
         if isinstance(page, dict):
@@ -837,7 +890,7 @@ def _finalize(art: ParsedArticle) -> None:
         "missing_block_data", "bad_level_list", "unknown_block", "bad_embedded_json",
         "pages_missing_side", "bad_page_shape",
     )]
-    if art.status in (STATUS_EMPTY, STATUS_BAD_JSON, STATUS_UNKNOWN_SCHEMA):
+    if art.status in (STATUS_EMPTY, STATUS_BAD_JSON, STATUS_UNKNOWN_SCHEMA, STATUS_SIGIL_ERROR):
         return
     if hard:
         art.status = STATUS_PARTIAL
@@ -1498,9 +1551,616 @@ def _block_fight(bdata: Dict[str, Any], bpath: str, ctx: _Ctx) -> None:
         ctx.headings.pop()
 
 
+@dataclass(slots=True)
+class _SigilLevelSection:
+    """GameKee 秘纹 `moreInfo.data` 中单个 `LvN` / `Lv.N` 分档切片。"""
+
+    level: int
+    header_path: str
+    body_paras: List[Tuple[str, str]] = field(default_factory=list)
+    conditions: List[Dict[str, Any]] = field(default_factory=list)
+    has_cond_header: bool = False
+    cond_header_path: str = ""
+
+
+_SIGIL_LV_HEADER_RE = re.compile(r"^Lv\.?\s*(\d+)$", re.IGNORECASE)
+_SIGIL_BAD_LV_HEADER_RE = re.compile(r"^Lv\s*\.?\s*(?:-\d+|[a-zA-Z]+)$", re.IGNORECASE)
+_SIGIL_COND_HEADER_RE = re.compile(r"^激活条件\s*[:：]?\s*(.*)$")
+_SIGIL_COND_LINE_RE = re.compile(
+    r"^(?P<note>\S+?)\s*(?P<op>≥|>=|>)\s*(?:Lv\.?\s*)?(?P<lv>\d+)$",
+    re.IGNORECASE,
+)
+_SIGIL_COND_TEXT_HINT_RE = re.compile(
+    r"激活条件\s*[:：]?|[^\s，。]+之音\s*(?:≥|>=|>|<=|<|=|==)?\s*Lv\.?\s*\d+",
+    re.IGNORECASE,
+)
+_SIGIL_SUB_EFFECT_RE = re.compile(
+    r"获得\s*(?P<note>[^\d\s，,。]+?之音)\s*(?P<count>\d+)\s*个\s*[，,]\s*(?P<per>每个.+?)[。.]?\s*$"
+)
+_SIGIL_PER_NOTE_DETAIL_RE = re.compile(
+    r"^每个(?:提升|增加|提高)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>[%％]?)\s*(?P<stat>.+?)\s*$"
+)
+
+
+def _parse_sigil_condition_line(
+    text: str,
+    *,
+    cid: int,
+    effect_key: Optional[str],
+    level: int,
+    path: str,
+) -> Dict[str, Any]:
+    """解析协奏单条音符门槛，严格校验规范音符名、运算符与整数阈值。"""
+    cleaned = text.replace("\xa0", " ").strip()
+    match = _SIGIL_COND_LINE_RE.fullmatch(cleaned)
+    if match is None:
+        raise SigilParseError(
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+            cid,
+            what_sigil_contract.AXIS_SECONDARY_EFFECT,
+            effect_key,
+            level,
+            path,
+            f"激活条件格式非法: {cleaned!r}",
+        )
+    note_name = match.group("note").strip()
+    if note_name not in what_sigil_contract.CANONICAL_NOTE_SET:
+        raise SigilParseError(
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+            cid,
+            what_sigil_contract.AXIS_SECONDARY_EFFECT,
+            effect_key,
+            level,
+            path,
+            f"未知规范音符名: {note_name!r}",
+        )
+    raw_op = match.group("op")
+    op = ">=" if raw_op in ("≥", ">=") else ">"
+    min_level = int(match.group("lv"))
+    if min_level < 1:
+        raise SigilParseError(
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+            cid,
+            what_sigil_contract.AXIS_SECONDARY_EFFECT,
+            effect_key,
+            level,
+            path,
+            f"音符最低等级必须为正整数: {min_level}",
+        )
+    return {
+        "note_name": note_name,
+        "op": op,
+        "min_level": min_level,
+        "source_pointer": path,
+    }
+
+
+def _extract_sub_note_extra(value_text: str, *, effect_name: str) -> Dict[str, Any]:
+    """从辅位效果文本抽取枚数与单枚效果（不强猜不可识别文本）。"""
+    out: Dict[str, Any] = {}
+    match = _SIGIL_SUB_EFFECT_RE.search(value_text)
+    if match is None:
+        if effect_name in what_sigil_contract.CANONICAL_NOTE_SET:
+            out["note_name"] = effect_name
+        return out
+    note_name = match.group("note").strip()
+    out["note_name"] = note_name
+    out["note_count"] = int(match.group("count"))
+    per_effect = match.group("per").strip()
+    out["per_note_effect"] = per_effect
+    m_per = _SIGIL_PER_NOTE_DETAIL_RE.match(per_effect)
+    if m_per:
+        raw_val = m_per.group("val")
+        raw_unit = m_per.group("unit")
+        raw_stat = m_per.group("stat").strip()
+        if raw_val and raw_stat:
+            out["per_note_value"] = float(raw_val)
+            out["per_note_unit"] = "%" if raw_unit == "％" else raw_unit
+            out["per_note_stat"] = raw_stat
+    return out
+
+
+def _parse_sigil_more_info_paras(
+    more_paras: List[Any],
+    *,
+    epath: str,
+    cid: int,
+    default_axis: str,
+    effect_key: Optional[str],
+    is_sub_block: bool,
+) -> Tuple[List[_SigilLevelSection], bool]:
+    """按 `moreInfo.data` 原始段落切分 `LvN` / `Lv.N` 档位与明确条件段。"""
+    sections: List[_SigilLevelSection] = []
+    seen_levels: Dict[int, str] = {}
+    current: Optional[_SigilLevelSection] = None
+    in_conditions = False
+    saw_cond_header = False
+
+    for pi, para in enumerate(more_paras):
+        ppath = _ptr(_ptr(_ptr(epath, "moreInfo"), "data"), pi)
+        if not isinstance(para, dict):
+            raise SigilParseError(
+                what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                cid,
+                default_axis,
+                effect_key,
+                current.level if current is not None else None,
+                ppath,
+                f"moreInfo.data[{pi}] 不是段落对象",
+            )
+        ptext = rich_text(para).replace("\xa0", " ").strip()
+        if not ptext:
+            continue
+
+        m_lv = _SIGIL_LV_HEADER_RE.fullmatch(ptext)
+        if m_lv is not None:
+            if current is not None and in_conditions and not current.conditions:
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                    cid,
+                    what_sigil_contract.AXIS_SECONDARY_EFFECT,
+                    effect_key,
+                    current.level,
+                    current.cond_header_path or ppath,
+                    f"Lv.{current.level} 存在激活条件标题但无任何音符门槛",
+                )
+            lv = int(m_lv.group(1))
+            if lv in seen_levels:
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_DUPLICATE_KEY,
+                    cid,
+                    default_axis,
+                    effect_key,
+                    lv,
+                    ppath,
+                    f"重复的等级标题 Lv.{lv}（首次出现于 {seen_levels[lv]}）",
+                )
+            seen_levels[lv] = ppath
+            current = _SigilLevelSection(level=lv, header_path=ppath)
+            sections.append(current)
+            in_conditions = False
+            continue
+
+        if _SIGIL_BAD_LV_HEADER_RE.fullmatch(ptext):
+            raise SigilParseError(
+                what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                cid,
+                default_axis,
+                effect_key,
+                None,
+                ppath,
+                f"非法等级标题 {ptext!r}",
+            )
+
+        if current is None:
+            raise SigilParseError(
+                what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                cid,
+                default_axis,
+                effect_key,
+                None,
+                ppath,
+                f"首个等级标题前出现非空段落 {ptext!r}",
+            )
+
+        m_ch = _SIGIL_COND_HEADER_RE.match(ptext)
+        if m_ch is not None:
+            if is_sub_block:
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                    cid,
+                    what_sigil_contract.AXIS_SUB_EFFECT,
+                    effect_key,
+                    current.level,
+                    ppath,
+                    "辅位效果不应包含激活条件段",
+                )
+            if in_conditions:
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                    cid,
+                    what_sigil_contract.AXIS_SECONDARY_EFFECT,
+                    effect_key,
+                    current.level,
+                    ppath,
+                    f"Lv.{current.level} 重复出现激活条件标题",
+                )
+            in_conditions = True
+            saw_cond_header = True
+            current.has_cond_header = True
+            current.cond_header_path = ppath
+            rest = m_ch.group(1).strip()
+            if rest:
+                cond = _parse_sigil_condition_line(
+                    rest, cid=cid, effect_key=effect_key, level=current.level, path=ppath
+                )
+                current.conditions.append(cond)
+            continue
+
+        if in_conditions:
+            cond = _parse_sigil_condition_line(
+                ptext, cid=cid, effect_key=effect_key, level=current.level, path=ppath
+            )
+            if any(c["note_name"] == cond["note_name"] for c in current.conditions):
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                    cid,
+                    what_sigil_contract.AXIS_SECONDARY_EFFECT,
+                    effect_key,
+                    current.level,
+                    ppath,
+                    f"Lv.{current.level} 存在重复音符条件 {cond['note_name']!r}",
+                )
+            current.conditions.append(cond)
+            continue
+
+        if not is_sub_block and _SIGIL_COND_TEXT_HINT_RE.fullmatch(ptext):
+            raise SigilParseError(
+                what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                cid,
+                what_sigil_contract.AXIS_SECONDARY_EFFECT,
+                effect_key,
+                current.level,
+                ppath,
+                f"Lv.{current.level} 出现疑似音符条件但缺少激活条件标题: {ptext!r}",
+            )
+
+        current.body_paras.append((ppath, ptext))
+
+    if current is not None and in_conditions and not current.conditions:
+        raise SigilParseError(
+            what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+            cid,
+            what_sigil_contract.AXIS_SECONDARY_EFFECT,
+            effect_key,
+            current.level,
+            current.cond_header_path or epath,
+            f"Lv.{current.level} 存在激活条件标题但无任何音符门槛",
+        )
+
+    return sections, saw_cond_header
+
+
+def _parse_sigil_effect_block(
+    bdata: Dict[str, Any], bpath: str, ctx: _Ctx, *, block_title: str
+) -> None:
+    """专用于 GameKee 秘纹 `主位效果` / `辅位效果` 块的 C1 严格分档解析。"""
+    cid = ctx.art.content_id
+    is_sub_block = block_title == "辅位效果"
+    default_axis = (
+        what_sigil_contract.AXIS_SUB_EFFECT
+        if is_sub_block
+        else what_sigil_contract.AXIS_MAIN_EFFECT
+    )
+    block_num = ctx.sigil_block_seq.get(block_title, 0) + 1
+    ctx.sigil_block_seq[block_title] = block_num
+
+    ctx.headings.append(block_title)
+    try:
+        tabs = bdata.get("tabs") or []
+        tab_label: Dict[Any, str] = {}
+        for tab in tabs:
+            if isinstance(tab, dict):
+                tab_label[tab.get("key")] = (tab.get("label") or "").strip()
+
+        entries = bdata.get("skillList")
+        if not isinstance(entries, list):
+            raise SigilParseError(
+                what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                cid,
+                default_axis,
+                None,
+                None,
+                _ptr(bpath, "skillList"),
+                "skillList 不是数组",
+            )
+
+        for si, entry in enumerate(entries):
+            epath = _ptr(_ptr(bpath, "skillList"), si)
+            if not isinstance(entry, dict):
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                    cid,
+                    default_axis,
+                    None,
+                    None,
+                    epath,
+                    "skillList 条目不是对象",
+                )
+
+            name = editor_text(entry.get("name")).strip()
+            desc = editor_text(entry.get("desc")).strip()
+            more = editor_text(entry.get("moreInfo")).strip()
+            group = tab_label.get(entry.get("filterTabKey"), None)
+
+            icon = entry.get("icon")
+            if isinstance(icon, str) and icon.strip().startswith(("//", "http://", "https://")):
+                ctx.add_media(
+                    icon.strip(), _ptr(epath, "icon"), 0,
+                    kind=KIND_IMAGE,
+                    role=ROLE_ICON,
+                    evidence=f"skill-info 条目图标字段 {epath}/icon",
+                    status=JUDGED,
+                    label=name or None,
+                    node_path=epath,
+                    equivalent_text=name or None,
+                )
+
+            raw_key_val = entry.get("key")
+            if raw_key_val is not None and not isinstance(raw_key_val, (str, int, float)):
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                    cid,
+                    default_axis,
+                    None,
+                    None,
+                    _ptr(epath, "key"),
+                    f"skillList[].key 类型非法: {type(raw_key_val).__name__}",
+                )
+            raw_key = str(raw_key_val).strip() if raw_key_val is not None else ""
+            slot_key = f"slot_{si + 1}" if block_num == 1 else f"slot_{block_num}_{si + 1}"
+
+            has_more_info = "moreInfo" in entry and entry.get("moreInfo") is not None
+            if not has_more_info:
+                # 仅对「未带 moreInfo 且为纯 desc 文本」的历史/最小夹具做受控边界处理；
+                # 若 desc 含有分档/激活条件特征或两者全空，则必须报错，不静默降级。
+                if not desc:
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                        cid,
+                        default_axis,
+                        raw_key or None,
+                        None,
+                        epath,
+                        "skillList 条目既无 moreInfo 也无 desc",
+                    )
+                if _SIGIL_COND_TEXT_HINT_RE.search(desc) or any(
+                    _SIGIL_LV_HEADER_RE.fullmatch(line.strip()) for line in desc.splitlines()
+                ):
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                        cid,
+                        default_axis,
+                        raw_key or None,
+                        None,
+                        epath,
+                        "条目缺少 moreInfo 但 desc 含分档或激活条件特征",
+                    )
+                effect_key = raw_key or slot_key
+                if not raw_key:
+                    ctx.note(
+                        "sigil_slot_key_fallback",
+                        epath,
+                        f"skillList[{si}] 缺上游 key，使用仅对当前版本稳定的页内槽位键 {effect_key!r}",
+                    )
+                seen_keys = ctx.sigil_keys_by_axis.setdefault(default_axis, set())
+                if effect_key in seen_keys:
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_DUPLICATE_KEY,
+                        cid,
+                        default_axis,
+                        effect_key,
+                        None,
+                        epath,
+                        f"同页同轴 ({default_axis}) 下存在重复 effect_key={effect_key!r}",
+                    )
+                seen_keys.add(effect_key)
+                axis_ordinal = ctx.sigil_axis_ordinals.get(default_axis, 0) + 1
+                ctx.sigil_axis_ordinals[default_axis] = axis_ordinal
+                ctx.note(
+                    "sigil_more_info_absent",
+                    epath,
+                    f"{block_title} 条目缺 moreInfo，按受控边界保留 desc",
+                )
+                ctx.add_fact(
+                    what_sigil_contract.AXIS_TO_FIELD_KEY[default_axis],
+                    desc,
+                    _ptr(epath, "desc"),
+                    extra={
+                        "axis": default_axis,
+                        "effect_key": effect_key,
+                        "effect_name": name,
+                        "block_title": block_title,
+                        "tab": group,
+                        "slot_index": si + 1,
+                    },
+                    ordinal_override=axis_ordinal,
+                )
+                for sub in ("name", "desc"):
+                    holder = entry.get(sub)
+                    if isinstance(holder, dict):
+                        for pi, para in enumerate(editor_paragraphs(holder)):
+                            _walk_nodes(
+                                para, _ptr(_ptr(_ptr(epath, sub), "data"), pi), ctx,
+                                field_key=sub, side=None, entry_name=name or None,
+                            )
+                continue
+
+            more_holder = entry.get("moreInfo")
+            if not isinstance(more_holder, dict) or not isinstance(more_holder.get("data"), list):
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                    cid,
+                    default_axis,
+                    raw_key or None,
+                    None,
+                    _ptr(epath, "moreInfo"),
+                    "moreInfo 必须是含 data 数组的富文本对象",
+                )
+
+            sections, saw_cond_header = _parse_sigil_more_info_paras(
+                more_holder["data"],
+                epath=epath,
+                cid=cid,
+                default_axis=default_axis,
+                effect_key=raw_key or None,
+                is_sub_block=is_sub_block,
+            )
+            if not sections:
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+                    cid,
+                    default_axis,
+                    raw_key or None,
+                    None,
+                    _ptr(epath, "moreInfo"),
+                    f"{block_title} 条目 moreInfo 无任何 Lv 档位",
+                )
+
+            if is_sub_block:
+                axis = what_sigil_contract.AXIS_SUB_EFFECT
+            elif saw_cond_header:
+                axis = what_sigil_contract.AXIS_SECONDARY_EFFECT
+            else:
+                actual_levels = [sec.level for sec in sections]
+                if "激活条件" in desc or _SIGIL_COND_TEXT_HINT_RE.search(desc):
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                        cid,
+                        what_sigil_contract.AXIS_SECONDARY_EFFECT,
+                        raw_key or None,
+                        None,
+                        epath,
+                        "desc 含激活条件/音符门槛线索但 moreInfo 缺少激活条件段",
+                    )
+                if si > 0 and actual_levels == list(
+                    what_sigil_contract.EXPECTED_LEVELS_BY_AXIS[
+                        what_sigil_contract.AXIS_SECONDARY_EFFECT
+                    ]
+                ):
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                        cid,
+                        what_sigil_contract.AXIS_SECONDARY_EFFECT,
+                        raw_key or None,
+                        None,
+                        epath,
+                        "位于协奏槽位且为 Lv1–5 但缺少激活条件段（无条件但形似协奏）",
+                    )
+                axis = what_sigil_contract.AXIS_MAIN_EFFECT
+
+            effect_key = raw_key or slot_key
+            if not raw_key:
+                ctx.note(
+                    "sigil_slot_key_fallback",
+                    epath,
+                    f"skillList[{si}] 缺上游 key，使用仅对当前版本稳定的页内槽位键 {effect_key!r}",
+                )
+            seen_keys = ctx.sigil_keys_by_axis.setdefault(axis, set())
+            if effect_key in seen_keys:
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_DUPLICATE_KEY,
+                    cid,
+                    axis,
+                    effect_key,
+                    None,
+                    epath,
+                    f"同页同轴 ({axis}) 下存在重复 effect_key={effect_key!r}",
+                )
+            seen_keys.add(effect_key)
+
+            axis_ordinal = ctx.sigil_axis_ordinals.get(axis, 0) + 1
+            ctx.sigil_axis_ordinals[axis] = axis_ordinal
+
+            expected_levels = what_sigil_contract.EXPECTED_LEVELS_BY_AXIS[axis]
+            expected_set = set(expected_levels)
+            actual_map: Dict[int, _SigilLevelSection] = {}
+            for sec in sections:
+                if sec.level not in expected_set:
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                        cid,
+                        axis,
+                        effect_key,
+                        sec.level,
+                        sec.header_path,
+                        f"{axis} 档位 Lv.{sec.level} 超出合法范围 {expected_levels[0]}..{expected_levels[-1]}",
+                    )
+                actual_map[sec.level] = sec
+
+            missing_lvs = [lv for lv in expected_levels if lv not in actual_map]
+            if missing_lvs:
+                raise SigilParseError(
+                    what_sigil_contract.SIGIL_ERR_MISSING_LEVEL,
+                    cid,
+                    axis,
+                    effect_key,
+                    missing_lvs[0],
+                    _ptr(epath, "moreInfo"),
+                    f"{axis} 缺少档位 {missing_lvs}（期望 {expected_levels[0]}..{expected_levels[-1]}）",
+                )
+
+            field_key = what_sigil_contract.AXIS_TO_FIELD_KEY[axis]
+            for lv in expected_levels:
+                sec = actual_map[lv]
+                if not sec.body_paras:
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_SHAPE_INVALID,
+                        cid,
+                        axis,
+                        effect_key,
+                        lv,
+                        sec.header_path,
+                        f"Lv.{lv} 缺少有效效果正文段",
+                    )
+                if axis == what_sigil_contract.AXIS_SECONDARY_EFFECT and not sec.conditions:
+                    raise SigilParseError(
+                        what_sigil_contract.SIGIL_ERR_CONDITION_INVALID,
+                        cid,
+                        axis,
+                        effect_key,
+                        lv,
+                        sec.header_path,
+                        f"协奏 Lv.{lv} 缺少激活条件",
+                    )
+
+                effect_pointers = [ptr for ptr, _ in sec.body_paras]
+                value_text = "\n".join(text for _, text in sec.body_paras)
+                extra: Dict[str, Any] = {
+                    "axis": axis,
+                    "effect_key": effect_key,
+                    "effect_name": name,
+                    "level": lv,
+                    "effect_pointers": effect_pointers,
+                    "conditions": [dict(c) for c in sec.conditions],
+                }
+                if axis == what_sigil_contract.AXIS_SUB_EFFECT:
+                    extra.update(_extract_sub_note_extra(value_text, effect_name=name))
+                ctx.add_fact(
+                    field_key,
+                    value_text,
+                    effect_pointers[0],
+                    qualifier=what_sigil_contract.make_sigil_qualifier(effect_key, lv),
+                    extra=extra,
+                    ordinal_override=axis_ordinal,
+                )
+
+            if more:
+                ctx.add_chunk(_ptr(epath, "moreInfo"), more, "skill-more-info")
+            if isinstance(entry.get("desc"), str) and desc:
+                ctx.add_chunk(_ptr(epath, "desc"), desc, "skill-desc")
+            for sub in ("name", "desc", "moreInfo"):
+                holder = entry.get(sub)
+                if isinstance(holder, dict):
+                    for pi, para in enumerate(editor_paragraphs(holder)):
+                        _walk_nodes(
+                            para, _ptr(_ptr(_ptr(epath, sub), "data"), pi), ctx,
+                            field_key=sub, side=None, entry_name=name or None,
+                        )
+    finally:
+        ctx.headings.pop()
+
+
 def _block_skill(bdata: Dict[str, Any], bpath: str, ctx: _Ctx) -> None:
     """skill-info：标题决定 field_key；同字段多条必须带 ordinal。"""
     block_title = (bdata.get("title") or "").strip()
+    if (
+        not ctx.nested_depth
+        and block_title in ("主位效果", "辅位效果")
+        and (ctx.art.entity_kind == "sigil" or ctx.art.category is None)
+    ):
+        _parse_sigil_effect_block(bdata, bpath, ctx, block_title=block_title)
+        return
     field_key = _SKILL_FIELD.get(block_title, f"skill.{block_title or 'unnamed'}")
     if block_title:
         ctx.headings.append(block_title)
@@ -2211,20 +2871,28 @@ def parse_raw_dir_entry(
     tree_path: Optional[str] = None,
     list_item: Optional[Dict[str, Any]] = None,
     list_updated_at: Optional[int] = None,
+    raise_sigil_error: bool = False,
 ) -> ParsedArticle:
-    """响应体可能是 `{code,msg,data}` 包一层，也可能直接是 data 段。"""
+    """响应体可能是 `{code,msg,data}` 包一层，也可能直接是 data 段。
+
+    在线调用方默认将 `SigilParseError` 映射为 `STATUS_SIGIL_ERROR` + `notes`
+    （带 cid / source_url / JSON Pointer 供上游 `bad_article` 拦截）；传
+    `raise_sigil_error=True` 则直接透传异常。
+    """
     data = detail_payload.get("data") if isinstance(detail_payload, dict) and "data" in detail_payload else detail_payload
     if not isinstance(data, dict):
         raise ValueError("detail 响应缺少 data 段")
     code = detail_payload.get("code") if isinstance(detail_payload, dict) else None
-    art = parse_detail(
+    art = _parse_detail_core(
         data,
         tree_path=tree_path,
         list_item=list_item,
         list_updated_at=list_updated_at,
+        catch_sigil_error=not raise_sigil_error,
     )
     if code not in (None, 0):
-        art.status = STATUS_PARTIAL
+        if art.status != STATUS_SIGIL_ERROR:
+            art.status = STATUS_PARTIAL
         art.notes.append(Note("upstream_code", "", f"上游 code={code}"))
     return art
 

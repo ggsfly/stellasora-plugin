@@ -16,7 +16,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlsplit
 import json
 import math
@@ -28,6 +28,7 @@ import unicodedata
 import what_cards
 import what_db
 import what_query
+import what_sigil_contract
 
 _CN_TZ = timezone(timedelta(hours=8))
 _URL_TEMPLATE = "https://www.gamekee.com/stellasora/{content_id}.html"
@@ -54,10 +55,11 @@ _REQUEST_WORDS = (
     "查", "问", "看", "发", "找", "给", "求", "告诉", "说说", "介绍", "解释",
     "怎么", "如何", "多少", "几", "谁", "哪", "什么", "啥", "吗", "呢", "么",
     "有没有", "还有", "是不是", "能否", "可以", "推荐", "效果", "特效", "天赋",
-    "命", "专武", "生日", "声优", "cv", "立绘", "漫画", "表情包", "卡池",
+    "命", "星魂", "专武", "生日", "声优", "cv", "立绘", "漫画", "表情包", "卡池",
     "兑换码", "礼包码", "cdk", "视频", "攻略", "材料", "心钥", "心链", "在哪",
-    "哪里", "配队", "技能", "潜能", "绝招", "属性", "面板", "伤害", "暴击",
-    "攻击", "生命", "防御", "弱点", "所属", "武器", "薪资", "地址", "经验",
+    "哪里", "配队", "技能", "潜能", "绝招", "大招", "战技", "属性", "面板",
+    "伤害", "暴击", "攻击", "生命", "防御", "弱点", "所属", "武器", "薪资",
+    "地址", "经验", "干嘛", "啥用", "用途", "风味", "默契", "约会", "邀约",
 )
 
 _FUTURE_POOL_HINTS = (
@@ -75,69 +77,35 @@ _CURRENT_POOL_STRICT_RE = re.compile(r"(?:这期|当期|本期|正在\s*up|当�
 _CURRENT_POOL_HINTS = ("现在", "当前", "目前", "这期", "当期", "本期", "正在up", "正在")
 _PAST_POOL_HINTS = ("上期", "上一期", "上次", "以前", "之前", "历史", "过往", "开过")
 _POOL_KEYWORDS = ("卡池", "up池", "池子", "什么池", "复刻")
+_PAIR_KEYWORDS = ("专武", "配套秘纹", "专属秘纹")
 
 _CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+# A8：彻底移除「潜能/潜」，避免把「第一个潜能」误算成「第1天赋」。
 _TALENT_ORD_RE = re.compile(
-    r"(?:第\s*([0-9一二三四五六七八九十]+)\s*(?:个|条)?\s*(?:天赋|命|潜能|星魂)|"
-    r"([0-9一二三四五六七八九十]+)\s*(?:命|潜|星魂|天赋))"
+    r"(?:第\s*([0-9一二三四五六七八九十]+)\s*(?:个|条)?\s*(?:天赋|命|星魂)|"
+    r"([0-9一二三四五六七八九十]+)\s*(?:命|星魂|天赋))"
 )
 # 区间写法（「1命到5命」「1-5命」「1～5命」）：单点正则只能抓到两端，
 # 不展开的话用户明确要的范围会被首点覆盖，只返回第一条。
 _TALENT_ORD_RANGE_RE = re.compile(
-    r"([0-9一二三四五六七八九十]+)\s*(?:命|潜|星魂|天赋)?\s*[到至\-~～—－]\s*(?:第\s*)?"
-    r"([0-9一二三四五六七八九十]+)\s*(?:命|潜|星魂|天赋)"
+    r"([0-9一二三四五六七八九十]+)\s*(?:命|星魂|天赋)?\s*[到至\-~～—－]\s*(?:第\s*)?"
+    r"([0-9一二三四五六七八九十]+)\s*(?:命|星魂|天赋)"
 )
-_LEVEL_RE = re.compile(r"(\d+)\s*级")
+_POTENTIAL_ORD_RE = re.compile(
+    r"(?:第\s*([0-9一二三四五六七八九十]+)\s*(?:个|条|项)?\s*"
+    r"(?:(?:核心|稀有|高稀有度|普通|主控|援护|通用)\s*)*潜能|"
+    r"(?:核心|稀有|高稀有度|普通|主控|援护|通用)潜能\s*第\s*([0-9一二三四五六七八九十]+)\s*(?:个|条|项)?)"
+)
+_LEVEL_RE = re.compile(r"(?:(?<![A-Za-z])lv\.?\s*(\d{1,3})|(\d{1,3})\s*(?:级|档))", re.I)
 
-# 长词优先（防「暴击伤害」误中「暴击率」）
-_FIELD_HINTS: Tuple[Tuple[str, str], ...] = (
-    ("水系伤害", "stat.element_damage.water"),
-    ("火系伤害", "stat.element_damage.fire"),
-    ("地系伤害", "stat.element_damage.earth"),
-    ("风系伤害", "stat.element_damage.wind"),
-    ("光系伤害", "stat.element_damage.light"),
-    ("暗系伤害", "stat.element_damage.dark"),
-    ("暴击伤害", "stat.crit_dmg"),
-    ("暴击率", "stat.crit_rate"),
-    ("主位效果", "sigil.main_effect"),
-    ("辅位效果", "sigil.sub_effect"),
-    ("主控技", "traveler.ability.main"),
-    ("援护技", "traveler.ability.support"),
-    ("普攻", "traveler.ability.normal"),
-    ("绝招", "traveler.ability.ultimate"),
-    ("能力", "traveler.ability"),
-    ("技能", "traveler.ability"),
-    ("协奏", "sigil.secondary_effect"),
-    ("潜能", "traveler.potential"),
-    ("诞生日", "birthday"),
-    ("攻击力", "stat.attack"),
-    ("生命值", "stat.hp"),
-    ("防御力", "stat.defense"),
-    ("暴伤", "stat.crit_dmg"),
-    ("攻击", "stat.attack"),
-    ("生命", "stat.hp"),
-    ("防御", "stat.defense"),
-    ("韧性", "stat.toughness"),
-    ("生日", "birthday"),
-    ("所属", "affiliation"),
-    ("阵营", "affiliation"),
-    ("武器", "weapon"),
-    ("薪资", "salary"),
-    ("俸禄", "salary"),
-    ("工资", "salary"),
-    ("地址", "address"),
-    ("经验", "experience"),
-    ("主位", "sigil.main_effect"),
-    ("辅位", "sigil.sub_effect"),
-    ("弱点", "monster.weakness"),
-    ("年龄", "age"),
-    ("几岁", "age"),
-)
+
+def _extract_level_ints(text: str) -> List[int]:
+    return [int(m.group(1) or m.group(2)) for m in _LEVEL_RE.finditer(text)]
 
 _STRIP_FOR_PROBE_RE = re.compile(
     r"(?:攻击力|攻击|生命值|生命|防御力|防御|暴击伤害|暴击率|暴伤|暴击|韧性|"
     r"生日|诞生日|所属|阵营|武器|薪资|俸禄|工资|地址|经验|弱点|年龄|几岁|"
-    r"主位效果|辅位效果|主位|辅位|协奏|潜能|能力|普攻|主控技|援护技|绝招|"
+    r"主位效果|辅位效果|主位|辅位|协奏|潜能|能力|普攻|主控技|援护技|绝招|大招|战技|"
     r"特效|效果|天赋|命座|星魂|专武|声优|配音|cv|"
     r"立绘|差分|皮肤|图鉴|攻略|材料|心钥|心链|是什么|是多少|有多少|是谁|在哪|哪里|"
     r"什么时候|怎么|如何|吗|呢|呀|吧|的|了|\d+\s*级|[0-9]+命|[一二三四五]命|[?？!！~～\s])+"
@@ -151,6 +119,7 @@ _FIELD_DISPLAY_LABELS: Dict[str, str] = {
     "salary": "薪资",
     "address": "地址",
     "experience": "经验",
+    "age": "年龄",
     "profile.skill_note": "技能",
     "sigil.main_effect": "主位效果",
     "sigil.sub_effect": "辅位效果",
@@ -163,6 +132,26 @@ _FIELD_DISPLAY_LABELS: Dict[str, str] = {
     "traveler.ability.main": "主控技",
     "traveler.ability.support": "援护技",
     "traveler.ability.ultimate": "绝招",
+    "stat.hp": "生命",
+    "stat.attack": "攻击",
+    "stat.defense": "防御",
+    "stat.crit_rate": "暴击率",
+    "stat.crit_dmg": "暴击伤害",
+    "stat.toughness": "韧性",
+    "stat.normal_damage": "普攻伤害",
+    "stat.skill_damage": "技能伤害",
+    "stat.ult_damage": "绝招伤害",
+    "stat.element_damage.water": "水系伤害",
+    "stat.element_damage.fire": "火系伤害",
+    "stat.element_damage.earth": "地系伤害",
+    "stat.element_damage.wind": "风系伤害",
+    "stat.element_damage.light": "光系伤害",
+    "stat.element_damage.dark": "暗系伤害",
+    "item.desc": "道具说明",
+    "item.literary": "风味文案",
+    "item.rarity": "稀有度",
+    "gift.prefer": "偏好礼物",
+    "gift.hate": "讨厌礼物",
 }
 
 _KIND_CN: Dict[str, str] = {
@@ -170,6 +159,7 @@ _KIND_CN: Dict[str, str] = {
     "sigil": "秘纹",
     "npc": "NPC",
     "monster": "魔物",
+    "item": "道具",
     "collection": "合集",
     "article": "条目",
 }
@@ -247,7 +237,7 @@ def _url_for_cid(conn: sqlite3.Connection, content_id: Optional[int]) -> str:
 
 def _detect_sigil_pair_intent(query: str, asks_effect: bool) -> bool:
     """判断问句是否在查询旅人的卡池配套秘纹（玩家常称专武或直接问「某角色的秘纹特效」）。"""
-    if any(w in query for w in ("专武", "配套秘纹", "专属秘纹")):
+    if any(w in query for w in _PAIR_KEYWORDS):
         return True
     return "秘纹" in query and (
         asks_effect or any(w in query for w in ("叫什么", "是什么", "是啥", "叫啥", "哪张", "哪个"))
@@ -262,6 +252,39 @@ def _asks_gift(query: str) -> bool:
     return any(word in query for word in _GIFT_HINT_WORDS)
 
 
+def _build_gift_answer(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    entities: Sequence[Dict[str, Any]],
+    force_preference_with_bond: bool = False,
+) -> Optional[what_query.GiftAnswer]:
+    """基于 C6 `resolve_gift_request` + `answer_gift_question` 统一执行礼物查询（保留全部旅人与道具候选）。"""
+    typed_candidates = [
+        e for e in entities if e.get("kind") in ("traveler", "item") and e.get("entity_id") is not None
+    ]
+    if typed_candidates:
+        req = what_query.resolve_gift_request(conn, query, typed_candidates)
+        if (
+            force_preference_with_bond
+            and req.traveler_entity_ids
+            and req.item_entity_ids
+            and "bond" in req.intents
+            and "preference" not in req.intents
+        ):
+            req = what_query.GiftRequest(
+                traveler_entity_ids=req.traveler_entity_ids,
+                item_entity_ids=req.item_entity_ids,
+                intents=(*req.intents, "preference"),
+                polarity=req.polarity or "prefer",
+            )
+        if req.intents:
+            answer = what_query.answer_gift_question(conn, query, request=req)
+            if answer is not None:
+                return answer
+    return what_query.answer_gift_question(conn, query)
+
+
 def _query_gift_question(
     conn: sqlite3.Connection,
     query: str,
@@ -271,31 +294,49 @@ def _query_gift_question(
     search_mode: str,
     degraded_reason: Optional[str],
     stale_note: str,
+    extra_facts: Sequence[str] = (),
+    extra_notes: Sequence[str] = (),
+    extra_urls: Sequence[str] = (),
+    extra_cids: Sequence[int] = (),
+    force_preference_with_bond: bool = False,
 ) -> Optional[QueryReport]:
-    """自然语言链的礼物问答：裁定与串接全部来自 `what_query.answer_gift_question`。"""
-    subject = ""
-    for ent in entities:
-        if ent["kind"] == "traveler":
-            subject = str(ent["canonical_name"])
-            break
-    answer = what_query.answer_gift_question(conn, query, subject=subject)
+    """自然语言链的礼物问答：裁定与串接全部来自 `what_query.resolve_gift_request` + `answer_gift_question`。"""
+    answer = _build_gift_answer(
+        conn,
+        query,
+        entities=entities,
+        force_preference_with_bond=force_preference_with_bond,
+    )
     if answer is None:
         return None
+    facts_lines: List[str] = []
+    if len(answer.parts) > 1:
+        for part in answer.parts:
+            if part.text:
+                facts_lines.append(f"- {part.text}")
+    else:
+        facts_lines.append(f"- {answer.text}")
+    facts_lines.extend(extra_facts)
+    urls = [url for url in (*answer.source_urls, *extra_urls) if url]
+    matched_cids = sorted(
+        {*(c.content_id for c in answer.candidates), *(int(c) for c in extra_cids)}
+    )
+    evidence_facts = list(facts_lines) + [
+        f"  · 「{c.value}」{c.source_path}（{c.source_url or ''}）" for c in answer.candidates
+    ]
     return _build_report(
-        status=answer.status,
-        subject=answer.travel or subject or "礼物",
-        facts_lines=[f"- {answer.text}"],
-        urls=[url for url in answer.source_urls if url],
+        status="ok" if (answer.status == "ok" or extra_facts) else answer.status,
+        subject=answer.travel or answer.item or "礼物",
+        facts_lines=facts_lines,
+        urls=urls,
         excerpts=[],
-        notes=[],
+        notes=list(extra_notes),
         last_verified=last_verified,
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
-        matched_cids=sorted({c.content_id for c in answer.candidates}),
-        evidence_facts=[f"- {answer.text}"] + [
-            f"  · 「{c.value}」{c.source_path}（{c.source_url or ''}）" for c in answer.candidates
-        ],
+        matched_cids=matched_cids,
+        evidence_facts=evidence_facts,
     )
 
 
@@ -329,6 +370,85 @@ def _extract_structured_intents(
         "asks_gift": asks_gift,
         "wants_structured": wants_structured,
     }
+
+
+@dataclass(frozen=True, slots=True)
+class EntitySpan:
+    """C5 有序实体跨度：记录原串偏移、实体 ID/CID/类型与是否显式提及。"""
+
+    start: int
+    end: int
+    entity_id: int
+    content_id: Optional[int]
+    kind: str
+    explicit: bool = True
+    canonical_name: str = ""
+    entry_id: Optional[int] = None
+    origin: str = "alias"
+    scope: str = "global"
+    matched_text: str = ""
+
+    def as_entity_dict(self) -> Dict[str, Any]:
+        return {
+            "entity_id": self.entity_id,
+            "kind": self.kind,
+            "canonical_name": self.canonical_name,
+            "content_id": self.content_id,
+            "entry_id": self.entry_id,
+            "origin": self.origin,
+            "scope": self.scope,
+            "start": self.start,
+            "end": self.end,
+            "explicit": self.explicit,
+        }
+
+
+@dataclass(slots=True)
+class PreparedQuery:
+    """C5 统一预处理上下文：`needs_semantic_search` 与 `query_text` 共用同一分类与查档参数。"""
+
+    raw_text: str
+    normalized_text: str
+    entity_spans: Tuple[EntitySpan, ...] = ()
+    entities: Tuple[Dict[str, Any], ...] = ()
+    fuzzy_cands: Tuple[Dict[str, Any], ...] = ()
+    primary_intent: str = "rag"
+    subintents: Tuple[str, ...] = ()
+    fields_by_kind: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    fields: Tuple[str, ...] = ()
+    levels: Tuple[int, ...] = ()
+    levels_by_axis: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
+    max_axes: Tuple[str, ...] = ()
+    talent_ordinals: Optional[Tuple[int, ...]] = None
+    potential_ordinal: Optional[int] = None
+    potential_kinds: Tuple[str, ...] = ()
+    potential_slots: Tuple[str, ...] = ()
+    asks_potential_class: bool = False
+    notes: what_query.NoteInput = field(default_factory=what_query.NoteInput)
+    stripped_text: str = ""
+    protected_spans: Tuple[Tuple[int, int], ...] = ()
+    glossary_matches: Tuple[what_cards.GlossaryMatch, ...] = ()
+    glossary_entity_notes: Tuple[str, ...] = ()
+    asks_panel: bool = False
+    asks_talent: bool = False
+    asks_potential: bool = False
+    asks_cv: bool = False
+    asks_cv_table: bool = False
+    asks_art: bool = False
+    asks_effect: bool = False
+    asks_sigil_pair: bool = False
+    asks_gift: bool = False
+    asks_heart_key: bool = False
+    asks_heart_link: bool = False
+    asks_heart_library: bool = False
+    asks_dating_ambiguous: bool = False
+    asks_voice: bool = False
+    wants_structured: bool = False
+    guardrail_kind: Optional[str] = None
+    explicit_article_cid: Optional[int] = None
+    topic_id: Optional[str] = None
+    pool_tense: Optional[str] = None
+    range_conflict: bool = False
 
 
 @dataclass
@@ -521,20 +641,21 @@ def _build_report(
     evidence_urls: Optional[Sequence[str]] = None,
     evidence_excerpts: Optional[Sequence[str]] = None,
 ) -> QueryReport:
+    clean_urls = [u for u in dict.fromkeys(_sanitize_url(u) for u in urls) if u]
     shared = dict(
         status=status, subject=subject, notes=notes, last_verified=last_verified,
         search_mode=search_mode, degraded_reason=degraded_reason, stale_note=stale_note,
     )
     return QueryReport(
         status=status,
-        content=_format_report(facts_lines=facts_lines, urls=urls, excerpts=excerpts, **shared),
+        content=_format_report(facts_lines=facts_lines, urls=clean_urls, excerpts=excerpts, **shared),
         search_mode=search_mode,
         degraded_reason=degraded_reason,
         matched_cids=matched_cids if matched_cids is not None else [],
-        urls=urls,
+        urls=clean_urls,
         evidence_text=_format_report(
             facts_lines=facts_lines if evidence_facts is None else evidence_facts,
-            urls=urls if evidence_urls is None else evidence_urls,
+            urls=clean_urls if evidence_urls is None else evidence_urls,
             excerpts=excerpts if evidence_excerpts is None else evidence_excerpts,
             full_evidence=True,
             **shared,
@@ -554,46 +675,40 @@ def _parse_cn_or_int(raw: str) -> Optional[int]:
     return None
 
 
-def _extract_fields_and_levels(query: str) -> Tuple[List[str], List[int]]:
-    """字段词表 → 规范字段；等级只取显式写出的效果/面板档位（不猜语义）。
+def _extract_fields_and_levels(
+    query: str,
+    *,
+    entity_kind: Optional[str] = None,
+    protected_spans: Sequence[Tuple[int, int]] = (),
+    glossary: Sequence[Mapping[str, Any]] = (),
+) -> Tuple[List[str], List[int]]:
+    """统一字段词表 → 规范字段；等级只取显式写出的效果/面板档位（不猜语义）。
 
     「技巧之音30级」这类**音符**等级是协奏的激活条件，不是协奏效果档；先由
     `what_query.strip_note_levels` 剥掉，否则两个音符等级会被当成两个效果档去澄清。
     """
-    ordered = sorted(_FIELD_HINTS, key=lambda item: len(item[0]), reverse=True)
-    covered = [False] * len(query)
-    matched: List[Tuple[int, str]] = []
-    for hint, fkey in ordered:
-        start = 0
-        while True:
-            idx = query.find(hint, start)
-            if idx < 0:
-                break
-            end = idx + len(hint)
-            if not any(covered[idx:end]):
-                for pos in range(idx, end):
-                    covered[pos] = True
-                matched.append((idx, fkey))
-            start = idx + 1
-    fields: List[str] = []
-    for _, fk in sorted(matched, key=lambda x: x[0]):
-        if fk not in fields:
-            fields.append(fk)
-    levels = [int(m) for m in _LEVEL_RE.findall(what_query.strip_note_levels(query))]
+    fields = what_query.normalize_query_fields(
+        query,
+        entity_kind=entity_kind,
+        protected_spans=protected_spans,
+        glossary=glossary,
+    )
+    levels = _extract_level_ints(what_query.strip_note_levels(query))
     return fields, levels
 
 
-def _is_range_comparison(query: str) -> bool:
+def _is_range_comparison(query: str, fields: Sequence[str] = ()) -> bool:
     """多等级问句是否可以正当回答（计划 §3）。
 
     - `从1级到90级` / `1–90级`：同一对象的跨级比较，两端都要取；
     - 不同等级轴各自带数字（`90级攻击和10级普攻`）：各挂各的字段。
     只有「同一轴上的两个数字又没有区间连接」才是跨对象混问，需要澄清。
     """
-    levels = [int(m) for m in _LEVEL_RE.findall(query)]
+    stripped = what_query.strip_note_levels(query)
+    levels = _extract_level_ints(stripped)
     if len(levels) < 2:
         return True
-    plan = what_query.plan_levels([], levels, query)
+    plan = what_query.plan_levels(fields, levels, stripped)
     if plan.compare:
         return True
     axes = [axis for axis, values in plan.by_axis.items() if values]
@@ -624,8 +739,8 @@ _FUZZY_LEN_DELTA = 3
 # 默认角色规则只比对 2..6 字的短别名（魔王/魔王酱/男魔王…）
 _ROLE_ALIAS_MAX_LEN = 6
 
-_FORMAL_ENTITY_KINDS = ("traveler", "sigil", "npc", "collection", "monster")
-_FUZZY_ENTITY_KINDS = ("traveler", "sigil", "npc", "collection")
+_FORMAL_ENTITY_KINDS = ("traveler", "sigil", "npc", "collection", "monster", "item")
+_FUZZY_ENTITY_KINDS = ("traveler", "sigil", "npc", "collection", "item")
 
 
 @dataclass(frozen=True)
@@ -752,118 +867,667 @@ def clear_runtime_caches() -> None:
     what_cards.clear_connections_cache()
 
 
-# ---------------------------------------------------------------- 主查询入口
+# ---------------------------------------------------------------- 主查询入口与统一预处理（C5）
 
 
-def needs_semantic_search(
+def _disambiguate_sigil_or_monster_entities(
+    conn: sqlite3.Connection,
+    entities: Sequence[Dict[str, Any]],
+    *,
+    fields: Sequence[str],
+    asks_effect: bool,
+    prefer_sigil: bool = False,
+) -> List[Dict[str, Any]]:
+    """同名「秘纹 vs 怪物」消歧（例如「翠煌之刃特效是啥」：708469 秘纹 vs 711586 怪物）。"""
+    out = list(entities)
+    wants_sigil = prefer_sigil or asks_effect or any(fk.startswith("sigil.") for fk in fields)
+    if len(out) > 1 and wants_sigil:
+        sigil_ents = [e for e in out if e["kind"] == "sigil"]
+        if sigil_ents:
+            return sigil_ents
+    if out and wants_sigil and all(e["kind"] != "sigil" for e in out):
+        names = [norm_key(e["canonical_name"]) for e in out if e.get("canonical_name")]
+        if names:
+            ph = ",".join("?" for _ in names)
+            sig_hits = conn.execute(
+                f"SELECT DISTINCT e.entity_id, e.kind, e.canonical_name, e.content_id, e.entry_id "
+                f"FROM alias a JOIN entity e ON e.entity_id = a.entity_id "
+                f"WHERE a.alias_norm IN ({ph}) AND e.kind = 'sigil'",
+                names,
+            ).fetchall()
+            if sig_hits:
+                return [
+                    {
+                        "entity_id": int(r["entity_id"]),
+                        "kind": r["kind"],
+                        "canonical_name": r["canonical_name"],
+                        "content_id": int(r["content_id"]) if r["content_id"] is not None else None,
+                        "entry_id": int(r["entry_id"]) if r["entry_id"] is not None else None,
+                        "origin": "sigil_disambig",
+                        "scope": "global",
+                    }
+                    for r in sig_hits
+                ]
+    if len(out) > 1 and not wants_sigil and fields and all(fk.startswith("monster.") for fk in fields):
+        monster_ents = [e for e in out if e["kind"] == "monster"]
+        if monster_ents:
+            return monster_ents
+    return out
+
+
+def _sigil_wants_structured(
     conn: sqlite3.Connection,
     query: str,
+    entities: Sequence[Dict[str, Any]],
+    fields: Sequence[str],
+    intents: Mapping[str, Any],
+) -> bool:
+    """判断对已解析实体是否应走确定性结构化秘纹查档（预检与正式查询共用）。"""
+    if intents["wants_structured"]:
+        return True
+    sigil_ents = [e for e in entities if e["kind"] == "sigil"]
+    if not sigil_ents:
+        return False
+    note_input = what_query.parse_sigil_note_spans(query)
+    if note_input.spans or note_input.conflicts:
+        return True
+    stripped_q = what_query.strip_note_levels(query)
+    if any(w in stripped_q for w in ("激活", "能开", "几档", "满叠", "满级", "最高档", "最高级", "顶档")):
+        return True
+    for ent in sigil_ents:
+        matched_names, _ = what_query.match_sigil_effect_names(
+            conn,
+            int(ent["entity_id"]),
+            stripped_q,
+            entity_name=str(ent.get("canonical_name") or ""),
+        )
+        if matched_names:
+            return True
+    return False
+
+
+_PANEL_HINT_WORDS = ("面板", "属性面板", "基础属性", "面板数值", "数值")
+_ITEM_QUERY_WORDS = ("干嘛", "干什么", "啥用", "用途", "作用", "说明", "风味", "效果", "回多少", "恢复多少", "加多少", "是什么", "是啥", "稀有度")
+_POOL_BANNER_SPECIFIC_WORDS = ("什么卡池", "什么池", "啥池", "卡池是谁", "卡池一览", "谁up", "up池是谁")
+
+
+def _detect_pool_tense(q: str) -> Optional[str]:
+    """区分卡池时态（future / past / current）与角色的卡池配套秘纹（返回 None）。"""
+    if not any(pk in q for pk in _POOL_KEYWORDS):
+        return None
+    q_low = q.lower()
+    asks_future = any(fk in q_low for fk in _FUTURE_POOL_HINTS) or bool(_FUTURE_POOL_RE.search(q_low))
+    asks_past = any(pk2 in q_low for pk2 in _PAST_POOL_HINTS)
+    if asks_future or asks_past:
+        asks_current = bool(_CURRENT_POOL_STRICT_RE.search(q_low))
+    else:
+        asks_current = any(ck in q_low for ck in _CURRENT_POOL_HINTS)
+
+    has_pair_kw = any(w in q for w in _PAIR_KEYWORDS)
+    if (
+        has_pair_kw
+        and not asks_future
+        and not asks_past
+        and not bool(_CURRENT_POOL_STRICT_RE.search(q_low))
+        and not any(w in q_low for w in _POOL_BANNER_SPECIFIC_WORDS)
+    ):
+        return None
+
+    if asks_future and not asks_current:
+        return "future"
+    if asks_past and not asks_current:
+        return "past"
+    if asks_future and asks_current:
+        return "current_and_future"
+    return "current"
+
+
+def _detect_potential_ordinal(query: str) -> Optional[int]:
+    """抽取问句明确请求的潜能图鉴序（如「第一个潜能」-> 1），与天赋序号严格解耦。"""
+    m = _POTENTIAL_ORD_RE.search(query)
+    if not m:
+        return None
+    return _parse_cn_or_int(m.group(1) or m.group(2))
+
+
+def _detect_potential_filters(query: str) -> Tuple[Tuple[str, ...], Tuple[str, ...], bool]:
+    """抽取潜能的类别/槽位筛选条件；遇「核心还是稀有」等选择问句时不作过滤。"""
+    asks_class = bool(
+        re.search(r"(?:核心|稀有|高稀有度|普通).{0,3}(?:还是|或).{0,3}(?:核心|稀有|高稀有度|普通)", query)
+    )
+    kinds: List[str] = []
+    if not asks_class:
+        if "核心" in query:
+            kinds.append("核心")
+        if "高稀有度" in query or "稀有" in query:
+            kinds.append("稀有")
+        if "普通" in query and "普通攻击" not in query:
+            kinds.append("普通")
+
+    asks_slot_choice = bool(
+        re.search(r"(?:主控|援护|通用|前台|后台).{0,3}(?:还是|或).{0,3}(?:主控|援护|通用|前台|后台)", query)
+    )
+    slots: List[str] = []
+    if not asks_slot_choice:
+        if "主控" in query or "前台" in query:
+            slots.append("主控")
+        if "援护" in query or "后台" in query:
+            slots.append("援护")
+        if "通用" in query:
+            slots.append("通用")
+    return tuple(kinds), tuple(slots), asks_class
+
+
+def _mask_spans_for_topics(text: str, spans: Sequence[EntitySpan]) -> str:
+    """专题触发前掩蔽具名秘纹/魔物/合集/非心钥道具跨度，防止《甜蜜邀约》等被「邀约」截胡。"""
+    if not spans:
+        return text
+    chars = list(text)
+    length = len(chars)
+    for sp in spans:
+        if sp.kind in ("sigil", "monster", "collection") or (
+            sp.kind == "item" and "心钥" not in sp.canonical_name
+        ):
+            s = max(0, sp.start)
+            e = min(length, sp.end)
+            for idx in range(s, e):
+                chars[idx] = "\x00"
+    return "".join(chars)
+
+
+def _match_topic_triggers(masked_text: str, triggers: Sequence[Any]) -> bool:
+    low = masked_text.lower()
+    normed = norm_key(masked_text)
+    for raw in triggers:
+        t = str(raw or "").strip()
+        if not t:
+            continue
+        if t.lower() in low or norm_key(t) in normed:
+            return True
+    return False
+
+
+def _detect_heart_and_dating_intents(
+    raw_text: str,
+    masked_text: str,
+    conn_cfg: Mapping[str, Any],
+) -> Tuple[bool, bool, bool, bool]:
+    """精确识别心钥、心链、HeartLibrary 与含糊约会/邀约剧情。"""
+    hk_topic = what_cards.find_topic(conn_cfg, "heart_key") or {}
+    hl_topic = what_cards.find_topic(conn_cfg, "heart_link") or {}
+
+    hk_triggers = hk_topic.get("triggers") or ["心钥", "心钥文本", "重复抽卡"]
+    hl_triggers = hl_topic.get("triggers") or ["心链", "桃信"]
+    archive_triggers = hl_topic.get("archive_triggers") or ["HeartLibrary", "心链对话", "心链记录", "对话导出"]
+
+    asks_heart_key = _match_topic_triggers(raw_text, hk_triggers) or (
+        "重复" in raw_text and any(w in raw_text for w in ("抽", "旅人", "角色", "给什么", "得什么"))
+    )
+    asks_heart_library = _match_topic_triggers(masked_text, archive_triggers)
+    asks_heart_link = _match_topic_triggers(masked_text, hl_triggers) or asks_heart_library
+
+    # 含糊问「约会剧情 / 邀约剧情 / 属于心链还是限时活动」时先澄清范围，不假装收录某段剧情
+    asks_dating_ambiguous = (
+        ("约会" in masked_text or "邀约剧情" in masked_text or ("邀约" in masked_text and "剧情" in masked_text))
+        or ("邀约" in masked_text and any(w in masked_text for w in ("去哪看", "在哪看", "哪里看", "属于", "限时活动")))
+    ) and not ("心链" in masked_text and not any(w in masked_text for w in ("约会", "限时活动", "属于")))
+    if "约会" in masked_text and ("心链" in masked_text or "限时活动" in masked_text):
+        asks_dating_ambiguous = True
+
+    return asks_heart_key, asks_heart_link, asks_heart_library, asks_dating_ambiguous
+
+
+def _detect_topic_id(
+    raw_text: str,
+    conn_cfg: Mapping[str, Any],
     *,
-    now: Optional[datetime] = None,
-    server_id: str = "132",
-    user_aliases: Optional[Dict[str, str]] = None,
-    source_verified: Optional[Dict[str, str]] = None,
-    connections: Optional[Dict[str, Any]] = None,
-    last_verified: str = "",
-    stale_note: str = "",
-) -> Tuple[Optional[QueryReport], bool]:
-    """先执行全部硬护栏与确定性结构查询；仅在确实需要进入 RAG 检索时返回 `(None, True)`。
+    entities: Sequence[EntitySpan],
+    asks_dating_ambiguous: bool,
+) -> Optional[str]:
+    """在具名实体已解析后判断专题泛问（不抢占具名道具、具名秘纹或已含显式 URL）。"""
+    q_low = raw_text.lower()
+    if any(w in q_low for w in ("表情包", "哈基米表情包", "圆圆捏捏")):
+        return "emoji_pack"
 
-    这样硬护栏（纯感叹/未来卡池/查榜/兑换码/专题/明确实体结构字段）绝不触发远程
-    `llm.embed`，也避免把旧代 FAISS 结果带入无关查询或被 embed 异常吞掉硬闸。
-    """
-    q = (query or "").strip()
+    comics_topic = _official_comics_topic(dict(conn_cfg))
+    raw_triggers = comics_topic.get("triggers")
+    comics_triggers = [
+        nt
+        for nt in (
+            what_cards.norm_key(str(t))
+            for t in (raw_triggers if isinstance(raw_triggers, list) and raw_triggers else _DEFAULT_COMICS_TRIGGERS)
+        )
+        if nt
+    ]
+    comics_probe = what_cards.norm_key(raw_text).replace("涂鸦彩虹", "")
+    if (
+        any(t in comics_probe for t in comics_triggers)
+        or ("诺瓦" in comics_probe and "涂鸦" in comics_probe)
+        or ("漫画" in comics_probe and not any(k in comics_probe for k in ("密涅瓦", "少女漫画")))
+    ):
+        return "official_comics"
 
-    def run_lexical(overrides: Optional[Dict[str, Any]] = None) -> Tuple[QueryReport, bool]:
-        """按预检上下文原样转发 query_text；overrides 仅用于注入已加载的连接配置。"""
-        kwargs: Dict[str, Any] = {
-            "now": now,
-            "server_id": server_id,
-            "user_aliases": user_aliases,
-            "source_verified": source_verified,
-            "connections": connections,
-            "search_mode": "lexical_only",
-            "last_verified": last_verified,
-            "stale_note": stale_note,
-        }
-        if overrides:
-            kwargs.update(overrides)
-        return query_text(conn, query, **kwargs), False
+    has_named_item = any(sp.kind == "item" for sp in entities)
+    if not has_named_item and any(
+        w in raw_text for w in ("养成材料", "突破材料", "升阶材料", "升级材料", "材料表")
+    ):
+        return "sigil_materials" if any(w in raw_text for w in ("秘纹", "专武")) else "char_materials"
 
-    if not q or re.match(r"^[A-Za-z]:[/\\]|^/(?:etc|usr|var|home|root|tmp)/", q):
-        return run_lexical()
-    if is_non_request_exclamation(q):
-        return run_lexical()
-    conn_cfg = connections if connections is not None else what_cards.load_connections()
-    if any(w in q for w in ("多少分", "分数", "排名", "前百", "top100", "榜单", "排行榜", "第几名")) and not any(
-        w in q for w in ("怎么打", "机制", "规则", "攻略", "弱点")
+    if any(w in q_low for w in ("立绘下载", "压缩包", "解包", "资源下载", "立绘资源", "cg下载", "备用网站")):
+        return "backup_site"
+    if not asks_dating_ambiguous and any(
+        w in q_low for w in ("剧情顺序", "剧情档案", "看剧情", "剧情文本")
+    ):
+        return "story_archive"
+    return None
+
+
+def prepare_query(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    connections: Optional[Mapping[str, Any]] = None,
+    user_aliases: Optional[Mapping[str, str]] = None,
+) -> PreparedQuery:
+    """C5 统一预处理：`needs_semantic_search` 与 `query_text` 共用的分类、实体跨度与字段计划。"""
+    raw = (text or "").strip()
+    conn_cfg: Dict[str, Any] = (
+        dict(connections) if connections is not None else what_cards.load_connections()
+    )
+    q_norm = norm_key(raw)
+    note_input = what_query.parse_sigil_note_spans(raw)
+    stripped_text = what_query.strip_note_levels(raw)
+
+    if not raw:
+        return PreparedQuery(
+            raw_text="",
+            normalized_text="",
+            primary_intent="empty",
+            guardrail_kind="empty",
+            notes=note_input,
+            stripped_text="",
+        )
+
+    if re.match(r"^[A-Za-z]:[/\\]|^/(?:etc|usr|var|home|root|tmp)/", raw):
+        return PreparedQuery(
+            raw_text=raw,
+            normalized_text=q_norm,
+            primary_intent="invalid_path",
+            guardrail_kind="local_path",
+            notes=note_input,
+            stripped_text=stripped_text,
+        )
+
+    if is_non_request_exclamation(raw):
+        return PreparedQuery(
+            raw_text=raw,
+            normalized_text=q_norm,
+            primary_intent="no_request",
+            guardrail_kind="no_request",
+            notes=note_input,
+            stripped_text=stripped_text,
+        )
+
+    # 显式文章 URL 优先，不被外围关键词截胡
+    url_match = _GAMEKEE_URL_CID_RE.search(raw)
+    explicit_cid = int(url_match.group(1)) if url_match else None
+
+    if any(w in raw for w in ("多少分", "分数", "排名", "前百", "top100", "榜单", "排行榜", "第几名")) and not any(
+        w in raw for w in ("怎么打", "机制", "规则", "攻略", "弱点")
     ):
         for kw in (conn_cfg.get("leaderboard_commands") or {}):
-            if kw in q:
-                return run_lexical({"connections": conn_cfg})
-    if any(pk in q for pk in _POOL_KEYWORDS):
-        return run_lexical({"connections": conn_cfg})
-    if any(w in q.lower() for w in ("兑换码", "礼包码", "cdk", "福利码", "激活码")):
-        return run_lexical({"connections": conn_cfg})
-    if "队伍码" in q and not any(k in q for k in ("水系", "火系", "地系", "风系", "光系", "暗系")):
-        return run_lexical({"connections": conn_cfg})
-    fields, levels = _extract_fields_and_levels(q)
-    if len(levels) >= 2 and not _is_range_comparison(q):
-        return run_lexical({"connections": conn_cfg})
+            if kw in raw:
+                return PreparedQuery(
+                    raw_text=raw,
+                    normalized_text=q_norm,
+                    primary_intent="leaderboard",
+                    guardrail_kind="leaderboard",
+                    notes=note_input,
+                    stripped_text=stripped_text,
+                    explicit_article_cid=explicit_cid,
+                )
 
-    # 专题、直链与结构化事实若可确定回答，同样直接返回，无需向量召回
-    # 明确带了单篇 GameKee 文章 URL 时优先直查该条目，不让周围自然语言被专题抢走
-    url_res = _query_explicit_article_url(
+    pool_tense = _detect_pool_tense(raw)
+    if pool_tense is not None and explicit_cid is None:
+        return PreparedQuery(
+            raw_text=raw,
+            normalized_text=q_norm,
+            primary_intent=f"pool_{pool_tense}",
+            guardrail_kind=f"pool_{pool_tense}",
+            pool_tense=pool_tense,
+            notes=note_input,
+            stripped_text=stripped_text,
+        )
+
+    if any(w in raw.lower() for w in ("兑换码", "礼包码", "cdk", "福利码", "激活码")) and explicit_cid is None:
+        return PreparedQuery(
+            raw_text=raw,
+            normalized_text=q_norm,
+            primary_intent="cdk",
+            guardrail_kind="cdk",
+            notes=note_input,
+            stripped_text=stripped_text,
+        )
+
+    if "队伍码" in raw and not any(k in raw for k in ("水系", "火系", "地系", "风系", "光系", "暗系")) and explicit_cid is None:
+        return PreparedQuery(
+            raw_text=raw,
+            normalized_text=q_norm,
+            primary_intent="team_code",
+            guardrail_kind="team_code",
+            notes=note_input,
+            stripped_text=stripped_text,
+        )
+
+    # 先识别具名实体跨度与音符/URL保护跨度，再做术语字段抽取与专题判定（A8）
+    url_spans = [(m.start(), m.end()) for m in _URL_STRIP_RE.finditer(raw)]
+    note_spans = [(s, e) for s, e, _n, _lv in note_input.spans]
+
+    # 基础结构意图信号（不依赖实体）
+    low = raw.lower()
+    talent_ords_list = _detect_talent_ordinals(raw)
+    talent_ords = tuple(talent_ords_list) if talent_ords_list is not None else None
+    potential_ordinal = _detect_potential_ordinal(raw)
+    pot_kinds, pot_slots, asks_pot_class = _detect_potential_filters(raw)
+    asks_talent = talent_ords is not None or any(w in raw for w in ("天赋", "命座", "星魂"))
+    asks_potential = potential_ordinal is not None or "潜能" in raw
+    asks_cv = any(w in low for w in ("声优", "配音", "cv", "中配", "日配"))
+    asks_cv_table = asks_cv and any(
+        w in low for w in ("配音表", "声优表", "cv表", "配音人员表", "全部cv", "所有声优", "有哪些声优")
+    )
+    asks_art = any(w in raw for w in ("立绘", "皮肤", "差分", "外观", "图鉴"))
+    asks_effect = any(w in raw for w in ("特效", "效果"))
+    asks_sigil_pair = _detect_sigil_pair_intent(raw, asks_effect)
+    asks_gift = _asks_gift(raw)
+    asks_panel = any(w in stripped_text for w in _PANEL_HINT_WORDS)
+    asks_voice = any(w in raw for w in ("语音", "台词"))
+
+    prelim_fields = what_query.normalize_query_fields(
+        raw,
+        entity_kind=None,
+        protected_spans=[*url_spans, *note_spans],
+        glossary=conn_cfg.get("concept_glossary") or (),
+    )
+    playable_or_pool = bool(
+        asks_sigil_pair
+        or asks_talent
+        or asks_potential
+        or asks_gift
+        or asks_panel
+        or any(
+            fk.startswith(("stat.", "traveler.ability", "traveler.potential", "skill.talent", "gift."))
+            for fk in prelim_fields
+        )
+    )
+
+    entity_spans, fuzzy_cands, glossary_entity_notes = _resolve_entity_spans(
         conn,
-        q,
+        raw,
         conn_cfg=conn_cfg,
-        last_verified=(source_verified or {}).get("wiki") or last_verified,
-        search_mode="structured",
-        degraded_reason=None,
-        stale_note=stale_note,
+        user_aliases=user_aliases,
+        note_spans=note_spans,
+        url_spans=url_spans,
+        playable_or_pool=playable_or_pool,
+        asks_effect=asks_effect,
+        prelim_fields=prelim_fields,
     )
-    if url_res is not None:
-        return url_res, False
 
-    topic_res = _query_curated_topics(
-        conn, q, conn_cfg=conn_cfg, last_verified=(source_verified or {}).get("wiki") or last_verified,
-        search_mode="structured", degraded_reason=None, stale_note=stale_note,
+    # 组装保护跨度（URL + 音符 + 显式识别的实体跨度，避免「后台旧帽」被误拆出「后台」）
+    protected_list: List[Tuple[int, int]] = [*url_spans, *note_spans]
+    for sp in entity_spans:
+        if sp.explicit and sp.origin != "glossary_entity" and sp.end > sp.start:
+            protected_list.append((sp.start, sp.end))
+    protected_spans = tuple(dict.fromkeys(protected_list))
+
+    glossary_raw = conn_cfg.get("concept_glossary") or ()
+    glossary_matches = tuple(
+        what_cards.match_glossary_terms(
+            raw,
+            conn_cfg,
+            protected_spans=protected_spans,
+            include_analogy=False,
+        )
     )
-    if topic_res is not None:
-        return topic_res, False
 
-    intents = _extract_structured_intents(q, fields, levels)
-    wants_structured = bool(intents["wants_structured"])
-    entities, fuzzy_cands = _resolve_entities(conn, q, conn_cfg=conn_cfg, user_aliases=user_aliases)
-    if not entities and fuzzy_cands and wants_structured:
-        return run_lexical({"connections": conn_cfg})
-    if not entities and intents["asks_cv"]:
-        return run_lexical({"connections": conn_cfg})
-    if entities and wants_structured:
-        return run_lexical({"connections": conn_cfg})
-    if entities and len(entities) == 1 and entities[0]["kind"] == "collection":
-        return run_lexical({"connections": conn_cfg})
-    return None, True
+    # 按实体类型分别归一结构字段（fields_by_kind），避免旅人与道具/秘纹字段互串
+    fields_by_kind: Dict[str, Tuple[str, ...]] = {}
+    kinds_present = list(dict.fromkeys(sp.kind for sp in entity_spans))
+    for ekind in kinds_present:
+        k_fields = what_query.normalize_query_fields(
+            raw,
+            entity_kind=ekind,
+            protected_spans=protected_spans,
+            glossary=glossary_raw,
+        )
+        if ekind == "traveler":
+            # 保留未加「专武」但直接问某旅人「主位效果/协奏/辅位」的防护（给出「属于旅人，没有秘纹…」）
+            if not asks_sigil_pair and not any(sp.kind == "sigil" for sp in entity_spans):
+                for fk in what_query.normalize_query_fields(
+                    raw,
+                    entity_kind=None,
+                    protected_spans=protected_spans,
+                    glossary=glossary_raw,
+                ):
+                    if fk.startswith("sigil.") and fk not in k_fields:
+                        k_fields.append(fk)
+            if asks_sigil_pair:
+                # 若问句问的是配套秘纹的属性/效果，不在旅人自身再查 sigil.* / stat.*
+                k_fields = [fk for fk in k_fields if not fk.startswith("sigil.")]
+                if any(w in raw for w in _PAIR_KEYWORDS) and not any(
+                    w in raw for w in ("攻击和", "和专武", "自带", "自身", "角色面板", "旅人面板")
+                ):
+                    k_fields = [fk for fk in k_fields if not fk.startswith("stat.")]
+        elif ekind == "item":
+            if asks_gift and not any(
+                w in raw for w in ("风味", "用途", "说明", "干什么用", "稀有度")
+            ):
+                k_fields = [fk for fk in k_fields if fk.startswith("item.") and fk != "item.desc"]
+            else:
+                if any(
+                    w in raw
+                    for w in ("有什么用", "有啥用", "干什么用", "干嘛", "作用", "用途", "回多少", "恢复多少", "加多少")
+                ) and "item.desc" not in k_fields:
+                    k_fields = ["item.desc", *k_fields]
+                if not k_fields and any(w in raw for w in _ITEM_QUERY_WORDS):
+                    k_fields = ["item.desc", "item.literary"]
+        fields_by_kind[ekind] = tuple(k_fields)
+
+    if asks_sigil_pair and "sigil" not in fields_by_kind:
+        pair_sig_fields = what_query.normalize_query_fields(
+            raw,
+            entity_kind="sigil",
+            protected_spans=protected_spans,
+            glossary=glossary_raw,
+        )
+        fields_by_kind["sigil"] = tuple(pair_sig_fields)
+
+    general_fields = what_query.normalize_query_fields(
+        raw,
+        entity_kind=None,
+        protected_spans=protected_spans,
+        glossary=glossary_raw,
+    )
+    merged_fields: List[str] = []
+    for k_fields in fields_by_kind.values():
+        for fk in k_fields:
+            if fk not in merged_fields:
+                merged_fields.append(fk)
+    if not merged_fields:
+        merged_fields = list(general_fields)
+    if "skill.talent" in merged_fields:
+        asks_talent = True
+
+    levels_list = _extract_level_ints(stripped_text)
+    range_conflict = len(levels_list) >= 2 and not _is_range_comparison(raw, merged_fields)
+    level_plan = what_query.plan_levels(merged_fields, levels_list, stripped_text)
+    levels_by_axis = {ax: tuple(vals) for ax, vals in level_plan.by_axis.items() if vals}
+    max_axes = what_query.plan_max_axes(merged_fields, level_plan.by_axis, stripped_text)
+
+    masked_for_topics = _mask_spans_for_topics(raw, entity_spans)
+    asks_heart_key, asks_heart_link, asks_heart_library, asks_dating_ambiguous = (
+        _detect_heart_and_dating_intents(raw, masked_for_topics, conn_cfg)
+    )
+    has_explicit_sigil = any(sp.explicit and sp.kind == "sigil" for sp in entity_spans)
+    if has_explicit_sigil:
+        asks_dating_ambiguous = False
+    topic_id = _detect_topic_id(
+        raw,
+        conn_cfg,
+        entities=entity_spans,
+        asks_dating_ambiguous=asks_dating_ambiguous,
+    )
+
+    entities_dicts = tuple(sp.as_entity_dict() for sp in entity_spans)
+    sigil_class_or_compare = has_explicit_sigil and (
+        asks_heart_link or any(w in raw for w in ("是什么", "是啥", "还是秘纹", "是不是秘纹", "算秘纹"))
+    )
+    intents_map = {
+        "talent_ords": talent_ords_list,
+        "asks_talent": asks_talent,
+        "asks_cv": asks_cv,
+        "asks_cv_table": asks_cv_table,
+        "asks_art": asks_art,
+        "asks_effect": asks_effect,
+        "asks_sigil_pair": asks_sigil_pair,
+        "asks_gift": asks_gift,
+        "wants_structured": bool(
+            merged_fields
+            or levels_list
+            or asks_talent
+            or asks_potential
+            or asks_panel
+            or asks_cv
+            or asks_sigil_pair
+            or asks_art
+            or asks_effect
+            or asks_gift
+            or sigil_class_or_compare
+        ),
+    }
+    wants_structured = _sigil_wants_structured(
+        conn, raw, entities_dicts, merged_fields, intents_map
+    )
+
+    subintents: List[str] = []
+    if explicit_cid is not None:
+        subintents.append("explicit_url")
+    if topic_id is not None:
+        subintents.append(f"topic:{topic_id}")
+    if asks_gift:
+        subintents.append("gift")
+    if asks_heart_key:
+        subintents.append("heart_key")
+    if asks_heart_link:
+        subintents.append("heart_link")
+    if asks_heart_library:
+        subintents.append("heart_library")
+    if asks_dating_ambiguous:
+        subintents.append("dating_ambiguous")
+    if asks_sigil_pair:
+        subintents.append("sigil_pair")
+    if asks_talent:
+        subintents.append("talent")
+    if asks_potential:
+        subintents.append("potential")
+    if asks_cv:
+        subintents.append("cv")
+    if asks_art:
+        subintents.append("art")
+    if asks_panel or any(fk.startswith("stat.") for fk in merged_fields):
+        subintents.append("panel")
+    if any(fk.startswith("traveler.ability") for fk in merged_fields):
+        subintents.append("ability")
+    if any(fk.startswith("item.") for fk in merged_fields):
+        subintents.append("item")
+    if any(fk.startswith("sigil.") for fk in merged_fields):
+        subintents.append("sigil")
+    if not subintents and entities_dicts and len(entities_dicts) == 1 and entities_dicts[0]["kind"] == "collection":
+        subintents.append("collection")
+
+    if explicit_cid is not None:
+        primary_intent = "explicit_url"
+    elif range_conflict:
+        primary_intent = "range_conflict"
+    elif topic_id in ("emoji_pack", "official_comics"):
+        primary_intent = topic_id
+    elif asks_dating_ambiguous:
+        primary_intent = "dating_clarify"
+    elif asks_gift and (asks_heart_key or not wants_structured):
+        primary_intent = "gift"
+    elif (asks_heart_key or asks_heart_link or asks_heart_library) and not has_explicit_sigil:
+        primary_intent = "heart_key_link"
+    elif topic_id is not None:
+        primary_intent = topic_id
+    elif asks_gift:
+        primary_intent = "gift"
+    elif (entities_dicts and wants_structured) or (not entities_dicts and fuzzy_cands and wants_structured) or (not entities_dicts and asks_cv):
+        primary_intent = "structured"
+    elif entities_dicts and len(entities_dicts) == 1 and entities_dicts[0]["kind"] == "collection":
+        primary_intent = "collection"
+    else:
+        primary_intent = "rag"
+
+    return PreparedQuery(
+        raw_text=raw,
+        normalized_text=q_norm,
+        entity_spans=tuple(entity_spans),
+        entities=entities_dicts,
+        fuzzy_cands=tuple(fuzzy_cands),
+        primary_intent=primary_intent,
+        subintents=tuple(dict.fromkeys(subintents)),
+        fields_by_kind=fields_by_kind,
+        fields=tuple(merged_fields),
+        levels=tuple(levels_list),
+        levels_by_axis=levels_by_axis,
+        max_axes=max_axes,
+        talent_ordinals=talent_ords,
+        potential_ordinal=potential_ordinal,
+        potential_kinds=pot_kinds,
+        potential_slots=pot_slots,
+        asks_potential_class=asks_pot_class,
+        notes=note_input,
+        stripped_text=stripped_text,
+        protected_spans=protected_spans,
+        glossary_matches=glossary_matches,
+        glossary_entity_notes=tuple(glossary_entity_notes),
+        asks_panel=asks_panel,
+        asks_talent=asks_talent,
+        asks_potential=asks_potential,
+        asks_cv=asks_cv,
+        asks_cv_table=asks_cv_table,
+        asks_art=asks_art,
+        asks_effect=asks_effect,
+        asks_sigil_pair=asks_sigil_pair,
+        asks_gift=asks_gift,
+        asks_heart_key=asks_heart_key,
+        asks_heart_link=asks_heart_link,
+        asks_heart_library=asks_heart_library,
+        asks_dating_ambiguous=asks_dating_ambiguous,
+        asks_voice=asks_voice,
+        wants_structured=wants_structured,
+        explicit_article_cid=explicit_cid,
+        topic_id=topic_id,
+        pool_tense=pool_tense,
+        range_conflict=range_conflict,
+    )
 
 
-def query_text(
+def _execute_deterministic(
     conn: sqlite3.Connection,
-    query: str,
+    prep: PreparedQuery,
     *,
-    now: Optional[datetime] = None,
-    server_id: str = "132",
-    user_aliases: Optional[Dict[str, str]] = None,
-    source_verified: Optional[Dict[str, str]] = None,
-    connections: Optional[Dict[str, Any]] = None,
-    dense_candidates: Optional[Sequence[Tuple[int, float]]] = None,
-    search_mode: str = "lexical_only",
-    degraded_reason: Optional[str] = None,
-    last_verified: str = "",
-    stale_note: str = "",
-) -> QueryReport:
-    """stage-2/3 统一只读文本检索入口。"""
-    q = (query or "").strip()
-    if not q:
+    now: Optional[datetime],
+    server_id: str,
+    source_verified: Optional[Dict[str, str]],
+    conn_cfg: Dict[str, Any],
+    search_mode: str,
+    degraded_reason: Optional[str],
+    last_verified: str,
+    stale_note: str,
+) -> Optional[QueryReport]:
+    """统一确定性执行核心：预检与正式查库 100% 走同一路由与答复构造。"""
+    q = prep.raw_text
+    if prep.guardrail_kind == "empty":
         return _build_report(
             status="not_found",
             subject="",
@@ -875,10 +1539,7 @@ def query_text(
             search_mode=search_mode,
             degraded_reason=degraded_reason,
         )
-
-    # 安全过滤：仅当输入不是本地磁盘路径/可疑任意抓取指令时正常检索；
-    # 允许识别合法 gamekee.com/stellasora/<cid>.html
-    if re.match(r"^[A-Za-z]:[/\\]|^/(?:etc|usr|var|home|root|tmp)/", q):
+    if prep.guardrail_kind == "local_path":
         return _build_report(
             status="not_found",
             subject="",
@@ -890,31 +1551,26 @@ def query_text(
             search_mode=search_mode,
             degraded_reason=degraded_reason,
         )
-
-    # 1. TQ8 纯感叹护栏
-    if is_non_request_exclamation(q):
+    if prep.guardrail_kind == "no_request":
         content = "状态：no_request｜说明：用户只是在感叹或抱怨，没有提出资料查询请求。请勿输出任何星塔旅人资料，也无需回复。"
         return QueryReport(
-            status="no_request", content=content, search_mode=search_mode,
-            degraded_reason=degraded_reason, evidence_text=content,
+            status="no_request",
+            content=content,
+            search_mode=search_mode,
+            degraded_reason=degraded_reason,
+            evidence_text=content,
         )
 
-    conn_cfg = connections if connections is not None else what_cards.load_connections()
     current_dt = now or datetime.now(timezone.utc)
     if current_dt.tzinfo is None:
         current_dt = current_dt.replace(tzinfo=timezone.utc)
     cn_dt = current_dt.astimezone(_CN_TZ)
     src_ver = dict(source_verified or {})
     wiki_ver = src_ver.get("wiki") or last_verified or ""
-
-    # 确定性规则/结构直查分支在未发生显式降级时标为 structured，避免误导成「混合检索回退」
     det_mode = "structured" if (search_mode == "lexical_only" and not degraded_reason) else search_mode
 
-    # 2. R15 口头查榜引导
-    lb_cmds = conn_cfg.get("leaderboard_commands") or {}
-    if any(w in q for w in ("多少分", "分数", "排名", "前百", "top100", "榜单", "排行榜", "第几名")) and not any(
-        w in q for w in ("怎么打", "机制", "规则", "攻略", "弱点")
-    ):
+    if prep.guardrail_kind == "leaderboard":
+        lb_cmds = conn_cfg.get("leaderboard_commands") or {}
         for kw, cmd in lb_cmds.items():
             if kw in q:
                 return _build_report(
@@ -930,18 +1586,8 @@ def query_text(
                     stale_note=stale_note,
                 )
 
-    # 3. TQ10 未来卡池硬闸 & 历史卡池（712509）& TQ9 当前卡池
-    if any(pk in q for pk in _POOL_KEYWORDS):
-        q_low = q.lower()
-        asks_future = any(fk in q_low for fk in _FUTURE_POOL_HINTS) or bool(_FUTURE_POOL_RE.search(q_low))
-        asks_past = any(pk2 in q_low for pk2 in _PAST_POOL_HINTS)
-        # 只要问句中明确出现未来/复刻或历史/上期指向词，除非同时显式点名这期/当期/本期（如「这期和下期卡池」），
-        # 否则句首「现在/目前/当前」（意为“截至目前”）一律不得覆盖未来或历史时态。
-        if asks_future or asks_past:
-            asks_current = bool(_CURRENT_POOL_STRICT_RE.search(q_low))
-        else:
-            asks_current = any(ck in q_low for ck in _CURRENT_POOL_HINTS)
-        if asks_future and not asks_current:
+    if prep.pool_tense is not None and prep.explicit_article_cid is None:
+        if prep.pool_tense == "future":
             return _build_report(
                 status="not_available",
                 subject="下期/未来卡池",
@@ -953,7 +1599,7 @@ def query_text(
                 search_mode=det_mode,
                 degraded_reason=degraded_reason,
             )
-        if asks_past and not asks_current:
+        if prep.pool_tense == "past":
             return _query_past_pools(
                 conn,
                 q,
@@ -970,14 +1616,13 @@ def query_text(
             current_ts=int(current_dt.timestamp()),
             server_id=server_id,
             pool_verified=src_ver.get("pool") or wiki_ver,
-            include_future_missing=asks_future,
+            include_future_missing=(prep.pool_tense == "current_and_future"),
             search_mode=det_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
         )
 
-    # 4. TQ5 兑换码（CDK）
-    if any(w in q.lower() for w in ("兑换码", "礼包码", "cdk", "福利码", "激活码")):
+    if prep.guardrail_kind == "cdk":
         return _query_cdks(
             conn,
             q,
@@ -989,34 +1634,20 @@ def query_text(
             stale_note=stale_note,
         )
 
-    # 5. 精确 URL 直查（stellasora/<cid>.html）：显式附带具体文章链接时优先直查该篇，不被主题词截走
-    url_res = _query_explicit_article_url(
-        conn,
-        q,
-        conn_cfg=conn_cfg,
-        last_verified=wiki_ver,
-        search_mode=det_mode,
-        degraded_reason=degraded_reason,
-        stale_note=stale_note,
-    )
-    if url_res is not None:
-        return url_res
+    if prep.explicit_article_cid is not None:
+        url_res = _query_explicit_article_url(
+            conn,
+            q,
+            conn_cfg=conn_cfg,
+            last_verified=wiki_ver,
+            search_mode=det_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+        if url_res is not None:
+            return url_res
 
-    # 6. TQ4 官方漫画与小剧场 / TQ3 表情包 / R8 材料 / R11 外部工具专题快捷路由
-    topic_res = _query_curated_topics(
-        conn,
-        q,
-        conn_cfg=conn_cfg,
-        last_verified=wiki_ver,
-        search_mode=det_mode,
-        degraded_reason=degraded_reason,
-        stale_note=stale_note,
-    )
-    if topic_res is not None:
-        return topic_res
-
-    # 6.5 裸问「队伍码」时明确拒发码并引导使用 stellasora_how，不被自身词面过滤误吞
-    if "队伍码" in q and not any(k in q for k in ("水系", "火系", "地系", "风系", "光系", "暗系")):
+    if prep.guardrail_kind == "team_code":
         return _build_report(
             status="not_available",
             subject="游戏内编成码/配队码",
@@ -1029,9 +1660,7 @@ def query_text(
             degraded_reason=degraded_reason,
         )
 
-    # 7. 多等级防交叉配对检查（区间比较与多轴混问不在此列，见 _is_range_comparison）
-    fields, levels = _extract_fields_and_levels(q)
-    if len(levels) >= 2 and not _is_range_comparison(q):
+    if prep.range_conflict:
         return _build_report(
             status="clarify",
             subject="",
@@ -1044,61 +1673,28 @@ def query_text(
             degraded_reason=degraded_reason,
         )
 
-    # 8. 实体解析与容错澄清（长标题/合集优先 → 显式/默认形态 → 定制别名 → rapidfuzz/pypinyin）
-    intents = _extract_structured_intents(q, fields, levels)
-    talent_ords: Optional[List[int]] = intents["talent_ords"]
-    asks_talent = bool(intents["asks_talent"])
-    asks_cv = bool(intents["asks_cv"])
-    asks_cv_table = bool(intents["asks_cv_table"])
-    asks_art = bool(intents["asks_art"])
-    asks_effect = bool(intents["asks_effect"])
-    asks_sigil_pair = bool(intents["asks_sigil_pair"])
-    asks_voice = any(w in q for w in ("语音", "台词"))
-    wants_structured = bool(intents["wants_structured"])
+    # 漫画/表情包专题（在模糊纠错之前，且「涂鸦彩虹」已从 comics_probe 剥离）
+    if prep.topic_id in ("emoji_pack", "official_comics"):
+        topic_res = _query_topic_by_id(
+            conn,
+            q,
+            topic_id=prep.topic_id,
+            conn_cfg=conn_cfg,
+            last_verified=wiki_ver,
+            search_mode=det_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+        if topic_res is not None:
+            return topic_res
 
-    entities, fuzzy_cands = _resolve_entities(
-        conn,
-        q,
-        conn_cfg=conn_cfg,
-        user_aliases=user_aliases,
-    )
-
-    # 8.5 同名「秘纹 vs 怪物」消歧（例如 TQ1「翠煌之刃特效是啥」：708469 秘纹 vs 711586 怪物）
-    if len(entities) > 1 and (asks_effect or any(fk.startswith("sigil.") for fk in fields)):
-        sigil_ents = [e for e in entities if e["kind"] == "sigil"]
-        if sigil_ents:
-            entities = sigil_ents
-
-    # 仅在确实是 1 个实体且同词有秘纹与非秘纹（如「翠煌之刃」别名可能只挂在了某一个实体上）时补查 alias 表找同名 sigil
-    if entities and (asks_effect or any(fk.startswith("sigil.") for fk in fields)):
-        if all(e["kind"] != "sigil" for e in entities):
-            names = [norm_key(e["canonical_name"]) for e in entities if e.get("canonical_name")]
-            if names:
-                ph = ",".join("?" for _ in names)
-                sig_hits = conn.execute(
-                    f"SELECT DISTINCT e.entity_id, e.kind, e.canonical_name, e.content_id, e.entry_id "
-                    f"FROM alias a JOIN entity e ON e.entity_id = a.entity_id "
-                    f"WHERE a.alias_norm IN ({ph}) AND e.kind = 'sigil'",
-                    names,
-                ).fetchall()
-                if sig_hits:
-                    entities = [
-                        {
-                            "entity_id": int(r["entity_id"]),
-                            "kind": r["kind"],
-                            "canonical_name": r["canonical_name"],
-                            "content_id": int(r["content_id"]) if r["content_id"] is not None else None,
-                            "entry_id": int(r["entry_id"]) if r["entry_id"] is not None else None,
-                            "origin": "sigil_disambig",
-                            "scope": "global",
-                        }
-                        for r in sig_hits
-                    ]
+    entities = list(prep.entities)
+    fuzzy_cands = list(prep.fuzzy_cands)
 
     # 错字/音近仅作澄清（不瞎报数值/字段）
-    if not entities and fuzzy_cands and wants_structured:
-        cand_lines = []
-        cand_urls = []
+    if not entities and fuzzy_cands and prep.wants_structured:
+        cand_lines: List[str] = []
+        cand_urls: List[str] = []
         for fc in fuzzy_cands[:4]:
             url = _url_for_cid(conn, fc["content_id"]) if fc.get("content_id") else ""
             kind_lbl = _KIND_CN.get(fc["kind"], fc["kind"])
@@ -1118,10 +1714,10 @@ def query_text(
             stale_note=stale_note,
         )
 
-    # 8.8 明确问某角色 CV 但未解析到实体或相似候选：不穿透到全表 RAG，直接显式返回未收录（显式索要总表时返回配音表页）
-    if not entities and asks_cv:
+    # 明确问某角色 CV 但未解析到实体或相似候选
+    if not entities and prep.asks_cv:
         cv_table_cid = int((conn_cfg.get("special_pages") or {}).get("cv_table_cid") or 727328)
-        if asks_cv_table:
+        if prep.asks_cv_table:
             cv_row = conn.execute("SELECT 1 FROM article WHERE content_id=?", (cv_table_cid,)).fetchone()
             if cv_row:
                 return _summarize_article_by_cid(
@@ -1146,8 +1742,58 @@ def query_text(
             stale_note=stale_note,
         )
 
-    # 8.6 礼物问句：只答具体道具名（正向/反向/默契点数），不进入泛化召回
-    if intents.get("asks_gift"):
+    # 含糊约会/邀约剧情范围澄清（Q19）
+    if prep.asks_dating_ambiguous:
+        return _build_dating_clarify_report(
+            conn,
+            prep=prep,
+            conn_cfg=conn_cfg,
+            last_verified=wiki_ver,
+            search_mode=det_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+
+    # 心钥 / 心链 / HeartLibrary（含与礼物/天赋/道具并列的多子问组合 Q01/Q02/Q17/Q18）；
+    # 若问句中已显式命中具名秘纹（如「甜蜜邀约是心链约会活动，还是秘纹？」），不抢占实体查档。
+    has_explicit_sigil = any(sp.explicit and sp.kind == "sigil" for sp in prep.entity_spans)
+    if (prep.asks_heart_key or prep.asks_heart_link or prep.asks_heart_library) and not has_explicit_sigil:
+        return _query_heart_key_link_composite(
+            conn,
+            prep=prep,
+            conn_cfg=conn_cfg,
+            last_verified=wiki_ver,
+            search_mode=det_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+
+    # 泛专题（材料表 / 备用网站 / 剧情档案，具名实体优先已被 topic_id 约束）
+    if prep.topic_id is not None:
+        topic_res = _query_topic_by_id(
+            conn,
+            q,
+            topic_id=prep.topic_id,
+            conn_cfg=conn_cfg,
+            last_verified=wiki_ver,
+            search_mode=det_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+        )
+        if topic_res is not None:
+            return topic_res
+
+    # 纯礼物问句（或无其他非礼物结构字段时走统一礼物问答；含其他字段则由下面结构化直查合并作答）
+    other_structured = bool(
+        prep.asks_talent
+        or prep.asks_potential
+        or prep.asks_cv
+        or prep.asks_sigil_pair
+        or prep.asks_art
+        or prep.asks_panel
+        or any(not fk.startswith("gift.") for fk in prep.fields)
+    )
+    if prep.asks_gift and not other_structured:
         gift_report = _query_gift_question(
             conn,
             q,
@@ -1160,25 +1806,26 @@ def query_text(
         if gift_report is not None:
             return gift_report
 
-    # 9. 实体命中的确定性结构查询（TQ1 / TQ2 / TQ6 / TQ7 / TQ11 / TQ12 / 立绘 / 面板 / 合集）
-    if entities and wants_structured:
+    # 具名实体结构化直查
+    if entities and (prep.wants_structured or prep.asks_gift):
         structured = _query_structured_on_entities(
             conn,
             q,
             entities=entities,
-            fields=fields,
-            levels=levels,
-            talent_ords=talent_ords,
-            asks_talent=asks_talent,
-            asks_cv=asks_cv,
-            asks_sigil_pair=asks_sigil_pair,
-            asks_art=asks_art,
-            asks_effect=asks_effect,
+            fields=list(prep.fields),
+            levels=list(prep.levels),
+            talent_ords=list(prep.talent_ordinals) if prep.talent_ordinals is not None else None,
+            asks_talent=prep.asks_talent,
+            asks_cv=prep.asks_cv,
+            asks_sigil_pair=prep.asks_sigil_pair,
+            asks_art=prep.asks_art,
+            asks_effect=prep.asks_effect,
             conn_cfg=conn_cfg,
             last_verified=wiki_ver,
             search_mode=det_mode,
             degraded_reason=degraded_reason,
             stale_note=stale_note,
+            prepared=prep,
         )
         if structured is not None:
             return structured
@@ -1194,21 +1841,96 @@ def query_text(
             stale_note=stale_note,
         )
 
+    return None
+
+
+def needs_semantic_search(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    now: Optional[datetime] = None,
+    server_id: str = "132",
+    user_aliases: Optional[Dict[str, str]] = None,
+    source_verified: Optional[Dict[str, str]] = None,
+    connections: Optional[Dict[str, Any]] = None,
+    last_verified: str = "",
+    stale_note: str = "",
+) -> Tuple[Optional[QueryReport], bool]:
+    """先执行全部硬护栏与确定性结构查询；仅在确实需要进入 RAG 检索时返回 `(None, True)`。
+
+    与 `query_text` 共用 `prepare_query` + `_execute_deterministic`，保证预检与正式查库 100% 一致，
+    确定性问题零 embedding 调用。
+    """
+    conn_cfg = connections if connections is not None else what_cards.load_connections()
+    prep = prepare_query(conn, query, connections=conn_cfg, user_aliases=user_aliases)
+    det_report = _execute_deterministic(
+        conn,
+        prep,
+        now=now,
+        server_id=server_id,
+        source_verified=source_verified,
+        conn_cfg=conn_cfg,
+        search_mode="lexical_only",
+        degraded_reason=None,
+        last_verified=last_verified,
+        stale_note=stale_note,
+    )
+    if det_report is not None:
+        return det_report, False
+    return None, True
+
+
+def query_text(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    now: Optional[datetime] = None,
+    server_id: str = "132",
+    user_aliases: Optional[Dict[str, str]] = None,
+    source_verified: Optional[Dict[str, str]] = None,
+    connections: Optional[Dict[str, Any]] = None,
+    dense_candidates: Optional[Sequence[Tuple[int, float]]] = None,
+    search_mode: str = "lexical_only",
+    degraded_reason: Optional[str] = None,
+    last_verified: str = "",
+    stale_note: str = "",
+) -> QueryReport:
+    """stage-2/3 统一只读文本检索入口。"""
+    conn_cfg = connections if connections is not None else what_cards.load_connections()
+    prep = prepare_query(conn, query, connections=conn_cfg, user_aliases=user_aliases)
+    det_report = _execute_deterministic(
+        conn,
+        prep,
+        now=now,
+        server_id=server_id,
+        source_verified=source_verified,
+        conn_cfg=conn_cfg,
+        search_mode=search_mode,
+        degraded_reason=degraded_reason,
+        last_verified=last_verified,
+        stale_note=stale_note,
+    )
+    if det_report is not None:
+        return det_report
+
     # 10. 混合 RAG 召回（隔离 jieba + FTS5 BM25 + 可选向量 dense_candidates RRF）
+    src_ver = dict(source_verified or {})
+    wiki_ver = src_ver.get("wiki") or last_verified or ""
     rag_mode = "lexical_only" if search_mode == "structured" else search_mode
     return _query_rag_hybrid(
         conn,
-        q,
-        entities=entities,
-        fuzzy_cands=fuzzy_cands,
+        prep.raw_text,
+        entities=list(prep.entities),
+        fuzzy_cands=list(prep.fuzzy_cands),
         conn_cfg=conn_cfg,
-        allow_heart_key=("心钥" in q),
-        asks_voice=asks_voice,
+        allow_heart_key=prep.asks_heart_key,
+        asks_voice=prep.asks_voice,
         dense_candidates=dense_candidates,
         last_verified=wiki_ver,
         search_mode=rag_mode,
         degraded_reason=degraded_reason,
         stale_note=stale_note,
+        protected_spans=prep.protected_spans,
     )
 
 
@@ -1468,20 +2190,19 @@ def _official_comics_entry_ids(topic: Dict[str, Any]) -> Set[int]:
     return entry_ids
 
 
-def _query_curated_topics(
+def _query_topic_by_id(
     conn: sqlite3.Connection,
     query: str,
     *,
+    topic_id: str,
     conn_cfg: Dict[str, Any],
     last_verified: str,
     search_mode: str,
     degraded_reason: Optional[str],
     stale_note: str,
 ) -> Optional[QueryReport]:
-    q_low = query.lower()
-
-    # 1) TQ3 表情包
-    if any(w in q_low for w in ("表情包", "哈基米表情包", "圆圆捏捏")):
+    """按预检确定的 `topic_id` 执行专题路由。"""
+    if topic_id == "emoji_pack":
         emoji_cid = int((conn_cfg.get("special_pages") or {}).get("emoji_collection_cid") or 719780)
         arow = conn.execute("SELECT title, source_url FROM article WHERE content_id=?", (emoji_cid,)).fetchone()
         if arow:
@@ -1489,7 +2210,6 @@ def _query_curated_topics(
                 "SELECT anchor_text, url FROM link_ref WHERE content_id=? AND link_kind='external' ORDER BY link_id",
                 (emoji_cid,),
             ).fetchall()
-            # 主题级扩展：「魔王酱/魔王」→「魔魔王」
             target_words: List[str] = []
             if any(k in query for k in ("魔王酱", "魔魔王", "魔王")):
                 target_words.append("魔魔王")
@@ -1514,26 +2234,11 @@ def _query_curated_topics(
                 stale_note=stale_note,
                 matched_cids=[emoji_cid],
             )
+        return None
 
-    # 2) TQ4 官方漫画与小剧场（GameKee 游戏鉴赏页；复用实体规范化以剥离带空格/全半角的「涂鸦彩虹」，并排除人物特指）
-    comics_topic = _official_comics_topic(conn_cfg)
-    comics_url = _official_comics_url(comics_topic)
-    raw_triggers = comics_topic.get("triggers")
-    comics_triggers = [
-        nt
-        for nt in (
-            what_cards.norm_key(str(t))
-            for t in (raw_triggers if isinstance(raw_triggers, list) and raw_triggers else _DEFAULT_COMICS_TRIGGERS)
-        )
-        if nt
-    ]
-    comics_probe = what_cards.norm_key(query).replace("涂鸦彩虹", "")
-    comics_hit = (
-        any(t in comics_probe for t in comics_triggers)
-        or ("诺瓦" in comics_probe and "涂鸦" in comics_probe)
-        or ("漫画" in comics_probe and not any(k in comics_probe for k in ("密涅瓦", "少女漫画")))
-    )
-    if comics_hit:
+    if topic_id == "official_comics":
+        comics_topic = _official_comics_topic(conn_cfg)
+        comics_url = _official_comics_url(comics_topic)
         return _build_report(
             status="ok",
             subject="星塔旅人官方漫画与小剧场（GameKee 游戏鉴赏）",
@@ -1549,10 +2254,9 @@ def _query_curated_topics(
             stale_note=stale_note,
         )
 
-    # 3) R8 养成材料表（泛问）：只返回对应原页链接，不加啰嗦尾句
-    if any(w in query for w in ("养成材料", "突破材料", "升阶材料", "升级材料", "材料表")):
+    if topic_id in ("sigil_materials", "char_materials"):
         sp = conn_cfg.get("special_pages") or {}
-        if any(w in query for w in ("秘纹", "专武")):
+        if topic_id == "sigil_materials":
             mcid = int(sp.get("sigil_material_cid") or 726203)
             label = "秘纹养成材料类型表"
         else:
@@ -1573,16 +2277,15 @@ def _query_curated_topics(
             matched_cids=[mcid],
         )
 
-    # 4) R11 外部工具站点（心链 HeartLibrary / 剧情两站 / 立绘压缩包备用网站）
-    if any(w in q_low for w in ("心链", "heartlibrary")):
-        ecid = 702541
-        return _external_tool_report(conn, ecid, "HeartLibrary（心链对话整理）", last_verified, search_mode, degraded_reason, stale_note)
-    if any(w in q_low for w in ("立绘下载", "压缩包", "解包", "资源下载", "立绘资源", "cg下载", "备用网站")):
-        ecid = 698913
-        return _external_tool_report(conn, ecid, "备用网站（立绘/图片/OP/ED 资源下载）", last_verified, search_mode, degraded_reason, stale_note)
-    if any(w in q_low for w in ("剧情顺序", "剧情档案", "看剧情", "剧情文本")):
-        urls = []
-        lines = []
+    if topic_id == "backup_site":
+        return _external_tool_report(
+            conn, 698913, "备用网站（立绘/图片/OP/ED 资源下载）",
+            last_verified, search_mode, degraded_reason, stale_note,
+        )
+
+    if topic_id == "story_archive":
+        urls: List[str] = []
+        lines: List[str] = []
         for ecid in (728768, 723255):
             ar = conn.execute("SELECT title, source_url FROM article WHERE content_id=?", (ecid,)).fetchone()
             if ar:
@@ -1602,8 +2305,412 @@ def _query_curated_topics(
                 stale_note=stale_note,
                 matched_cids=[728768, 723255],
             )
+    return None
+
+
+def _query_curated_topics(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    conn_cfg: Dict[str, Any],
+    last_verified: str,
+    search_mode: str,
+    degraded_reason: Optional[str],
+    stale_note: str,
+) -> Optional[QueryReport]:
+    q_low = query.lower()
+
+    # 1) TQ3 表情包
+    if any(w in q_low for w in ("表情包", "哈基米表情包", "圆圆捏捏")):
+        return _query_topic_by_id(
+            conn, query, topic_id="emoji_pack", conn_cfg=conn_cfg,
+            last_verified=last_verified, search_mode=search_mode,
+            degraded_reason=degraded_reason, stale_note=stale_note,
+        )
+
+    # 2) TQ4 官方漫画与小剧场
+    comics_topic = _official_comics_topic(conn_cfg)
+    raw_triggers = comics_topic.get("triggers")
+    comics_triggers = [
+        nt
+        for nt in (
+            what_cards.norm_key(str(t))
+            for t in (raw_triggers if isinstance(raw_triggers, list) and raw_triggers else _DEFAULT_COMICS_TRIGGERS)
+        )
+        if nt
+    ]
+    comics_probe = what_cards.norm_key(query).replace("涂鸦彩虹", "")
+    comics_hit = (
+        any(t in comics_probe for t in comics_triggers)
+        or ("诺瓦" in comics_probe and "涂鸦" in comics_probe)
+        or ("漫画" in comics_probe and not any(k in comics_probe for k in ("密涅瓦", "少女漫画")))
+    )
+    if comics_hit:
+        return _query_topic_by_id(
+            conn, query, topic_id="official_comics", conn_cfg=conn_cfg,
+            last_verified=last_verified, search_mode=search_mode,
+            degraded_reason=degraded_reason, stale_note=stale_note,
+        )
+
+    # 3) R8 养成材料表（泛问）
+    if any(w in query for w in ("养成材料", "突破材料", "升阶材料", "升级材料", "材料表")):
+        tid = "sigil_materials" if any(w in query for w in ("秘纹", "专武")) else "char_materials"
+        return _query_topic_by_id(
+            conn, query, topic_id=tid, conn_cfg=conn_cfg,
+            last_verified=last_verified, search_mode=search_mode,
+            degraded_reason=degraded_reason, stale_note=stale_note,
+        )
+
+    # 4) R11 外部工具站点
+    if any(w in q_low for w in ("心链", "heartlibrary")):
+        return _external_tool_report(conn, 702541, "HeartLibrary（心链对话整理）", last_verified, search_mode, degraded_reason, stale_note)
+    if any(w in q_low for w in ("立绘下载", "压缩包", "解包", "资源下载", "立绘资源", "cg下载", "备用网站")):
+        return _query_topic_by_id(
+            conn, query, topic_id="backup_site", conn_cfg=conn_cfg,
+            last_verified=last_verified, search_mode=search_mode,
+            degraded_reason=degraded_reason, stale_note=stale_note,
+        )
+    if any(w in q_low for w in ("剧情顺序", "剧情档案", "看剧情", "剧情文本")):
+        return _query_topic_by_id(
+            conn, query, topic_id="story_archive", conn_cfg=conn_cfg,
+            last_verified=last_verified, search_mode=search_mode,
+            degraded_reason=degraded_reason, stale_note=stale_note,
+        )
 
     return None
+
+
+def _build_dating_clarify_report(
+    conn: sqlite3.Connection,
+    *,
+    prep: PreparedQuery,
+    conn_cfg: Dict[str, Any],
+    last_verified: str,
+    search_mode: str,
+    degraded_reason: Optional[str],
+    stale_note: str,
+) -> QueryReport:
+    """Q19 含糊约会/邀约剧情澄清：区分心链系统、过期/限时邀约与外部剧情站，不假装收录正文。"""
+    hl_topic = what_cards.find_topic(conn_cfg, "heart_link") or {}
+    hl_cid = int(hl_topic.get("archive_content_id") or 702541)
+    hl_note = str(hl_topic.get("mechanism_note") or "").strip()
+    subjects = [str(e["canonical_name"]) for e in prep.entities if e.get("canonical_name")]
+    subj_label = " / ".join(dict.fromkeys(subjects)) if subjects else "约会/邀约剧情范围确认"
+
+    facts_lines: List[str] = [
+        f"- 心链与第三方档案边界（product_confirmed）：{hl_note or '心链是游戏内桃信式互动与邀约系统；HeartLibrary 仅用于查阅/导出过往心链对话，不能替代游戏内操作。'}",
+        "- 限时/过期邀约剧情：按资料库收录边界，旅人页内的过期或限时邀约剧情正文不收录入库，因此无法提供具体约会/邀约剧情正文。",
+        "- 请确认您想查询的范围：① 心链对话档案（HeartLibrary 第三方查阅/导出）；② 游戏内主线/活动剧情顺序或文本档案。",
+    ]
+    urls: List[str] = []
+    matched_cids: List[int] = []
+    hl_art = conn.execute("SELECT title, source_url FROM article WHERE content_id=?", (hl_cid,)).fetchone()
+    if hl_art and hl_art["source_url"]:
+        urls.append(str(hl_art["source_url"]))
+        matched_cids.append(hl_cid)
+        facts_lines.append(f"- HeartLibrary（仅查阅/导出心链对话档案，非游戏内操作）：{hl_art['source_url']}")
+        for lk in conn.execute(
+            "SELECT anchor_text, url FROM link_ref WHERE content_id=? AND link_kind='external' ORDER BY link_id LIMIT 2",
+            (hl_cid,),
+        ):
+            if lk["url"]:
+                urls.append(str(lk["url"]))
+    for ecid in (728768, 723255):
+        ar = conn.execute("SELECT title, source_url FROM article WHERE content_id=?", (ecid,)).fetchone()
+        if ar and ar["source_url"]:
+            urls.append(str(ar["source_url"]))
+            matched_cids.append(ecid)
+            facts_lines.append(f"- 外部剧情参考（{ar['title']}）：{ar['source_url']}")
+    return _build_report(
+        status="clarify",
+        subject=subj_label,
+        facts_lines=facts_lines,
+        urls=urls,
+        excerpts=[],
+        notes=["资料库未收录具体约会/邀约剧情正文，请向用户澄清查询目标，不要猜测或编造剧情"],
+        last_verified=last_verified,
+        search_mode=search_mode,
+        degraded_reason=degraded_reason,
+        stale_note=stale_note,
+        matched_cids=matched_cids,
+    )
+
+
+def _collect_heart_key_item_evidence(
+    conn: sqlite3.Connection,
+    *,
+    travelers: Sequence[Dict[str, Any]],
+    item_entities: Sequence[Dict[str, Any]],
+    hk_cid: int,
+    facts_lines: List[str],
+    urls: List[str],
+    matched_cids: List[int],
+) -> None:
+    """检索心钥道具与 GameKee 726575 正文：双源同文只展一份正文并保留双出处 URL。"""
+    hk_art = conn.execute("SELECT title, source_url FROM article WHERE content_id=?", (hk_cid,)).fetchone()
+    hk_url = str(hk_art["source_url"]) if hk_art and hk_art["source_url"] else ""
+
+    target_items: List[Dict[str, Any]] = [
+        e for e in item_entities if "心钥" in str(e.get("canonical_name") or "")
+    ]
+    seen_item_eids: Set[int] = {int(e["entity_id"]) for e in target_items}
+    for tr in travelers:
+        tname = str(tr.get("canonical_name") or "").strip()
+        if not tname:
+            continue
+        row = conn.execute(
+            "SELECT entity_id, kind, canonical_name, content_id, entry_id FROM entity "
+            "WHERE kind='item' AND canonical_name=?",
+            (f"{tname}的心钥",),
+        ).fetchone()
+        if row is not None and int(row["entity_id"]) not in seen_item_eids:
+            seen_item_eids.add(int(row["entity_id"]))
+            target_items.append(
+                {
+                    "entity_id": int(row["entity_id"]),
+                    "kind": row["kind"],
+                    "canonical_name": row["canonical_name"],
+                    "content_id": int(row["content_id"]) if row["content_id"] is not None else None,
+                    "entry_id": row["entry_id"],
+                }
+            )
+
+    # 读取 726575 分块文本，便于与 xtlrwiki item.literary / item.desc 同文比对
+    hk_chunks_all = conn.execute(
+        "SELECT heading, body FROM chunk WHERE content_id=? ORDER BY chunk_id",
+        (hk_cid,),
+    ).fetchall()
+    if not hk_chunks_all:
+        hk_chunks_all = conn.execute(
+            "SELECT heading_path AS heading, body FROM rag_chunk WHERE content_id=? ORDER BY chunk_id",
+            (hk_cid,),
+        ).fetchall()
+
+    hk_by_hash: Dict[str, str] = {}
+    for cr in hk_chunks_all:
+        body = str(cr["body"] or "").strip()
+        if body:
+            hk_by_hash[what_cards.body_hash_of(body)] = body
+
+    traveler_norms = [norm_key(str(tr.get("canonical_name") or "")) for tr in travelers if tr.get("canonical_name")]
+    emitted_hashes: Set[str] = set()
+
+    for it in target_items:
+        it_eid = int(it["entity_id"])
+        it_cid = it.get("content_id")
+        it_name = str(it["canonical_name"])
+        if it_cid is not None and int(it_cid) not in matched_cids:
+            matched_cids.append(int(it_cid))
+        it_rows = conn.execute(
+            "SELECT field_key, value_text, content_id FROM fact "
+            "WHERE entity_id=? AND field_key IN ('item.desc', 'item.literary') ORDER BY field_key, ordinal",
+            (it_eid,),
+        ).fetchall()
+        for r in it_rows:
+            body = str(r["value_text"] or "").strip()
+            if not body:
+                continue
+            bhash = what_cards.body_hash_of(body)
+            if bhash in emitted_hashes:
+                continue
+            emitted_hashes.add(bhash)
+            u_item = _url_for_cid(conn, r["content_id"])
+            cites: List[str] = []
+            if u_item:
+                urls.append(u_item)
+                cites.append(u_item)
+            if bhash in hk_by_hash and hk_url:
+                if hk_cid not in matched_cids:
+                    matched_cids.append(hk_cid)
+                urls.append(hk_url)
+                cites.append(hk_url)
+            flbl = _FIELD_DISPLAY_LABELS.get(r["field_key"], r["field_key"])
+            cite_suffix = f"（{' ｜ '.join(dict.fromkeys(cites))}）" if cites else ""
+            facts_lines.append(f"- {it_name} {flbl}：{body}{cite_suffix}")
+
+    # 若 726575 中有对应角色段落但未被道具页同文覆盖，单独列出
+    if hk_art and hk_chunks_all:
+        for cr in hk_chunks_all:
+            heading = str(cr["heading"] or "").strip()
+            body = str(cr["body"] or "").strip()
+            if not body:
+                continue
+            bhash = what_cards.body_hash_of(body)
+            if bhash in emitted_hashes:
+                continue
+            hn = norm_key(heading)
+            bn = norm_key(body)
+            matched_tr = (
+                not traveler_norms
+                or any(tn in hn or tn in bn for tn in traveler_norms)
+            )
+            if not matched_tr:
+                continue
+            emitted_hashes.add(bhash)
+            if hk_cid not in matched_cids:
+                matched_cids.append(hk_cid)
+            if hk_url:
+                urls.append(hk_url)
+            head_lbl = f"{heading} 心钥文本" if heading else "心钥文本"
+            facts_lines.append(f"- {head_lbl}：{clip_safe(body, 280)}" + (f"（{hk_url}）" if hk_url else ""))
+            if not traveler_norms and len(emitted_hashes) >= 5:
+                break
+
+
+def _query_heart_key_link_composite(
+    conn: sqlite3.Connection,
+    *,
+    prep: PreparedQuery,
+    conn_cfg: Dict[str, Any],
+    last_verified: str,
+    search_mode: str,
+    degraded_reason: Optional[str],
+    stale_note: str,
+) -> QueryReport:
+    """Q01/Q02/Q17/Q18 统一处理心钥、心链、HeartLibrary 与并列礼物/天赋/道具子问。"""
+    q = prep.raw_text
+    hk_topic = what_cards.find_topic(conn_cfg, "heart_key") or {}
+    hl_topic = what_cards.find_topic(conn_cfg, "heart_link") or {}
+    hk_cid = int(hk_topic.get("content_id") or (conn_cfg.get("special_pages") or {}).get("heart_key_cid") or 726575)
+    hl_cid = int(hl_topic.get("archive_content_id") or 702541)
+    hk_note = str(hk_topic.get("mechanism_note") or "心钥是抽卡抽到重复旅人时获得的道具，用于解锁该旅人的天赋；送礼不会获得心钥。").strip()
+    hk_ev = str(hk_topic.get("mechanism_evidence") or "product_confirmed")
+    hl_note = str(hl_topic.get("mechanism_note") or "心链是游戏内的桃信式对话互动、送礼与邀约系统；HeartLibrary 是第三方对话整理档案，不能替代游戏内操作。").strip()
+    hl_ev = str(hl_topic.get("mechanism_evidence") or "product_confirmed")
+
+    facts_lines: List[str] = []
+    urls: List[str] = []
+    notes: List[str] = []
+    matched_cids: List[int] = []
+
+    travelers = [e for e in prep.entities if e["kind"] == "traveler"]
+    items = [e for e in prep.entities if e["kind"] == "item"]
+
+    # 1) Q01 礼物 + 心钥组合：独立回答默契点数、偏好标注状态，并明确送礼不解锁心钥
+    if prep.asks_gift and not prep.asks_heart_link and not prep.asks_heart_library:
+        extra_facts = [f"- 心钥获取规则（{hk_ev}）：{hk_note}"]
+        extra_notes = [
+            "以上默契点数来自道具说明原文，不据此猜测礼物偏好倍率；未标注偏好不代表不能赠送。",
+            "机制规则依据产品确认，不伪造网页出处。",
+        ]
+        gift_rep = _query_gift_question(
+            conn,
+            q,
+            entities=prep.entities,
+            last_verified=last_verified,
+            search_mode=search_mode,
+            degraded_reason=degraded_reason,
+            stale_note=stale_note,
+            extra_facts=extra_facts,
+            extra_notes=extra_notes,
+            force_preference_with_bond=True,
+        )
+        if gift_rep is not None:
+            return gift_rep
+
+    subjects: List[str] = [str(e["canonical_name"]) for e in prep.entities if e.get("canonical_name")]
+
+    # 2) 心钥机制、心钥文本/道具与天赋解锁（Q02 / Q17）
+    if prep.asks_heart_key:
+        facts_lines.append(f"- 心钥机制（{hk_ev}）：{hk_note}")
+        if any(w in q for w in ("把数", "多少把", "几把", "消耗", "几个", "重复", "怎么开")):
+            notes.append("资料库未标注单次重复抽取获得心钥的把数，也未标注解锁特定天赋所需消耗数量，不予猜测。")
+        if travelers or any("心钥" in str(it.get("canonical_name") or "") for it in items) or any(
+            w in q for w in ("心钥文本", "风味", "有哪些")
+        ):
+            before_count = len(facts_lines)
+            _collect_heart_key_item_evidence(
+                conn,
+                travelers=travelers,
+                item_entities=items,
+                hk_cid=hk_cid,
+                facts_lines=facts_lines,
+                urls=urls,
+                matched_cids=matched_cids,
+            )
+            if travelers and len(facts_lines) == before_count and any(w in q for w in ("文本", "风味", "描述")):
+                tnames = "、".join(str(t["canonical_name"]) for t in travelers)
+                notes.append(f"资料库暂未收录 {tnames} 的心钥道具风味正文。")
+        if prep.asks_talent and travelers:
+            for tr in travelers:
+                teid = int(tr["entity_id"])
+                tcname = str(tr["canonical_name"])
+                if prep.talent_ordinals is not None:
+                    ph = ", ".join("?" * len(prep.talent_ordinals))
+                    trows = conn.execute(
+                        "SELECT ordinal, value_text, extra_json, content_id FROM fact "
+                        f"WHERE entity_id=? AND field_key='skill.talent' AND ordinal IN ({ph}) ORDER BY ordinal",
+                        (teid, *prep.talent_ordinals),
+                    ).fetchall()
+                else:
+                    trows = conn.execute(
+                        "SELECT ordinal, value_text, extra_json, content_id FROM fact "
+                        "WHERE entity_id=? AND field_key='skill.talent' ORDER BY ordinal",
+                        (teid,),
+                    ).fetchall()
+                for tr_row in trows:
+                    ex = json.loads(tr_row["extra_json"]) if tr_row["extra_json"] else {}
+                    tname = ex.get("name") or ""
+                    u = _url_for_cid(conn, tr_row["content_id"])
+                    if u:
+                        urls.append(u)
+                    if tr_row["content_id"] is not None and int(tr_row["content_id"]) not in matched_cids:
+                        matched_cids.append(int(tr_row["content_id"]))
+                    facts_lines.append(
+                        f"- {tcname} 第{tr_row['ordinal']}天赋"
+                        + (f"「{tname}」" if tname else "")
+                        + f"：{tr_row['value_text']}"
+                        + (f"（{u}）" if u else "")
+                    )
+                if not trows:
+                    notes.append(f"{tcname} 暂未收录对应天赋/星魂数据")
+
+    # 3) 心链系统与 HeartLibrary 边界（Q02 / Q18）
+    if prep.asks_heart_link or prep.asks_heart_library:
+        facts_lines.append(f"- 心链系统与 HeartLibrary 边界（{hl_ev}）：{hl_note}")
+        hl_art = conn.execute("SELECT title, source_url FROM article WHERE content_id=?", (hl_cid,)).fetchone()
+        if hl_art:
+            if hl_cid not in matched_cids:
+                matched_cids.append(hl_cid)
+            if hl_art["source_url"]:
+                urls.append(str(hl_art["source_url"]))
+            ext_links = conn.execute(
+                "SELECT anchor_text, url FROM link_ref WHERE content_id=? AND link_kind='external' ORDER BY link_id LIMIT 4",
+                (hl_cid,),
+            ).fetchall()
+            link_parts = [str(hl_art["source_url"])] if hl_art["source_url"] else []
+            for lk in ext_links:
+                if lk["url"]:
+                    urls.append(str(lk["url"]))
+                    link_parts.append(f"{lk['anchor_text'] or '直达链接'}：{lk['url']}")
+            facts_lines.append(
+                "- 第三方心链对话档案 HeartLibrary（仅用于查阅/导出过往对话记录，不能替代游戏内送礼、邀约或好感互动操作）："
+                + " ｜ ".join(link_parts)
+            )
+
+    if not subjects:
+        if prep.asks_heart_key and (prep.asks_heart_link or prep.asks_heart_library):
+            subj_label = "心钥与心链（HeartLibrary）"
+        elif prep.asks_heart_key:
+            subj_label = str(hk_topic.get("title") or "心钥机制与文本")
+        else:
+            subj_label = str(hl_topic.get("title") or "心链系统与 HeartLibrary")
+    else:
+        subj_label = " / ".join(dict.fromkeys(subjects))
+
+    return _build_report(
+        status="ok" if facts_lines else "not_found",
+        subject=subj_label,
+        facts_lines=facts_lines,
+        urls=urls,
+        excerpts=[],
+        notes=notes,
+        last_verified=last_verified,
+        search_mode=search_mode,
+        degraded_reason=degraded_reason,
+        stale_note=stale_note,
+        matched_cids=matched_cids,
+    )
 
 
 def _external_tool_report(
@@ -1642,31 +2749,413 @@ def _external_tool_report(
     )
 
 
-# ---------------------------------------------------------------- 实体解析与容错
+# ---------------------------------------------------------------- 实体解析与容错（A8 多跨度与嵌套保留）
 
 
-def _match_aliases_at_lengths(
-    probe: str,
-    index: Dict[str, Tuple[Dict[str, Any], ...]],
-    lengths: Sequence[int],
-    min_length: int,
-) -> Tuple[List[Dict[str, Any]], int]:
-    """按给定（降序、去重、仅含真实存在的别名长度）扫描 probe，返回 `(命中项, 命中长度)`。
+def _norm_with_char_map(text: str) -> Tuple[str, List[Tuple[int, int]]]:
+    """将原串做 NFKC + 去空白 + casefold，同时保留每个归一化字符在原串的 `[start, end)`。"""
+    norm_chars: List[str] = []
+    char_ranges: List[Tuple[int, int]] = []
+    for idx, ch in enumerate(text):
+        nk = unicodedata.normalize("NFKC", ch)
+        for sub in nk:
+            if sub.isspace():
+                continue
+            norm_chars.append(sub.casefold())
+            char_ranges.append((idx, idx + 1))
+    return "".join(norm_chars), char_ranges
 
-    只切真实存在的别名长度，彻底消除 `range(len(probe), 0, -1)` 的 Θ(n²) 空切片；
-    命中后立即返回最长那一层，与原「最长优先」语义一致。
-    """
-    for length in lengths:
-        if length < min_length or length > len(probe):
+
+def _overlaps_span(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    return a_start < b_end and b_start < a_end
+
+
+def _filter_span_items(
+    items: Sequence[Dict[str, Any]],
+    q_norm: str,
+    *,
+    playable_or_pool: bool,
+    asks_effect: bool,
+    prelim_fields: Sequence[str],
+    npc_to_traveler: Mapping[int, int],
+) -> List[Dict[str, Any]]:
+    """在同一跨度内做正式图鉴筛选与同类型默认消歧，保留不同类型合法多候选。"""
+    hits = list(items)
+    if len(hits) > 1:
+        formal = [h for h in hits if h["kind"] in _FORMAL_ENTITY_KINDS]
+        if formal:
+            hits = formal
+
+    if len(hits) > 1 and not any(h["content_id"] in (700279, 728992) for h in hits):
+        bases = [h for h in hits if "(" not in h["canonical_name"] and "（" not in h["canonical_name"]]
+        if len(bases) == 1 and not any(k in q_norm for k in ("新春", "盛夏", "圣夜", "源初", "男", "女")):
+            same_kind_bases = [b for b in bases if any(h["kind"] == b["kind"] and h is not b for h in hits)]
+            if same_kind_bases:
+                hits = same_kind_bases
+
+    # 同跨度「秘纹 vs 怪物」消歧
+    if len(hits) > 1:
+        wants_sigil = asks_effect or any(fk.startswith("sigil.") for fk in prelim_fields)
+        if wants_sigil:
+            sigils = [h for h in hits if h["kind"] == "sigil"]
+            if sigils:
+                hits = sigils
+        elif prelim_fields and all(fk.startswith("monster.") for fk in prelim_fields):
+            monsters = [h for h in hits if h["kind"] == "monster"]
+            if monsters:
+                hits = monsters
+
+    # 同跨度兼有 NPC 与已实装旅人形态时按意图取舍
+    if len(hits) > 1 and npc_to_traveler:
+        npc_cids = {h["content_id"] for h in hits if h["kind"] == "npc" and h.get("content_id") in npc_to_traveler}
+        if npc_cids:
+            linked_tr_cids = {npc_to_traveler[nc] for nc in npc_cids}
+            if playable_or_pool:
+                kept = [h for h in hits if h.get("content_id") not in npc_cids]
+                if kept:
+                    hits = kept
+            elif not any(k in q_norm for k in ("盛夏", "新春", "圣夜", "源初")):
+                kept = [h for h in hits if h.get("content_id") not in linked_tr_cids]
+                if kept:
+                    hits = kept
+
+    return hits
+
+
+def _resolve_entity_spans(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    conn_cfg: Dict[str, Any],
+    user_aliases: Optional[Mapping[str, str]] = None,
+    note_spans: Sequence[Tuple[int, int]] = (),
+    url_spans: Sequence[Tuple[int, int]] = (),
+    playable_or_pool: bool = False,
+    asks_effect: bool = False,
+    prelim_fields: Sequence[str] = (),
+) -> Tuple[List[EntitySpan], List[Dict[str, Any]], List[str]]:
+    """A8 多位置实体 + 嵌套实体 + glossary 实体别名统一解析。"""
+    window = query[:_ENTITY_PROBE_MAX_CHARS]
+    q_norm, char_map = _norm_with_char_map(window)
+    if not q_norm:
+        return [], [], []
+
+    gen = _runtime_generation(conn)
+    by_alias_global = gen.by_alias_global
+    by_alias_role_default = gen.by_alias_role_default
+
+    npc_to_traveler: Dict[int, int] = {}
+    for rel in conn_cfg.get("npc_traveler_links") or []:
+        if isinstance(rel, dict) and rel.get("npc_content_id") and rel.get("traveler_content_id"):
+            npc_to_traveler[int(rel["npc_content_id"])] = int(rel["traveler_content_id"])
+
+    # 收集全句所有位置的候选命中：(length, is_role_default, ns, ne, orig_s, orig_e, items)
+    raw_matches: List[Tuple[int, int, int, int, int, int, Tuple[Dict[str, Any], ...], str]] = []
+
+    for is_role, index, lengths in (
+        (0, by_alias_global, gen.global_lengths),
+        (1, by_alias_role_default, gen.role_lengths),
+    ):
+        for length in lengths:
+            if length > len(q_norm):
+                continue
+            for ns in range(0, len(q_norm) - length + 1):
+                ne = ns + length
+                items = index.get(q_norm[ns:ne])
+                if not items:
+                    continue
+                orig_s = char_map[ns][0]
+                orig_e = char_map[ne - 1][1]
+                raw_matches.append((length, is_role, ns, ne, orig_s, orig_e, items, "alias"))
+
+    # 用户定制别名映射到原串对应区间
+    aliases = user_aliases if user_aliases is not None else {}
+    for alias, official in aliases.items():
+        an = norm_key(alias)
+        on = norm_key(official)
+        if not an or not on or len(an) > len(q_norm):
             continue
-        found: List[Dict[str, Any]] = []
-        for start in range(0, len(probe) - length + 1):
-            for item in index.get(probe[start:start + length], ()):
-                if all(x["entity_id"] != item["entity_id"] for x in found):
-                    found.append(item)
-        if found:
-            return found, length
-    return [], 0
+        target_items = by_alias_global.get(on) or by_alias_role_default.get(on)
+        if not target_items:
+            continue
+        start_pos = 0
+        while True:
+            ns = q_norm.find(an, start_pos)
+            if ns < 0:
+                break
+            ne = ns + len(an)
+            orig_s = char_map[ns][0]
+            orig_e = char_map[ne - 1][1]
+            raw_matches.append((len(an), 0, ns, ne, orig_s, orig_e, target_items, "user_alias"))
+            start_pos = ns + 1
+
+    # 最长优先；同长度按意图优先（如询问秘纹/特效时 `sigil` 优先于同长 `collection`，避免「诺瓦涂鸦彩虹的特效」被「诺瓦涂鸦」截断），
+    # 再按 global 优先于 role_default、左到右排序。
+    wants_sigil_priority = bool(
+        asks_effect
+        or note_spans
+        or any(fk.startswith(("sigil.", "stat.")) for fk in prelim_fields)
+    )
+
+    def _match_sort_key(m: Tuple[int, int, int, int, int, int, Tuple[Dict[str, Any], ...], str]) -> Tuple[int, int, int, int, int]:
+        length, is_role, ns, ne, _os, _oe, items, _orig = m
+        has_sigil = any(it["kind"] == "sigil" for it in items)
+        sigil_rank = 0 if (wants_sigil_priority and has_sigil) else 1
+        return (-length, sigil_rank, is_role, ns, ne)
+
+    raw_matches.sort(key=_match_sort_key)
+
+    # 不可被实体跨度吞并的保护跨度（URL）；音符跨度如「水之音」与同名实体分离
+    url_blocked = list(url_spans)
+    note_blocked = list(note_spans)
+
+    accepted_regions: List[Tuple[int, int, int, int, List[Dict[str, Any]], str, bool]] = []
+    # 每一项: (ns, ne, orig_s, orig_e, filtered_items, origin, explicit)
+
+    for length, _is_role, ns, ne, orig_s, orig_e, items, origin in raw_matches:
+        if any(_overlaps_span(orig_s, orig_e, us, ue) for us, ue in url_blocked):
+            continue
+        if any(_overlaps_span(orig_s, orig_e, nts, nte) for nts, nte in note_blocked):
+            continue
+        filtered = _filter_span_items(
+            items,
+            q_norm,
+            playable_or_pool=playable_or_pool,
+            asks_effect=asks_effect,
+            prelim_fields=prelim_fields,
+            npc_to_traveler=npc_to_traveler,
+        )
+        if not filtered:
+            continue
+
+        overlapping = [
+            reg for reg in accepted_regions if _overlaps_span(ns, ne, reg[0], reg[1])
+        ]
+        if not overlapping:
+            accepted_regions.append((ns, ne, orig_s, orig_e, filtered, origin, True))
+            continue
+
+        # 同 span 完全相等（例如不同 origin / user_alias）：合并不同实体
+        if len(overlapping) == 1 and overlapping[0][0] == ns and overlapping[0][1] == ne:
+            existing = overlapping[0][4]
+            existing_eids = {e["entity_id"] for e in existing}
+            for it in filtered:
+                if it["entity_id"] not in existing_eids:
+                    existing.append(it)
+                    existing_eids.add(it["entity_id"])
+            continue
+
+        # 嵌套规则（C5）：允许外层为 `item` 跨度时保留内嵌 `traveler` 实体（如「乙叶的心钥」→「乙叶」），
+        # 但绝不保留同类型或非道具内部的误截短词（如「魔王酱小剧场」不保留「魔王酱」、「薇洛(盛夏)」不保留「薇洛」）。
+        if len(overlapping) == 1 and overlapping[0][0] <= ns and ne <= overlapping[0][1]:
+            outer_items = overlapping[0][4]
+            if any(it["kind"] == "item" for it in outer_items):
+                nested_travelers = [it for it in filtered if it["kind"] == "traveler"]
+                if nested_travelers:
+                    accepted_regions.append((ns, ne, orig_s, orig_e, nested_travelers, "nested_in_item", True))
+
+    # 构造有序 EntitySpan 列表
+    spans: List[EntitySpan] = []
+    for _ns, _ne, orig_s, orig_e, items, origin, explicit in sorted(
+        accepted_regions, key=lambda r: (r[2], r[3])
+    ):
+        matched_txt = window[orig_s:orig_e]
+        for it in items:
+            spans.append(
+                EntitySpan(
+                    start=orig_s,
+                    end=orig_e,
+                    entity_id=int(it["entity_id"]),
+                    content_id=int(it["content_id"]) if it.get("content_id") is not None else None,
+                    kind=str(it["kind"]),
+                    explicit=explicit,
+                    canonical_name=str(it["canonical_name"]),
+                    entry_id=int(it["entry_id"]) if it.get("entry_id") is not None else None,
+                    origin=str(it.get("origin") or origin),
+                    scope=str(it.get("scope") or "global"),
+                    matched_text=matched_txt,
+                )
+            )
+
+    # 同族并列特例（R4：裸称「尘沙」并列原版尘沙与尘沙(源初)）
+    for group in conn_cfg.get("sibling_groups") or []:
+        if not isinstance(group, dict):
+            continue
+        trigger_cid = group.get("trigger_content_id")
+        member_cids = [int(c) for c in (group.get("member_content_ids") or [])]
+        if trigger_cid is None or not member_cids:
+            continue
+        trigger_span = next((sp for sp in spans if sp.content_id == int(trigger_cid)), None)
+        if trigger_span is None:
+            continue
+        excludes = [str(k) for k in (group.get("exclude_if_keywords") or [])]
+        if any(k in q_norm for k in excludes):
+            continue
+        for member_cid in member_cids:
+            if member_cid == int(trigger_cid) or any(sp.content_id == member_cid for sp in spans):
+                continue
+            member_row = conn.execute(
+                "SELECT entity_id, kind, canonical_name, content_id, entry_id FROM entity WHERE content_id=?",
+                (member_cid,),
+            ).fetchone()
+            if not member_row:
+                continue
+            spans.append(
+                EntitySpan(
+                    start=trigger_span.start,
+                    end=trigger_span.end,
+                    entity_id=int(member_row["entity_id"]),
+                    content_id=int(member_row["content_id"]),
+                    kind=str(member_row["kind"]),
+                    explicit=trigger_span.explicit,
+                    canonical_name=str(member_row["canonical_name"]),
+                    entry_id=int(member_row["entry_id"]) if member_row["entry_id"] is not None else None,
+                    origin="sibling_expand",
+                    scope="global",
+                    matched_text=trigger_span.matched_text,
+                )
+            )
+
+    # 心钥道具名 -> 旅人实体回指（若库中仅收录「X的心钥」或旅人未重复在文本出现时补齐）
+    for sp in list(spans):
+        if sp.kind == "item" and sp.canonical_name.endswith("的心钥"):
+            owner_name = sp.canonical_name[:-3].strip()
+            if owner_name and not any(
+                s.kind == "traveler" and norm_key(s.canonical_name) == norm_key(owner_name)
+                for s in spans
+            ):
+                tr_row = conn.execute(
+                    "SELECT entity_id, kind, canonical_name, content_id, entry_id FROM entity "
+                    "WHERE kind='traveler' AND canonical_name=?",
+                    (owner_name,),
+                ).fetchone()
+                if tr_row is not None:
+                    spans.append(
+                        EntitySpan(
+                            start=sp.start,
+                            end=sp.end,
+                            entity_id=int(tr_row["entity_id"]),
+                            content_id=int(tr_row["content_id"]) if tr_row["content_id"] is not None else None,
+                            kind=str(tr_row["kind"]),
+                            explicit=False,
+                            canonical_name=str(tr_row["canonical_name"]),
+                            entry_id=int(tr_row["entry_id"]) if tr_row["entry_id"] is not None else None,
+                            origin="heart_key_owner",
+                            scope="global",
+                            matched_text=sp.matched_text,
+                        )
+                    )
+
+    # npc_traveler_links（薇洛 NPC 715279 -> 薇洛(盛夏) 713800）：
+    # 仅在可玩角色/卡池意图下切换至实装旅人形态；仅问 NPC 剧情/立绘时保留原 NPC 身份。
+    explicit_npc = "npc" in q_norm or "卫星图鉴" in q_norm
+    if playable_or_pool and npc_to_traveler and not explicit_npc:
+        updated_spans: List[EntitySpan] = []
+        for sp in spans:
+            if sp.kind == "npc" and sp.content_id in npc_to_traveler:
+                target_cid = npc_to_traveler[sp.content_id]
+                tr_row = conn.execute(
+                    "SELECT entity_id, kind, canonical_name, content_id, entry_id FROM entity "
+                    "WHERE content_id=? AND kind='traveler'",
+                    (target_cid,),
+                ).fetchone()
+                if tr_row is not None:
+                    updated_spans.append(
+                        EntitySpan(
+                            start=sp.start,
+                            end=sp.end,
+                            entity_id=int(tr_row["entity_id"]),
+                            content_id=int(tr_row["content_id"]),
+                            kind=str(tr_row["kind"]),
+                            explicit=sp.explicit,
+                            canonical_name=str(tr_row["canonical_name"]),
+                            entry_id=int(tr_row["entry_id"]) if tr_row["entry_id"] is not None else None,
+                            origin="npc_traveler_link",
+                            scope="global",
+                            matched_text=sp.matched_text,
+                        )
+                    )
+                    continue
+            updated_spans.append(sp)
+        spans = updated_spans
+
+    # C5 glossary 实体别名解析（如游戏语境「原石」→「星之砂」、「体力/理智」→「干劲」），
+    # 严守保护跨度（「体力之音」「后台旧帽」不被破坏），也不在「回多少体力」类用量问句里污染已有道具主体。
+    glossary_notes: List[str] = []
+    entity_protected: List[Tuple[int, int]] = [
+        *url_blocked,
+        *note_blocked,
+        *((sp.start, sp.end) for sp in spans if sp.end > sp.start),
+    ]
+    g_matches = what_cards.match_glossary_terms(
+        window,
+        conn_cfg,
+        protected_spans=entity_protected,
+        include_analogy=False,
+    )
+    has_existing_item = any(sp.kind == "item" for sp in spans)
+    for gm in g_matches:
+        entity_targets = [t for t in gm.entry.targets if t.kind == "entity"]
+        if not entity_targets:
+            continue
+        left_ctx = window[max(0, gm.start - 6):gm.start]
+        if has_existing_item and any(w in left_ctx for w in ("多少", "一点", "回复", "恢复", "回", "加", "消耗", "点")):
+            continue
+        for tgt in entity_targets:
+            kinds_filter = list(gm.entry.kinds) if gm.entry.kinds else []
+            if kinds_filter:
+                ph = ",".join("?" for _ in kinds_filter)
+                erow = conn.execute(
+                    f"SELECT entity_id, kind, canonical_name, content_id, entry_id FROM entity "
+                    f"WHERE canonical_name=? AND kind IN ({ph}) ORDER BY entity_id LIMIT 1",
+                    (tgt.value, *kinds_filter),
+                ).fetchone()
+            else:
+                erow = conn.execute(
+                    "SELECT entity_id, kind, canonical_name, content_id, entry_id FROM entity "
+                    "WHERE canonical_name=? ORDER BY entity_id LIMIT 1",
+                    (tgt.value,),
+                ).fetchone()
+            if erow is None:
+                continue
+            eid_int = int(erow["entity_id"])
+            if any(s.entity_id == eid_int for s in spans):
+                continue
+            spans.append(
+                EntitySpan(
+                    start=gm.start,
+                    end=gm.end,
+                    entity_id=eid_int,
+                    content_id=int(erow["content_id"]) if erow["content_id"] is not None else None,
+                    kind=str(erow["kind"]),
+                    explicit=True,
+                    canonical_name=str(erow["canonical_name"]),
+                    entry_id=int(erow["entry_id"]) if erow["entry_id"] is not None else None,
+                    origin="glossary_entity",
+                    scope="global",
+                    matched_text=gm.matched_text,
+                )
+            )
+            glossary_notes.append(f"「{gm.matched_text}」在本游戏语境下对应「{erow['canonical_name']}」")
+
+    # 同实体跨位置去重并保持有序
+    dedup_spans: List[EntitySpan] = []
+    seen_eids: Set[int] = set()
+    for sp in sorted(spans, key=lambda s: (s.start, s.end, not s.explicit, s.entity_id)):
+        if sp.entity_id in seen_eids:
+            continue
+        seen_eids.add(sp.entity_id)
+        dedup_spans.append(sp)
+
+    if dedup_spans:
+        return dedup_spans, [], list(dict.fromkeys(glossary_notes))
+
+    # 容错纠错（rapidfuzz + pypinyin）
+    probe_text = norm_key(_STRIP_FOR_PROBE_RE.sub("", query))
+    if not probe_text or len(probe_text) < 2:
+        return [], [], []
+    fuzzy = _fuzzy_pinyin_candidates(probe_text, gen.fuzzy_pool)
+    return [], fuzzy, []
 
 
 def _resolve_entities(
@@ -1676,113 +3165,18 @@ def _resolve_entities(
     conn_cfg: Dict[str, Any],
     user_aliases: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    q_norm = norm_key(query)
-    if not q_norm:
-        return [], []
-
-    # 应用用户定制别名（只读消费 overrides.aliases）
-    aliases = user_aliases if user_aliases is not None else {}
-    expanded_probes = [q_norm]
-    for alias, official in aliases.items():
-        an = norm_key(alias)
-        on = norm_key(official)
-        if an and on and an in q_norm:
-            expanded_probes.append(q_norm.replace(an, on))
-
-    gen = _runtime_generation(conn)
-    by_alias_global = gen.by_alias_global
-    by_alias_role_default = gen.by_alias_role_default
-
-    # 探针窗口：正常问句完整扫描；超长文本截断到实体可能的跨度，保证最坏情况线性有界
-    probes = [p[:_ENTITY_PROBE_MAX_CHARS] for p in expanded_probes if p]
-    if not probes:
-        return [], []
-
-    # 1. 最长全局匹配（优先合集、完整长标题、完整角色/秘纹名，防止「魔王酱小剧场」被截成「魔王酱」）
-    hits: List[Dict[str, Any]] = []
-    matched_len = 0
-    for probe in probes:
-        found_at_len, found_len = _match_aliases_at_lengths(
-            probe, by_alias_global, gen.global_lengths, matched_len
-        )
-        if found_at_len:
-            matched_len = found_len
-            for item in found_at_len:
-                if all(x["entity_id"] != item["entity_id"] for x in hits):
-                    hits.append(item)
-
-    # 2. 若未命中长合集/长标题（matched_len <= 3 或空），核对角色默认规则（魔王/魔王酱→女，男魔王/魔王君→男）
-    if matched_len <= 3:
-        for probe in probes:
-            role_hits, role_len = _match_aliases_at_lengths(
-                probe, by_alias_role_default, gen.role_lengths, max(2, matched_len)
-            )
-            if role_hits:
-                # 默认角色规则只在没有更长合集/标题时生效
-                hits = role_hits
-                matched_len = role_len
-                break
-
-    # 3. 同族并列特例（R4，由 connections.sibling_groups 驱动）：裸称「尘沙」未显式指明
-    #    原版/源初/艾琳娜时并列原版尘沙与尘沙(源初)，不擅自二选一。
-    for group in conn_cfg.get("sibling_groups") or []:
-        if not isinstance(group, dict):
-            continue
-        trigger_cid = group.get("trigger_content_id")
-        member_cids = [int(c) for c in (group.get("member_content_ids") or [])]
-        if trigger_cid is None or not member_cids:
-            continue
-        if not any(h["content_id"] == int(trigger_cid) for h in hits):
-            continue
-        excludes = [str(k) for k in (group.get("exclude_if_keywords") or [])]
-        if any(k in q_norm for k in excludes):
-            continue
-        for member_cid in member_cids:
-            if member_cid == int(trigger_cid) or any(h["content_id"] == member_cid for h in hits):
-                continue
-            member_row = conn.execute(
-                "SELECT entity_id, kind, canonical_name, content_id, entry_id FROM entity WHERE content_id=?",
-                (member_cid,),
-            ).fetchone()
-            if not member_row:
-                continue
-            hits.append(
-                {
-                    "entity_id": int(member_row["entity_id"]),
-                    "kind": member_row["kind"],
-                    "canonical_name": member_row["canonical_name"],
-                    "content_id": int(member_row["content_id"]),
-                    "entry_id": member_row["entry_id"],
-                    "origin": "sibling_expand",
-                    "scope": "global",
-                }
-            )
-
-    # 4. 同名多实体消歧：优先保留正式图鉴（旅人/秘纹/NPC/合集/怪物），不把同名攻略短文混入；
-    #    但若同名里既有正式非怪物实体又有怪物，按原逻辑并存留待下游 asks_effect 再精细筛选。
-    if len(hits) > 1:
-        formal = [h for h in hits if h["kind"] in ("traveler", "sigil", "npc", "collection", "monster")]
-        if formal:
-            hits = formal
-
-    # 5. 非特例多形态默认原版（如裸称科洛妮丝/薇洛等，仅在同时有原版与带括号形态且问句未写括号形态词时生效）
-    if len(hits) > 1 and not any(h["content_id"] in (700279, 728992) for h in hits):
-        bases = [h for h in hits if "(" not in h["canonical_name"] and "（" not in h["canonical_name"]]
-        if len(bases) == 1 and not any(k in q_norm for k in ("新春", "盛夏", "圣夜", "源初", "男", "女")):
-            # 注意薇洛(715279 NPC vs 713800 薇洛(盛夏) 旅人)：若 ask_art 或问是谁，两者各有身份保留；否则仅在同 kind 多形态默认原版
-            same_kind_bases = [b for b in bases if any(h["kind"] == b["kind"] and h is not b for h in hits)]
-            if same_kind_bases:
-                hits = same_kind_bases
-
-    if hits:
-        return hits, []
-
-    # 6. rapidfuzz + pypinyin 容错纠错（不静默猜测，返回候选供澄清）
-    probe_text = norm_key(_STRIP_FOR_PROBE_RE.sub("", query))
-    if not probe_text or len(probe_text) < 2:
-        return [], []
-    fuzzy = _fuzzy_pinyin_candidates(probe_text, gen.fuzzy_pool)
-    return [], fuzzy
+    """兼容旧调用面：委托 `_resolve_entity_spans` 返回 `(entities, fuzzy_cands)`。"""
+    note_spans = [(s, e) for s, e, _n, _lv in what_query.parse_sigil_note_spans(query).spans]
+    url_spans = [(m.start(), m.end()) for m in _URL_STRIP_RE.finditer(query)]
+    spans, fuzzy, _notes = _resolve_entity_spans(
+        conn,
+        query,
+        conn_cfg=conn_cfg,
+        user_aliases=user_aliases,
+        note_spans=note_spans,
+        url_spans=url_spans,
+    )
+    return [sp.as_entity_dict() for sp in spans], fuzzy
 
 
 def _fuzzy_pinyin_candidates(
@@ -1887,6 +3281,20 @@ def _append_sigil_effect_lines(
                 notes.append(more_note)
 
 
+def _potential_meta_tag(extra: Mapping[str, Any]) -> str:
+    parts: List[str] = []
+    tag = str(extra.get("tag") or "").strip()
+    slot = str(extra.get("effect") or extra.get("slot") or "").strip()
+    build = str(extra.get("build") or "").strip()
+    if tag:
+        parts.append(tag)
+    if slot:
+        parts.append(slot)
+    if build:
+        parts.append(build)
+    return f"（{' / '.join(parts)}）" if parts else ""
+
+
 def _append_fact_rows_by_axis(
     conn: sqlite3.Connection,
     *,
@@ -1900,6 +3308,7 @@ def _append_fact_rows_by_axis(
     facts_lines: List[str],
     urls: List[str],
     notes: List[str],
+    potential_order_note: str = "",
 ) -> None:
     """按字段的等级轴投影事实行：与 `what_query.decide_levels` 同一套裁定。
 
@@ -1977,10 +3386,19 @@ def _append_fact_rows_by_axis(
             label = row_extra.get("label") or _FIELD_DISPLAY_LABELS.get(field_key) or field_key
             level = what_query.qualifier_level(row["qualifier"])
             prefix = f"{cname} Lv.{level} {label}" if level is not None else f"{cname} {label}"
-            if field_key == "traveler.potential":
-                potential_name = row_extra.get("name") or ""
+            if field_key.startswith("traveler.ability."):
+                ability_name = str(row_extra.get("ability_name") or "").strip()
+                if ability_name:
+                    prefix = f"{prefix}「{ability_name}」"
+            elif field_key == "traveler.potential":
+                potential_name = str(row_extra.get("name") or "").strip()
+                meta_tag = _potential_meta_tag(row_extra)
                 if potential_name:
-                    prefix = f"{cname} {label}「{potential_name}」"
+                    prefix = f"{cname} {label}「{potential_name}」{meta_tag}"
+                elif meta_tag:
+                    prefix = f"{prefix}{meta_tag}"
+                if potential_order_note:
+                    prefix = f"{prefix}（{potential_order_note}）"
             gate = what_query.gate_text(row_extra)
             line = f"- {prefix}：{row['value_text']}"
             if gate:
@@ -1988,6 +3406,166 @@ def _append_fact_rows_by_axis(
             u = _url_for_cid(conn, row["content_id"])
             urls.append(u)
             facts_lines.append(f"{line}（{u}）")
+
+
+def _append_sigil_lookup_lines(
+    conn: sqlite3.Connection,
+    lookup: what_query.SigilLookup,
+    *,
+    prefix: str,
+    facts_lines: List[str],
+    urls: List[str],
+    notes: List[str],
+    cids: Optional[List[int]] = None,
+) -> bool:
+    """将 C2 `SigilLookup` 格式化为自然链输出行，返回是否出现音符输入矛盾。"""
+    has_conflict = False
+    for item in lookup.items:
+        if item.content_id is not None and cids is not None and item.content_id not in cids:
+            cids.append(item.content_id)
+        item_url = item.source_url or (_url_for_cid(conn, item.content_id) if item.content_id is not None else "")
+        if item_url:
+            urls.append(item_url)
+        url_suffix = f"（{item_url}）" if item_url else ""
+
+        if item.status != "ok":
+            if item.diagnosis == "conflict":
+                has_conflict = True
+            if item.reason:
+                notes.append(item.reason)
+            continue
+
+        title_part = f"《{item.effect_name}》" if item.effect_name else ""
+        lv_part = f"Lv.{item.level} " if item.level is not None else ""
+
+        if item.field_key == what_sigil_contract.FIELD_MAIN_EFFECT:
+            facts_lines.append(f"- {prefix}{lv_part}主位效果{title_part}：{item.text}{url_suffix}")
+        elif item.field_key == what_sigil_contract.FIELD_SUB_EFFECT:
+            facts_lines.append(f"- {prefix}{lv_part}辅位效果{title_part}：{item.text}{url_suffix}")
+        elif item.field_key == what_sigil_contract.FIELD_SECONDARY_EFFECT:
+            cond_text = what_query.format_sigil_conditions(item.conditions)
+            if item.diagnosis == "overview":
+                cond_part = (
+                    f"（激活条件：{cond_text}；仅展示该档效果与门槛，未提供音符，未作激活判定）"
+                    if cond_text
+                    else ""
+                )
+                facts_lines.append(
+                    f"- {prefix}{lv_part}协奏效果{title_part}：{item.text}{cond_part}{url_suffix}"
+                )
+            elif item.diagnosis == "active":
+                cond_part = f"（激活条件：{cond_text}）" if cond_text else ""
+                facts_lines.append(
+                    f"- {prefix}{lv_part}协奏效果{title_part}（已满足激活条件）：{item.text}{cond_part}{url_suffix}"
+                )
+            elif item.diagnosis == "confirmed_lower_bound":
+                miss_str = "、".join(item.missing_notes)
+                next_cond = what_query.format_sigil_conditions(item.next_conditions)
+                facts_lines.append(
+                    f"- {prefix}{lv_part}协奏效果{title_part}（已确认下限，至少可激活 Lv.{item.level}）："
+                    f"{item.text}（Lv.{item.level} 条件：{cond_text}；因缺少 {miss_str}，"
+                    f"暂无法判定能否开启更高档 Lv.{item.next_level}，Lv.{item.next_level} 门槛：{next_cond}）"
+                    f"{url_suffix}"
+                )
+            elif item.diagnosis == "inactive":
+                unmet_str = what_query.format_sigil_conditions(item.unmet_conditions)
+                facts_lines.append(
+                    f"- {prefix}{lv_part}协奏效果{title_part}（所报音符未满足该档门槛，未达标：{unmet_str}）："
+                    f"{item.text}（该档完整门槛：{cond_text}）{url_suffix}"
+                )
+            elif item.diagnosis == "unknown":
+                miss_str = "、".join(item.missing_notes)
+                facts_lines.append(
+                    f"- {prefix}{lv_part}协奏效果{title_part}（激活状态未知，缺少音符：{miss_str}）："
+                    f"{item.text}（该档完整门槛：{cond_text}）{url_suffix}"
+                )
+            else:
+                has_conflict = True
+                conf_str = "、".join(item.conflicts)
+                facts_lines.append(
+                    f"- {prefix}{lv_part}协奏效果{title_part}（音符 {conf_str} 输入矛盾，未作激活判定）："
+                    f"{item.text}（该档完整门槛：{cond_text}）{url_suffix}"
+                )
+        else:
+            lbl = item.effect_name or _FIELD_DISPLAY_LABELS.get(item.field_key, item.field_key)
+            facts_lines.append(f"- {prefix}{lv_part}{lbl}：{item.text}{url_suffix}")
+    return has_conflict
+
+
+def _select_entity_potentials(
+    rows: Sequence[sqlite3.Row],
+    *,
+    query: str,
+    prep: Optional[PreparedQuery],
+) -> Tuple[List[sqlite3.Row], str, bool]:
+    """根据潜能筛选条件（名称/类别/流派/槽位/图鉴序）调用 WP8 `select_potential_rows` 过滤行。
+
+    返回 `(selected_rows, order_note, ordinal_failed)`。
+    """
+    pot_ord = prep.potential_ordinal if prep is not None else _detect_potential_ordinal(query)
+    if prep is not None:
+        pot_kinds = list(prep.potential_kinds)
+        pot_slots = list(prep.potential_slots)
+    else:
+        k_t, s_t, _ = _detect_potential_filters(query)
+        pot_kinds = list(k_t)
+        pot_slots = list(s_t)
+
+    q_norm = norm_key(query)
+    candidate_names: List[str] = []
+    candidate_builds: List[str] = []
+    row_dicts: List[Dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        ex: Dict[str, Any] = {}
+        if row["extra_json"]:
+            try:
+                parsed = json.loads(row["extra_json"])
+                if isinstance(parsed, dict):
+                    ex = parsed
+            except (json.JSONDecodeError, TypeError):
+                ex = {}
+        pname = str(ex.get("name") or "").strip()
+        pbuild = str(ex.get("build") or "").strip()
+        if pname and norm_key(pname) in q_norm and pname not in candidate_names:
+            candidate_names.append(pname)
+        if pbuild and norm_key(pbuild) in q_norm and pbuild not in candidate_builds:
+            candidate_builds.append(pbuild)
+        d: Dict[str, Any] = {
+            "_orig_idx": idx,
+            "field_key": row["field_key"],
+            "qualifier": row["qualifier"],
+            "value_text": row["value_text"],
+            "extra_json": row["extra_json"],
+            "extra": ex,
+            "content_id": row["content_id"],
+            "ordinal": row["ordinal"],
+        }
+        if "source_path" in row.keys():
+            d["source_path"] = row["source_path"]
+        row_dicts.append(d)
+
+    has_filter = bool(
+        pot_ord is not None or pot_kinds or pot_slots or candidate_names or candidate_builds
+    )
+    if not has_filter:
+        return list(rows), "", False
+
+    selected_dicts = what_query.select_potential_rows(
+        row_dicts,
+        names=candidate_names,
+        kinds=pot_kinds,
+        builds=candidate_builds,
+        slots=pot_slots,
+        ordinal=pot_ord,
+    )
+    if not selected_dicts:
+        if pot_ord is not None:
+            return [], "", True
+        return [], "", False
+
+    picked_rows = [rows[int(sd["_orig_idx"])] for sd in selected_dicts]
+    order_note = str(selected_dicts[0].get("order_note") or "")
+    return picked_rows, order_note, False
 
 
 def _query_structured_on_entities(
@@ -2008,6 +3586,7 @@ def _query_structured_on_entities(
     search_mode: str,
     degraded_reason: Optional[str],
     stale_note: str,
+    prepared: Optional[PreparedQuery] = None,
 ) -> Optional[QueryReport]:
     facts_lines: List[str] = []
     urls: List[str] = []
@@ -2015,24 +3594,192 @@ def _query_structured_on_entities(
     cids: List[int] = []
     subjects: List[str] = []
     any_paired_sigil = False
+    has_conflict = False
     has_sigil_entity = any(e["kind"] == "sigil" for e in entities)
     talent_requested = (
         asks_talent
         if asks_talent is not None
-        else (talent_ords is not None or any(w in query for w in ("天赋", "命座", "星魂")))
+        else (
+            talent_ords is not None
+            or "skill.talent" in fields
+            or any(w in query for w in ("天赋", "命座", "星魂"))
+        )
     )
     cv_table_cid = int(((conn_cfg or {}).get("special_pages") or {}).get("cv_table_cid") or 727328)
+    hk_cid = int(((conn_cfg or {}).get("special_pages") or {}).get("heart_key_cid") or 726575)
+    note_input = prepared.notes if prepared is not None else what_query.parse_sigil_note_spans(query)
+    stripped_query = prepared.stripped_text if prepared is not None else what_query.strip_note_levels(query)
+    asks_panel = prepared.asks_panel if prepared is not None else any(w in stripped_query for w in _PANEL_HINT_WORDS)
+    asks_potential = prepared.asks_potential if prepared is not None else ("潜能" in query)
+
+    if prepared is not None and prepared.glossary_entity_notes:
+        notes.extend(prepared.glossary_entity_notes)
+
+    # 若同时命中礼物子问 + 其他结构字段（如「乙叶喜欢什么礼物，她2星魂是什么」），一并执行礼物回答
+    gift_handled_here = False
+    if prepared is not None and prepared.asks_gift:
+        gift_ans = _build_gift_answer(conn, query, entities=entities)
+        if gift_ans is not None:
+            gift_handled_here = True
+            if len(gift_ans.parts) > 1:
+                for gp in gift_ans.parts:
+                    if gp.text:
+                        facts_lines.append(f"- {gp.text}")
+            else:
+                facts_lines.append(f"- {gift_ans.text}")
+            urls.extend(u for u in gift_ans.source_urls if u)
+            for gc in gift_ans.candidates:
+                if gc.content_id not in cids:
+                    cids.append(gc.content_id)
 
     for ent in entities:
         eid = ent["entity_id"]
         cid = ent.get("content_id")
         cname = ent["canonical_name"]
+        ekind = ent["kind"]
+        if (
+            prepared is not None
+            and ekind == "item"
+            and gift_handled_here
+            and not prepared.fields_by_kind.get("item")
+        ):
+            # 已由礼物 bond/preference 消费该道具，不再重复当空白主体挂入
+            continue
+
         subjects.append(cname)
-        if cid:
+        if cid and cid not in cids:
             cids.append(cid)
 
+        ent_fields = (
+            list(prepared.fields_by_kind.get(ekind, ()))
+            if prepared is not None
+            else list(fields)
+        )
+        # 展开能力伞名 traveler.ability → 四槽（普攻/主控技/援护技/绝招）
+        if ekind == "traveler" and "traveler.ability" in ent_fields:
+            ent_fields = what_query.expand_fields(ent_fields)
+
+        # 0) 秘纹实体：面板展开与主/协/辅三轴全部走统一 C2 `lookup_sigil`
+        if ekind == "sigil":
+            matched_eff_names, matched_owning_fields = what_query.match_sigil_effect_names(
+                conn,
+                int(eid),
+                stripped_query,
+                entity_name=cname,
+            )
+            sigil_fields: List[str] = []
+            for fk in ent_fields:
+                if fk == "age":
+                    notes.append("该板块未标注年龄字段；生日不能当年龄使用")
+                    continue
+                if fk not in what_query.GIFT_FIELDS and fk not in sigil_fields:
+                    sigil_fields.append(fk)
+            if asks_panel and not any(fk.startswith("stat.") for fk in sigil_fields):
+                panel_fks = what_query.panel_fields_for_entity(conn, int(eid), "sigil")
+                if panel_fks:
+                    for pfk in panel_fks:
+                        if pfk not in sigil_fields:
+                            sigil_fields.append(pfk)
+                else:
+                    sigil_fields.append("stat.attack")
+            if not any(fk.startswith("sigil.") for fk in sigil_fields):
+                if matched_owning_fields:
+                    for ofk in matched_owning_fields:
+                        if ofk not in sigil_fields:
+                            sigil_fields.append(ofk)
+                elif asks_effect or not sigil_fields:
+                    if asks_effect:
+                        for efk in (
+                            what_sigil_contract.FIELD_MAIN_EFFECT,
+                            what_sigil_contract.FIELD_SECONDARY_EFFECT,
+                            what_sigil_contract.FIELD_SUB_EFFECT,
+                        ):
+                            if efk not in sigil_fields:
+                                sigil_fields.append(efk)
+                    elif note_input.spans or note_input.conflicts or any(
+                        w in stripped_query for w in ("激活", "能开", "几档")
+                    ):
+                        sigil_fields.append(what_sigil_contract.FIELD_SECONDARY_EFFECT)
+                    elif any(w in stripped_query for w in ("满叠", "满级", "最高档", "最高级", "顶档")):
+                        sigil_fields.extend(
+                            (
+                                what_sigil_contract.FIELD_MAIN_EFFECT,
+                                what_sigil_contract.FIELD_SECONDARY_EFFECT,
+                                what_sigil_contract.FIELD_SUB_EFFECT,
+                            )
+                        )
+            sigil_compare_or_identity = (
+                not sigil_fields
+                and (
+                    (prepared is not None and (prepared.asks_heart_link or prepared.asks_heart_library))
+                    or any(w in query for w in ("是什么", "是啥", "还是秘纹", "是不是秘纹", "算秘纹"))
+                )
+            )
+            if sigil_compare_or_identity:
+                u_sig = _url_for_cid(conn, cid)
+                if u_sig:
+                    urls.append(u_sig)
+                facts_lines.append(
+                    f"- 《{cname}》是星塔旅人中的 GameKee 秘纹（非角色心链约会/邀约活动）"
+                    + (f"（{u_sig}）" if u_sig else "")
+                )
+                if not sigil_fields:
+                    sigil_fields.extend(
+                        (
+                            what_sigil_contract.FIELD_MAIN_EFFECT,
+                            what_sigil_contract.FIELD_SECONDARY_EFFECT,
+                            what_sigil_contract.FIELD_SUB_EFFECT,
+                        )
+                    )
+                if prepared is not None and (prepared.asks_heart_link or prepared.asks_heart_library):
+                    hl_topic = what_cards.find_topic(conn_cfg or {}, "heart_link") or {}
+                    hl_note = str(
+                        hl_topic.get("mechanism_note")
+                        or "心链是游戏内的桃信式角色对话互动、送礼与邀约系统；HeartLibrary 是第三方心链对话整理档案，不能替代游戏内操作。"
+                    ).strip()
+                    hl_ev = str(hl_topic.get("mechanism_evidence") or "product_confirmed")
+                    facts_lines.append(f"- 心链系统区别（{hl_ev}）：{hl_note}")
+            if sigil_fields:
+                level_plan = what_query.plan_levels(sigil_fields, levels, stripped_query)
+                max_axes = what_query.plan_max_axes(sigil_fields, level_plan.by_axis, stripped_query)
+                lookup = what_query.lookup_sigil(
+                    conn,
+                    entity_id=int(eid),
+                    fields=sigil_fields,
+                    levels_by_axis=level_plan.by_axis,
+                    max_axes=max_axes,
+                    effect_names=matched_eff_names,
+                    notes=note_input,
+                )
+                if _append_sigil_lookup_lines(
+                    conn,
+                    lookup,
+                    prefix=f"{cname} ",
+                    facts_lines=facts_lines,
+                    urls=urls,
+                    notes=notes,
+                    cids=cids,
+                ):
+                    has_conflict = True
+            if asks_art and cid is not None:
+                ac_rows = conn.execute(
+                    "SELECT group_label, image_count, total_unique_images FROM art_catalog "
+                    "WHERE entity_id=? AND content_id=? AND role='character_art' ORDER BY group_order",
+                    (eid, cid),
+                ).fetchall()
+                if ac_rows:
+                    total = int(ac_rows[0]["total_unique_images"])
+                    grp_str = "、".join(f"{r['group_label']}({r['image_count']})" for r in ac_rows)
+                    u = _url_for_cid(conn, cid)
+                    urls.append(u)
+                    facts_lines.append(
+                        f"- {cname} 立绘图鉴：共 {len(ac_rows)} 组 / {total} 张（{grp_str}）｜原页：{u}"
+                    )
+                    notes.append("只交付原页链接与分组统计，不直接发图")
+            continue
+
         # 1) TQ12 第 N 天赋（N 命 / 天赋 / 命座 / 星魂）
-        if talent_requested:
+        if talent_requested and ekind in ("traveler", "npc"):
             if talent_ords is not None:
                 placeholders = ", ".join("?" * len(talent_ords))
                 rows = conn.execute(
@@ -2076,7 +3823,7 @@ def _query_structured_on_entities(
                     notes.append(f"{cname} 暂未收录天赋/命座数据")
 
         # 2) TQ11 声优（CV）
-        if asks_cv:
+        if asks_cv and ekind in ("traveler", "npc"):
             cv_rows = conn.execute(
                 "SELECT field_key, value_text, content_id FROM fact "
                 "WHERE entity_id=? AND field_key IN ('cv.zh','cv.ja') ORDER BY field_key DESC",
@@ -2095,8 +3842,10 @@ def _query_structured_on_entities(
                     urls.append(_url_for_cid(conn, cid))
                 notes.append(f"《各角色配音人员表》暂未收录 {cname} 的配音（CV）信息")
 
-        # 3) TQ6/TQ7 专武 / 卡池配套秘纹（仅角色实体查询；秘纹自身交由下游 asks_effect 展开）
-        if asks_sigil_pair and cid is not None and ent["kind"] in ("traveler", "npc"):
+        # 3) TQ6/TQ7 & Q05/Q27 专武 / 卡池配套秘纹二跳：
+        #    712509 pool_pair 只找配套关系，再按 sigil_cid 严格查 kind='sigil' 的 GameKee 秘纹，
+        #    直接调用 C2 lookup_sigil；绝不在角色行查 sigil.*，绝不以同名魔物替代秘纹。
+        if asks_sigil_pair and cid is not None and ekind in ("traveler", "npc"):
             pairs = conn.execute(
                 "SELECT DISTINCT sigil_name, sigil_cid, raw_period, source_cid FROM pool_pair "
                 "WHERE character_cid=? ORDER BY pair_id",
@@ -2106,9 +3855,25 @@ def _query_structured_on_entities(
                 any_paired_sigil = True
                 if cid:
                     urls.append(_url_for_cid(conn, cid))
+                sigil_ctx_fields = (
+                    list(prepared.fields_by_kind.get("sigil", ()))
+                    if prepared is not None
+                    else list(fields)
+                )
+                pair_sigil_fields = [
+                    fk for fk in sigil_ctx_fields if fk.startswith("sigil.") or fk.startswith("stat.")
+                ]
+                if not pair_sigil_fields and not asks_panel:
+                    pair_sigil_fields = [
+                        what_sigil_contract.FIELD_MAIN_EFFECT,
+                        what_sigil_contract.FIELD_SECONDARY_EFFECT,
+                        what_sigil_contract.FIELD_SUB_EFFECT,
+                    ]
                 for pr in pairs:
                     p_url = _url_for_cid(conn, pr["source_cid"])
                     urls.append(p_url)
+                    if pr["source_cid"] is not None and int(pr["source_cid"]) not in cids:
+                        cids.append(int(pr["source_cid"]))
                     s_url = _url_for_cid(conn, pr["sigil_cid"]) if pr["sigil_cid"] else ""
                     if s_url:
                         urls.append(s_url)
@@ -2116,21 +3881,79 @@ def _query_structured_on_entities(
                         f"- {cname}的卡池配套秘纹（玩家常称专武）：《{pr['sigil_name']}》（卡池 {pr['raw_period']}，出自《角色卡池一览》{p_url}）"
                     )
                     if pr["sigil_cid"]:
-                        sig_eid_row = conn.execute("SELECT entity_id FROM entity WHERE content_id=?", (pr["sigil_cid"],)).fetchone()
-                        if sig_eid_row:
+                        sig_eid_row = conn.execute(
+                            "SELECT entity_id, canonical_name FROM entity WHERE content_id=? AND kind='sigil'",
+                            (pr["sigil_cid"],),
+                        ).fetchone()
+                        if sig_eid_row is None:
+                            notes.append(
+                                f"配套秘纹《{pr['sigil_name']}》暂未收录 GameKee 秘纹条目（不以同名非秘纹条目替代）"
+                            )
+                            continue
+                        sig_eid = int(sig_eid_row["entity_id"])
+                        if int(pr["sigil_cid"]) not in cids:
+                            cids.append(int(pr["sigil_cid"]))
+                        target_sigil_fields = list(pair_sigil_fields)
+                        if asks_panel and not any(fk.startswith("stat.") for fk in target_sigil_fields):
+                            pfks = what_query.panel_fields_for_entity(conn, sig_eid, "sigil")
+                            target_sigil_fields.extend(pfks or ["stat.attack"])
+                        pair_level_plan = what_query.plan_levels(target_sigil_fields, levels, stripped_query)
+                        pair_max_axes = what_query.plan_max_axes(
+                            target_sigil_fields, pair_level_plan.by_axis, stripped_query
+                        )
+                        explicit_pair_request = bool(
+                            levels
+                            or pair_level_plan.by_axis
+                            or pair_max_axes
+                            or note_input.spans
+                            or note_input.conflicts
+                            or asks_panel
+                            or any(fk.startswith(("sigil.", "stat.")) for fk in sigil_ctx_fields)
+                        )
+                        has_c1_leveled = conn.execute(
+                            "SELECT 1 FROM fact WHERE entity_id=? AND qualifier LIKE 'effect:%' LIMIT 1",
+                            (sig_eid,),
+                        ).fetchone()
+                        if has_c1_leveled is not None or explicit_pair_request:
+                            paired_eff_names, _ = what_query.match_sigil_effect_names(
+                                conn,
+                                sig_eid,
+                                stripped_query,
+                                entity_name=str(sig_eid_row["canonical_name"] or pr["sigil_name"]),
+                            )
+                            sig_lookup = what_query.lookup_sigil(
+                                conn,
+                                entity_id=sig_eid,
+                                fields=target_sigil_fields,
+                                levels_by_axis=pair_level_plan.by_axis,
+                                max_axes=pair_max_axes,
+                                effect_names=paired_eff_names,
+                                notes=note_input,
+                            )
+                            if _append_sigil_lookup_lines(
+                                conn,
+                                sig_lookup,
+                                prefix=f"{pr['sigil_name']} ",
+                                facts_lines=facts_lines,
+                                urls=urls,
+                                notes=notes,
+                                cids=cids,
+                            ):
+                                has_conflict = True
+                        else:
                             _append_sigil_effect_lines(
                                 conn,
-                                sigil_entity_id=sig_eid_row["entity_id"],
+                                sigil_entity_id=sig_eid,
                                 sigil_cid=int(pr["sigil_cid"]),
                                 prefix="  · ",
                                 facts_lines=facts_lines,
                                 notes=notes,
                             )
-            elif ent["kind"] == "traveler" or any(w in query for w in ("专武", "配套秘纹", "专属秘纹")):
+            elif ekind == "traveler" or any(w in query for w in _PAIR_KEYWORDS):
                 notes.append(f"{cname} 在《角色卡池一览》（712509）中暂无配套UP秘纹记录")
 
         # 4) 立绘 / 图鉴入口（715262 等）
-        if asks_art and cid is not None:
+        if asks_art and cid is not None and ekind in ("traveler", "npc", "monster"):
             ac_rows = conn.execute(
                 "SELECT group_label, image_count, total_unique_images FROM art_catalog "
                 "WHERE entity_id=? AND content_id=? AND role='character_art' ORDER BY group_order",
@@ -2149,38 +3972,51 @@ def _query_structured_on_entities(
                 urls.append(_url_for_cid(conn, cid))
                 notes.append(f"{cname} 暂未收录立绘图鉴分组信息")
 
-        # 5) TQ1 秘纹特效 / 效果（展开主位 + 辅位）；仅当未查到配套秘纹且非查询天赋时才提示非秘纹
-        if asks_effect and not fields:
-            if ent["kind"] == "sigil" and cid is not None:
-                u = _url_for_cid(conn, cid)
-                urls.append(u)
-                _append_sigil_effect_lines(
-                    conn,
-                    sigil_entity_id=eid,
-                    sigil_cid=int(cid),
-                    prefix=f"- {cname} ",
-                    facts_lines=facts_lines,
-                    notes=notes,
-                )
-            elif (
+        # 5) 非秘纹实体被询问特效/效果（道具/共存配套秘纹/天赋除外）
+        if asks_effect and not ent_fields and ekind != "item":
+            if (
                 not any_paired_sigil
                 and not has_sigil_entity
                 and not talent_requested
             ):
-                kind_lbl = _KIND_CN.get(ent["kind"], ent["kind"])
+                kind_lbl = _KIND_CN.get(ekind, ekind)
                 notes.append(f"{cname} 属于{kind_lbl}，不是秘纹；若询问的是秘纹或魔物信息请核对名称")
 
-        # 6) 明确字段 / 面板等级：等级按字段的等级轴裁定（与精确链同一套规则）
+        # 若询问旅人面板但未点名具体属性，展开其拥有的 stat.*
+        if (
+            ekind == "traveler"
+            and asks_panel
+            and not any(fk.startswith("stat.") for fk in ent_fields)
+            and not (asks_sigil_pair and any(w in query for w in _PAIR_KEYWORDS))
+        ):
+            t_panel_fks = what_query.panel_fields_for_entity(conn, int(eid), "traveler")
+            if t_panel_fks:
+                for pfk in t_panel_fks:
+                    if pfk not in ent_fields:
+                        ent_fields.append(pfk)
+            else:
+                notes.append(f"{cname} 暂未收录面板属性信息")
+
+        # 若问了潜能并带潜能筛选/顺序词，确保 traveler.potential 在字段列表
+        if ekind == "traveler" and asks_potential and "traveler.potential" not in ent_fields:
+            ent_fields.append("traveler.potential")
+
+        # 6) 明确字段 / 面板 / 潜能 / 道具字段查询
         level_plan = what_query.plan_levels(
-            fields, levels, what_query.strip_note_levels(query)
+            ent_fields, levels, stripped_query
         )
         max_tier = any(word in query for word in ("满叠", "满级", "最高档", "最高级"))
-        note_levels = what_query.parse_note_levels(query)
-        for fk in fields:
+        note_levels = dict(note_input.levels)
+        for fk in ent_fields:
             if fk == "age":
                 notes.append("该板块未标注年龄字段；生日不能当年龄使用")
                 continue
+            if fk == "skill.talent" and ekind in ("traveler", "npc"):
+                # 第 1 段已按 talent_ords 精确处理（或明确返回没有第N天赋），此处绝不重复全量捞出。
+                continue
             if fk in what_query.GIFT_FIELDS:
+                if gift_handled_here:
+                    continue
                 gift = what_query.answer_gift_question(
                     conn, query, subject=cname, polarity="hate" if fk.endswith("hate") else "prefer"
                 )
@@ -2195,7 +4031,7 @@ def _query_structured_on_entities(
                         for c in gift.candidates[:1]
                     )
                 continue
-            if fk == "monster.weakness" and ent["kind"] == "monster" and cid is not None:
+            if fk == "monster.weakness" and ekind == "monster" and cid is not None:
                 frows = conn.execute(
                     "SELECT ordinal, value_text, content_id FROM fact "
                     "WHERE entity_id=? AND field_key=? ORDER BY ordinal",
@@ -2211,12 +4047,85 @@ def _query_structured_on_entities(
                     urls.append(u)
                     notes.append(f"{cname} 的弱点在原页只有图示（未提取到文字标签），无法从图标读出属性名，请直接查看原页：{u}")
                 continue
+            if fk == "traveler.potential":
+                pot_rows = conn.execute(
+                    "SELECT field_key, qualifier, value_text, extra_json, content_id, ordinal, source_path"
+                    " FROM fact WHERE entity_id=? AND field_key=? ORDER BY ordinal",
+                    (eid, fk),
+                ).fetchall()
+                if not pot_rows:
+                    notes.append(f"{cname} 暂未收录潜能信息")
+                    if cid:
+                        urls.append(_url_for_cid(conn, cid))
+                    continue
+                selected_pot, order_note, ord_failed = _select_entity_potentials(
+                    pot_rows, query=query, prep=prepared
+                )
+                if ord_failed:
+                    pot_ord_val = prepared.potential_ordinal if prepared is not None else _detect_potential_ordinal(query)
+                    notes.append(
+                        f"{cname} 第{pot_ord_val}个潜能无法按可靠图鉴顺序定位（来源未提供可靠排序或超出收录数量），"
+                        "请提供具体的潜能名称（不按无序列表猜测）。"
+                    )
+                    if cid:
+                        urls.append(_url_for_cid(conn, cid))
+                    continue
+                if not selected_pot:
+                    notes.append(f"{cname} 未找到符合筛选条件的潜能条目")
+                    if cid:
+                        urls.append(_url_for_cid(conn, cid))
+                    continue
+                _append_fact_rows_by_axis(
+                    conn,
+                    rows=selected_pot,
+                    field_key=fk,
+                    cname=cname,
+                    entity_id=eid,
+                    wanted_levels=level_plan.levels_for(fk),
+                    want_max=max_tier,
+                    note_levels=note_levels,
+                    facts_lines=facts_lines,
+                    urls=urls,
+                    notes=notes,
+                    potential_order_note=order_note,
+                )
+                if talent_requested:
+                    notes.append(
+                        "潜能（流派/构筑强化词条）与天赋（玩家常称星魂/命座，通过重复抽取旅人获得心钥解锁）"
+                        "属于两套独立系统，不是同一个东西。"
+                    )
+                continue
+
             rows = conn.execute(
                 "SELECT field_key, qualifier, value_text, extra_json, content_id, ordinal"
                 " FROM fact WHERE entity_id=? AND field_key=? ORDER BY ordinal",
                 (eid, fk),
             ).fetchall()
             if rows:
+                if ekind == "item" and "心钥" in cname and fk in ("item.desc", "item.literary"):
+                    hk_art = conn.execute("SELECT source_url FROM article WHERE content_id=?", (hk_cid,)).fetchone()
+                    hk_url = str(hk_art["source_url"]) if hk_art and hk_art["source_url"] else ""
+                    hk_bodies = {
+                        what_cards.body_hash_of(str(cr["body"]))
+                        for cr in conn.execute("SELECT body FROM chunk WHERE content_id=?", (hk_cid,))
+                        if cr["body"]
+                    }
+                    flbl = _FIELD_DISPLAY_LABELS.get(fk, fk)
+                    for r in rows:
+                        val = str(r["value_text"] or "").strip()
+                        u = _url_for_cid(conn, r["content_id"])
+                        cites = [u] if u else []
+                        if u:
+                            urls.append(u)
+                        if hk_url and what_cards.body_hash_of(val) in hk_bodies:
+                            if hk_cid not in cids:
+                                cids.append(hk_cid)
+                            urls.append(hk_url)
+                            cites.append(hk_url)
+                        cite_str = f"（{' ｜ '.join(dict.fromkeys(cites))}）" if cites else ""
+                        facts_lines.append(f"- {cname} {flbl}：{val}{cite_str}")
+                    continue
+
                 _append_fact_rows_by_axis(
                     conn,
                     rows=rows,
@@ -2232,9 +4141,9 @@ def _query_structured_on_entities(
                 )
                 continue
             flabel = _FIELD_DISPLAY_LABELS.get(fk, fk)
-            if fk in ("sigil.main_effect", "sigil.sub_effect") and ent["kind"] != "sigil":
+            if fk in ("sigil.main_effect", "sigil.secondary_effect", "sigil.sub_effect") and ekind != "sigil":
                 if not any_paired_sigil and not has_sigil_entity:
-                    kind_lbl = _KIND_CN.get(ent["kind"], ent["kind"])
+                    kind_lbl = _KIND_CN.get(ekind, ekind)
                     notes.append(
                         f"{cname} 属于{kind_lbl}，没有秘纹{flabel}；若查询专武/配套秘纹请说明「专武」或提供秘纹名称"
                     )
@@ -2245,7 +4154,12 @@ def _query_structured_on_entities(
 
     if not facts_lines and not notes:
         return None
-    status = "ok" if facts_lines else "not_found"
+    if facts_lines:
+        status = "ok"
+    elif has_conflict:
+        status = "clarify"
+    else:
+        status = "not_found"
     evidence_urls = None
     if not urls and cids:
         evidence_urls = [_url_for_cid(conn, c) for c in cids]
@@ -2385,15 +4299,18 @@ def _summarize_article_by_cid(
 # ---------------------------------------------------------------- 混合 RAG 召回
 
 
-def _expand_rag_query(query: str, conn_cfg: Dict[str, Any]) -> str:
-    parts = [query]
-    for item in conn_cfg.get("concept_glossary") or []:
-        if isinstance(item, dict) and item.get("relation") == "exact":
-            al = str(item.get("alias") or "")
-            ca = str(item.get("canonical") or "")
-            if al and al in query and ca:
-                parts.append(ca)
-    return " ".join(parts)
+def _expand_rag_query(
+    query: str,
+    conn_cfg: Mapping[str, Any],
+    *,
+    protected_spans: Sequence[Tuple[int, int]] = (),
+) -> str:
+    """共用 WP7 `what_cards.expand_glossary_query`：保护音符/实体跨度、`analogy_only` 不强扩、ASCII 用词界。"""
+    return what_cards.expand_glossary_query(
+        query,
+        conn_cfg,
+        protected_spans=protected_spans,
+    )
 
 
 def _query_rag_hybrid(
@@ -2410,10 +4327,11 @@ def _query_rag_hybrid(
     search_mode: str,
     degraded_reason: Optional[str],
     stale_note: str,
+    protected_spans: Sequence[Tuple[int, int]] = (),
 ) -> QueryReport:
     # 1) 稀疏 BM25 召回（使用本代隔离 jieba 词典；tokenizer 走按代缓存，不每次读全表重建）
     tokenizer = _runtime_generation(conn).tokenizer
-    expanded_q = _expand_rag_query(query, conn_cfg)
+    expanded_q = _expand_rag_query(query, conn_cfg, protected_spans=protected_spans)
     toks_str = what_cards.tokenize_for_fts(tokenizer, expanded_q, search_mode=True)
     toks = [t for t in toks_str.split() if len(t) >= 1][:16]
 

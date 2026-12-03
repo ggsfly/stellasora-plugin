@@ -12,8 +12,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 import hashlib
 import json
 import re
@@ -21,14 +22,55 @@ import sqlite3
 import threading
 import unicodedata
 
+import what_sigil_contract
+
 _DEFAULT_CONNECTIONS_PATH = (
     Path(__file__).resolve().parent.parent / "assets" / "what_connections.json"
 )
 
 _NUMBER_PREFIX_RE = re.compile(r"^[#＃]\s*\d+\s*[\.、:：\-\s]*")
 _TOKEN_SPLIT_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff\u3040-\u30ff]+")
+_URL_PROTECT_RE = re.compile(r"https?://[^\s<>\"'\]）】]+")
+_NOTE_PROTECT_RE = re.compile(r"(?:专注|体力|光|地|幸运|强攻|技巧|暗|暴发|水|火|绝招|风)之音")
 _MERGED_CHUNK_MIN = 320
 _MERGED_CHUNK_MAX = 500
+
+VALID_GLOSSARY_RELATIONS: Tuple[str, ...] = ("exact", "analogy_only")
+VALID_GLOSSARY_TARGET_KINDS: Tuple[str, ...] = ("field", "entity")
+VALID_GLOSSARY_CONTEXTS: Tuple[str, ...] = ("game", "ability", "panel", "item", "position", "any")
+VALID_GLOSSARY_BOUNDARIES: Tuple[str, ...] = ("ascii_word", "zh_longest")
+
+
+@dataclass(frozen=True, slots=True)
+class GlossaryTarget:
+    """C5 术语词表条目的结构化目标（字段或实体）。"""
+
+    kind: str
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class GlossaryEntry:
+    """C5 术语词表条目。"""
+
+    alias: str
+    canonical: str
+    relation: str
+    targets: Tuple[GlossaryTarget, ...]
+    kinds: Tuple[str, ...]
+    context: str
+    boundary: str
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GlossaryMatch:
+    """文本中命中的单个 C5 术语词表条目及其原串跨度。"""
+
+    entry: GlossaryEntry
+    start: int
+    end: int
+    matched_text: str
 
 # 连接配置按 (规范化路径, mtime_ns, size) 缓存：同一代内每次检索都不必重读盘 + json.loads。
 # 返回值是共享只读对象，调用方一律只读消费，不得原地修改。
@@ -48,6 +90,252 @@ def strip_number_prefix(text: Optional[str]) -> str:
     return stripped if stripped and stripped != s else ""
 
 
+def _validate_topic_collections(data: Mapping[str, Any]) -> None:
+    topics = data.get("topic_collections")
+    if topics is None:
+        return
+    if not isinstance(topics, list):
+        raise ValueError("topic_collections 必须为列表")
+    for item in topics:
+        if not isinstance(item, dict):
+            raise ValueError("topic_collections 条目必须为对象")
+        tid = item.get("topic_id")
+        if tid == "heart_key":
+            cid = item.get("content_id")
+            if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
+                raise ValueError("topic_collections[heart_key].content_id 必须为正整数")
+            if not isinstance(item.get("triggers"), list) or not item["triggers"]:
+                raise ValueError("topic_collections[heart_key].triggers 必须为非空列表")
+            if not isinstance(item.get("mechanism_note"), str) or not item["mechanism_note"].strip():
+                raise ValueError("topic_collections[heart_key].mechanism_note 必须为非空字符串")
+            if item.get("mechanism_evidence") != "product_confirmed":
+                raise ValueError("topic_collections[heart_key].mechanism_evidence 必须为 'product_confirmed'")
+        elif tid == "heart_link":
+            acid = item.get("archive_content_id")
+            if not isinstance(acid, int) or isinstance(acid, bool) or acid <= 0:
+                raise ValueError("topic_collections[heart_link].archive_content_id 必须为正整数")
+            if not isinstance(item.get("triggers"), list) or not item["triggers"]:
+                raise ValueError("topic_collections[heart_link].triggers 必须为非空列表")
+            if not isinstance(item.get("archive_triggers"), list) or not item["archive_triggers"]:
+                raise ValueError("topic_collections[heart_link].archive_triggers 必须为非空列表")
+            if not isinstance(item.get("mechanism_note"), str) or not item["mechanism_note"].strip():
+                raise ValueError("topic_collections[heart_link].mechanism_note 必须为非空字符串")
+            if item.get("mechanism_evidence") != "product_confirmed":
+                raise ValueError("topic_collections[heart_link].mechanism_evidence 必须为 'product_confirmed'")
+
+
+def parse_glossary_entries(connections: Mapping[str, Any]) -> List[GlossaryEntry]:
+    """解析并校验 C5 `concept_glossary` 条目列表。"""
+    raw_items = connections.get("concept_glossary")
+    if raw_items is None:
+        return []
+    if not isinstance(raw_items, list):
+        raise ValueError("concept_glossary 必须为列表")
+
+    entries: List[GlossaryEntry] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise ValueError(f"concept_glossary[{idx}] 必须为对象")
+        alias = str(item.get("alias") or "").strip()
+        canonical = str(item.get("canonical") or "").strip()
+        if not alias or not canonical:
+            raise ValueError(f"concept_glossary[{idx}] 缺少非空 alias/canonical")
+
+        relation = item.get("relation")
+        if relation not in VALID_GLOSSARY_RELATIONS:
+            raise ValueError(f"concept_glossary[{idx}]({alias}) 非法 relation: {relation!r}")
+
+        context = item.get("context")
+        if context not in VALID_GLOSSARY_CONTEXTS:
+            raise ValueError(f"concept_glossary[{idx}]({alias}) 非法 context: {context!r}")
+
+        boundary = item.get("boundary")
+        if boundary not in VALID_GLOSSARY_BOUNDARIES:
+            raise ValueError(f"concept_glossary[{idx}]({alias}) 非法 boundary: {boundary!r}")
+
+        raw_kinds = item.get("kinds")
+        if not isinstance(raw_kinds, list) or not all(isinstance(k, str) and k.strip() for k in raw_kinds):
+            raise ValueError(f"concept_glossary[{idx}]({alias}) kinds 必须为非空字符串列表")
+
+        raw_targets = item.get("targets")
+        if not isinstance(raw_targets, list):
+            raise ValueError(f"concept_glossary[{idx}]({alias}) targets 必须为列表")
+        targets: List[GlossaryTarget] = []
+        for t_idx, tgt in enumerate(raw_targets):
+            if not isinstance(tgt, dict):
+                raise ValueError(f"concept_glossary[{idx}]({alias}).targets[{t_idx}] 必须为对象")
+            tkind = tgt.get("kind")
+            tval = str(tgt.get("value") or "").strip()
+            if tkind not in VALID_GLOSSARY_TARGET_KINDS or not tval:
+                raise ValueError(f"concept_glossary[{idx}]({alias}).targets[{t_idx}] 非法 target: {tgt!r}")
+            targets.append(GlossaryTarget(kind=str(tkind), value=tval))
+
+        note = str(item.get("note") or "").strip()
+        entries.append(
+            GlossaryEntry(
+                alias=alias,
+                canonical=canonical,
+                relation=str(relation),
+                targets=tuple(targets),
+                kinds=tuple(k.strip() for k in raw_kinds),
+                context=str(context),
+                boundary=str(boundary),
+                note=note,
+            )
+        )
+    return entries
+
+
+def find_topic(connections: Mapping[str, Any], topic_id: str) -> Optional[Dict[str, Any]]:
+    """按 `topic_id` 从连接配置 `topic_collections` 中取专题条目。"""
+    for topic in connections.get("topic_collections") or []:
+        if isinstance(topic, dict) and topic.get("topic_id") == topic_id:
+            return topic
+    return None
+
+
+def _compile_glossary_pattern(entry: GlossaryEntry) -> re.Pattern[str]:
+    if entry.boundary == "ascii_word":
+        return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(entry.alias)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    prefix = r"(?<![A-Za-z0-9_])" if entry.alias[0].isascii() and entry.alias[0].isalnum() else ""
+    suffix = r"(?![A-Za-z])" if entry.alias[-1].isascii() and entry.alias[-1].isalpha() else ""
+    return re.compile(f"{prefix}{re.escape(entry.alias)}{suffix}", re.IGNORECASE)
+
+
+def _overlaps_any(start: int, end: int, spans: Sequence[Tuple[int, int]]) -> bool:
+    return any(start < s_end and s_start < end for s_start, s_end in spans)
+
+
+def match_glossary_terms(
+    text: str,
+    connections: Mapping[str, Any],
+    *,
+    protected_spans: Sequence[Tuple[int, int]] = (),
+    contexts: Optional[Sequence[str]] = None,
+    kinds: Optional[Sequence[str]] = None,
+    include_analogy: bool = False,
+) -> List[GlossaryMatch]:
+    """按 C5 规则匹配问句中的词表别名，保护音符/URL/实体跨度与 ASCII 独立词界。"""
+    if not text:
+        return []
+    entries = parse_glossary_entries(connections)
+    if not entries:
+        return []
+
+    blocked: List[Tuple[int, int]] = [
+        (s, e) for s, e in protected_spans if isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= len(text)
+    ]
+    for m in _URL_PROTECT_RE.finditer(text):
+        blocked.append((m.start(), m.end()))
+    for m in _NOTE_PROTECT_RE.finditer(text):
+        blocked.append((m.start(), m.end()))
+
+    ctx_set = set(contexts) if contexts is not None else None
+    kind_set = set(kinds) if kinds is not None else None
+    candidates: List[Tuple[int, GlossaryEntry]] = []
+    for idx, entry in enumerate(entries):
+        if not include_analogy and entry.relation != "exact":
+            continue
+        if ctx_set is not None and entry.context != "any" and entry.context not in ctx_set:
+            continue
+        if kind_set is not None and entry.kinds and not any(k in kind_set for k in entry.kinds):
+            continue
+        candidates.append((idx, entry))
+
+    candidates.sort(key=lambda item: (-len(item[1].alias), item[0]))
+
+    claimed: List[Tuple[int, int]] = []
+    matches: List[GlossaryMatch] = []
+    for _idx, entry in candidates:
+        pattern = _compile_glossary_pattern(entry)
+        for m in pattern.finditer(text):
+            start, end = m.start(), m.end()
+            if _overlaps_any(start, end, blocked) or _overlaps_any(start, end, claimed):
+                continue
+            claimed.append((start, end))
+            matches.append(
+                GlossaryMatch(
+                    entry=entry,
+                    start=start,
+                    end=end,
+                    matched_text=m.group(0),
+                )
+            )
+
+    matches.sort(key=lambda item: (item.start, item.end))
+    return matches
+
+
+def expand_glossary_terms(
+    text: str,
+    connections: Mapping[str, Any],
+    *,
+    protected_spans: Sequence[Tuple[int, int]] = (),
+    contexts: Optional[Sequence[str]] = None,
+    kinds: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """按 C5 glossary 提取用于检索扩写的规范词列表（仅 `relation == 'exact'`）。"""
+    matches = match_glossary_terms(
+        text,
+        connections,
+        protected_spans=protected_spans,
+        contexts=contexts,
+        kinds=kinds,
+        include_analogy=False,
+    )
+    out: List[str] = []
+    seen: Set[str] = set()
+    for match in matches:
+        for part in match.entry.canonical.split("/"):
+            term = part.strip()
+            if term and term not in seen:
+                seen.add(term)
+                out.append(term)
+    return out
+
+
+def expand_glossary_query(
+    text: str,
+    connections: Mapping[str, Any],
+    *,
+    protected_spans: Sequence[Tuple[int, int]] = (),
+    contexts: Optional[Sequence[str]] = None,
+    kinds: Optional[Sequence[str]] = None,
+) -> str:
+    """将 C5 `exact` 规范词追加到检索查询末尾（保留原查询文本）。"""
+    terms = expand_glossary_terms(
+        text,
+        connections,
+        protected_spans=protected_spans,
+        contexts=contexts,
+        kinds=kinds,
+    )
+    if not terms:
+        return text
+    return " ".join([text, *terms]) if text else " ".join(terms)
+
+
+def extract_glossary_targets(
+    matches: Sequence[GlossaryMatch],
+    *,
+    target_kind: Optional[str] = None,
+) -> List[GlossaryTarget]:
+    """从 `GlossaryMatch` 序列提取去重后的结构化目标（仅 `relation == 'exact'`）。"""
+    out: List[GlossaryTarget] = []
+    seen: Set[Tuple[str, str]] = set()
+    for match in matches:
+        if match.entry.relation != "exact":
+            continue
+        for tgt in match.entry.targets:
+            if target_kind is not None and tgt.kind != target_kind:
+                continue
+            key = (tgt.kind, tgt.value)
+            if key not in seen:
+                seen.add(key)
+                out.append(tgt)
+    return out
+
+
 def load_connections(path: Optional[Path] = None) -> Dict[str, Any]:
     """读取连接配置（线程安全有界缓存，按路径 + mtime_ns + size 失效）。"""
     target = Path(path) if path is not None else _DEFAULT_CONNECTIONS_PATH
@@ -62,6 +350,8 @@ def load_connections(path: Optional[Path] = None) -> Dict[str, Any]:
     data = json.loads(raw)
     if not isinstance(data, dict) or not isinstance(data.get("special_pages"), dict):
         raise ValueError(f"what_connections.json 格式非法: {target}")
+    _validate_topic_collections(data)
+    parse_glossary_entries(data)
     with _CONNECTIONS_CACHE_LOCK:
         _CONNECTIONS_CACHE[key] = data
         _CONNECTIONS_CACHE.move_to_end(key)
@@ -149,12 +439,22 @@ def build_jieba_vocab(
         add_word(row["sigil_name"], 4500)
 
     for item in connections.get("concept_glossary") or []:
-        if isinstance(item, dict):
-            add_word(item.get("alias"), 4000)
-            add_word(item.get("canonical"), 4000)
+        if not isinstance(item, dict):
+            continue
+        if item.get("relation") != "exact":
+            continue
+        add_word(item.get("alias"), 4000)
+        canonical = str(item.get("canonical") or "")
+        for part in canonical.split("/"):
+            add_word(part, 4000)
+        for tgt in item.get("targets") or []:
+            if isinstance(tgt, dict) and tgt.get("kind") == "entity":
+                add_word(tgt.get("value"), 4000)
     for topic in connections.get("topic_collections") or []:
         if isinstance(topic, dict):
             for trig in topic.get("triggers") or []:
+                add_word(trig, 4000)
+            for trig in topic.get("archive_triggers") or []:
                 add_word(trig, 4000)
     for merge in connections.get("entity_merges") or []:
         if isinstance(merge, dict):
@@ -283,6 +583,122 @@ def _merge_article_chunks(
     return merged
 
 
+_SIGIL_REP_LEVEL_BY_AXIS: Dict[str, int] = {
+    what_sigil_contract.AXIS_MAIN_EFFECT: 1,
+    what_sigil_contract.AXIS_SECONDARY_EFFECT: 1,
+    what_sigil_contract.AXIS_SUB_EFFECT: 0,
+}
+
+
+def _select_sigil_representative_facts(
+    facts: Sequence[sqlite3.Row],
+) -> Dict[str, List[Tuple[sqlite3.Row, Dict[str, Any], Optional[int]]]]:
+    """按 `(axis, effect_key)` 从 GameKee 秘纹效果 facts 中抽取代表档。
+
+    主位/协奏取 `Lv.1`、辅位取 `Lv.0`，避免把全部等级文本塞进 RAG 卡片导致膨胀。
+    保留旧无档历史测试兼容边界：若条目缺 `moreInfo` 或无 `qualifier`/`effect_key`，
+    按 `(axis, ordinal)` 作为稳定键原样保留单条文本。
+    """
+    grouped: Dict[Tuple[str, str], List[Tuple[sqlite3.Row, Dict[str, Any], Optional[int]]]] = {}
+    group_order: List[Tuple[str, str]] = []
+
+    for row in facts:
+        fk = row["field_key"]
+        axis = what_sigil_contract.FIELD_KEY_TO_AXIS.get(fk)
+        if axis is None:
+            continue
+        extra: Dict[str, Any] = {}
+        if row["extra_json"]:
+            try:
+                parsed_extra = json.loads(row["extra_json"])
+                if isinstance(parsed_extra, dict):
+                    extra = parsed_extra
+            except (TypeError, json.JSONDecodeError):
+                extra = {}
+        if isinstance(extra.get("axis"), str) and extra["axis"] in what_sigil_contract.SIGIL_AXES:
+            axis = str(extra["axis"])
+
+        effect_key = str(extra.get("effect_key") or "").strip()
+        raw_lv = extra.get("level")
+        level: Optional[int] = raw_lv if isinstance(raw_lv, int) and not isinstance(raw_lv, bool) else None
+
+        qual = str(row["qualifier"] or "")
+        if qual.startswith("effect:"):
+            try:
+                q_key, q_lv = what_sigil_contract.parse_sigil_qualifier(qual)
+                if not effect_key:
+                    effect_key = q_key
+                if level is None:
+                    level = q_lv
+            except ValueError:
+                pass
+        elif qual.startswith("level:") and level is None:
+            raw_q_lv = qual.split(":", 1)[1].strip()
+            if raw_q_lv.isascii() and raw_q_lv.isdigit():
+                level = int(raw_q_lv)
+
+        # 旧无档历史测试兼容边界：缺 effect_key 时退回同轴槽位序
+        stable_key = effect_key if effect_key else f"__legacy_{row['ordinal']}"
+        gkey = (axis, stable_key)
+        if gkey not in grouped:
+            grouped[gkey] = []
+            group_order.append(gkey)
+        grouped[gkey].append((row, extra, level))
+
+    selected: Dict[str, List[Tuple[sqlite3.Row, Dict[str, Any], Optional[int]]]] = {
+        what_sigil_contract.AXIS_MAIN_EFFECT: [],
+        what_sigil_contract.AXIS_SECONDARY_EFFECT: [],
+        what_sigil_contract.AXIS_SUB_EFFECT: [],
+    }
+    for gkey in group_order:
+        axis, _stable_key = gkey
+        candidates = grouped[gkey]
+        target_lv = _SIGIL_REP_LEVEL_BY_AXIS[axis]
+        exact = [item for item in candidates if item[2] == target_lv]
+        if exact:
+            chosen = exact[0]
+        else:
+            leveled = [item for item in candidates if item[2] is not None]
+            chosen = min(leveled, key=lambda item: int(item[2])) if leveled else candidates[0]
+        selected[axis].append(chosen)
+    return selected
+
+
+def _format_sigil_rep_line(
+    row: sqlite3.Row,
+    extra: Dict[str, Any],
+    level: Optional[int],
+    *,
+    include_conditions: bool = False,
+) -> str:
+    ename = str(extra.get("effect_name") or "").strip()
+    lv_label = f"Lv.{level}" if level is not None else ""
+    if ename and lv_label:
+        head = f"{ename}（{lv_label}）"
+    elif ename:
+        head = ename
+    elif lv_label:
+        head = lv_label
+    else:
+        head = ""
+
+    cond_suffix = ""
+    if include_conditions:
+        cond_notes: List[str] = []
+        for cond in extra.get("conditions") or []:
+            if isinstance(cond, dict):
+                note_name = str(cond.get("note_name") or "").strip()
+                if note_name and note_name not in cond_notes:
+                    cond_notes.append(note_name)
+        if cond_notes:
+            cond_suffix = f" [激活条件音符：{'、'.join(cond_notes)}]"
+
+    body = str(row["value_text"] or "").strip()
+    if head:
+        return f"- {head}：{body}{cond_suffix}"
+    return f"- {body}{cond_suffix}"
+
+
 def project_rag_documents(
     conn: sqlite3.Connection,
     connections: Dict[str, Any],
@@ -296,8 +712,10 @@ def project_rag_documents(
     """
     docs_count = 0
     chunks_count = 0
-    # body_hash → 已写入的 (doc_kind, chunk_id)：用于跨源同文只召回一次
+    # body_hash → 已写入的 (doc_kind, chunk_id)：用于通用池跨源同文只召回一次
     body_owner: Dict[str, Tuple[str, int]] = {}
+    # 心钥隔离池（heart_key_doc）只做池内去重，不被通用池的道具风味占用后抹除，也不反占通用池所有权
+    heart_key_seen_bodies: Set[str] = set()
 
     def insert_doc(
         *,
@@ -318,6 +736,28 @@ def project_rag_documents(
         nonlocal docs_count, chunks_count
         if not chunks:
             return
+        if dedupe_scope not in ("general", "heart_key"):
+            raise ValueError(f"非法 dedupe_scope: {dedupe_scope!r}")
+
+        accepted_chunks: List[Tuple[str, str, str, str, str, str]] = []
+        batch_seen_bodies: Set[str] = set()
+        for heading_path, body, paths_json in chunks:
+            body_hash = body_hash_of(body)
+            if dedupe_scope == "general":
+                if body_hash in body_owner or body_hash in batch_seen_bodies:
+                    continue
+                batch_seen_bodies.add(body_hash)
+            else:
+                if body_hash in heart_key_seen_bodies or body_hash in batch_seen_bodies:
+                    continue
+                batch_seen_bodies.add(body_hash)
+            embed_text = _build_embed_text(title, heading_path, body)
+            chash = chunk_hash_of(embed_text, source=source)
+            accepted_chunks.append((heading_path, body, paths_json, embed_text, chash, body_hash))
+
+        if not accepted_chunks:
+            return
+
         aliases_text = " | ".join(dict.fromkeys(a.strip() for a in aliases_list if a and a.strip()))
         cur = conn.execute(
             """
@@ -349,16 +789,7 @@ def project_rag_documents(
         tree_seg = tokenize_for_fts(tokenizer, tree_path)
         summary_seg = tokenize_for_fts(tokenizer, summary)
 
-        for heading_path, body, paths_json in chunks:
-            embed_text = _build_embed_text(title, heading_path, body)
-            chash = chunk_hash_of(embed_text, source=source)
-            # 同一段正文只留一份召回卡（心钥文本 ↔ 道具风味文本重合时按此裁决）：
-            # 先投影的池占据所有权，后到的池遇到同一段正文就跳过该块。
-            # 心钥池由查询侧 `allow_heart_key` 单独开闸，只服务「按旅人查心钥」入口；
-            # 它不登记所有权，因此不会反过来把通用池里的道具条目挤掉。
-            body_hash = body_hash_of(body)
-            if body_hash in body_owner:
-                continue
+        for heading_path, body, paths_json, embed_text, chash, body_hash in accepted_chunks:
             seg_toks = tokenize_for_fts(tokenizer, f"{heading_path} {body}")
             ccur = conn.execute(
                 """
@@ -381,6 +812,8 @@ def project_rag_documents(
             cid_row = ccur.lastrowid
             if dedupe_scope == "general":
                 body_owner[body_hash] = (doc_kind, int(cid_row))
+            else:
+                heart_key_seen_bodies.add(body_hash)
             conn.execute(
                 """
                 INSERT INTO rag_fts(chunk_id,title_seg,aliases_seg,tree_seg,summary_seg,body_seg)
@@ -522,7 +955,7 @@ def project_rag_documents(
             chunks=card_chunks,
         )
 
-    # 2. 秘纹效果卡（主位/辅位效果 + 配套角色，与长秘纹故事分块）
+    # 2. 秘纹效果卡（主位/协奏/辅位按稳定键仅投代表档 + 配套角色，与长秘纹故事分块）
     for ent in conn.execute(
         """
         SELECT e.entity_id, e.canonical_name, e.content_id,
@@ -539,12 +972,14 @@ def project_rag_documents(
         ent_aliases = list(aliases_by_eid.get(eid, []))
 
         facts = conn.execute(
-            "SELECT field_key, qualifier, ordinal, value_text, extra_json"
-            " FROM fact WHERE entity_id=? ORDER BY field_key, ordinal",
+            "SELECT fact_id, field_key, qualifier, ordinal, value_text, extra_json"
+            " FROM fact WHERE entity_id=? ORDER BY field_key, ordinal, fact_id",
             (eid,),
         ).fetchall()
-        main_effects = [f["value_text"] for f in facts if f["field_key"] == "sigil.main_effect"]
-        sub_effects = [f["value_text"] for f in facts if f["field_key"] == "sigil.sub_effect"]
+        rep_by_axis = _select_sigil_representative_facts(facts)
+        main_reps = rep_by_axis[what_sigil_contract.AXIS_MAIN_EFFECT]
+        secondary_reps = rep_by_axis[what_sigil_contract.AXIS_SECONDARY_EFFECT]
+        sub_reps = rep_by_axis[what_sigil_contract.AXIS_SUB_EFFECT]
         stories = [f["value_text"] for f in facts if f["field_key"] == "sigil.story"]
         meta_chunks = conn.execute(
             "SELECT body FROM chunk WHERE content_id=? AND block_kind='audio-meta'", (cid,)
@@ -564,10 +999,24 @@ def project_rag_documents(
             eff_parts.append(meta_text)
         if paired_chars:
             eff_parts.append(f"卡池配套角色（玩家常称专武归属）：{'、'.join(paired_chars)}（出自 712509《角色卡池一览》）")
-        if main_effects:
-            eff_parts.append("【主位效果（含激活条件）】\n" + "\n".join(f"- {x}" for x in main_effects))
-        if sub_effects:
-            eff_parts.append("【辅位效果】\n" + "\n".join(f"- {x}" for x in sub_effects))
+        if main_reps:
+            eff_parts.append(
+                "【主位效果（代表档）】\n"
+                + "\n".join(_format_sigil_rep_line(r, ex, lv) for r, ex, lv in main_reps)
+            )
+        if secondary_reps:
+            eff_parts.append(
+                "【协奏效果（协奏位置｜含激活条件音符）】\n"
+                + "\n".join(
+                    _format_sigil_rep_line(r, ex, lv, include_conditions=True)
+                    for r, ex, lv in secondary_reps
+                )
+            )
+        if sub_reps:
+            eff_parts.append(
+                "【辅位效果（代表档）】\n"
+                + "\n".join(_format_sigil_rep_line(r, ex, lv) for r, ex, lv in sub_reps)
+            )
         eff_parts.append(f"原页：{ent['source_url']}")
 
         sig_chunks: List[Tuple[str, str, str]] = [
@@ -579,15 +1028,20 @@ def project_rag_documents(
                 story_body = story_body[:540] + "…"
             sig_chunks.append(("秘纹故事", story_body, json.dumps(["/"], ensure_ascii=False)))
 
+        default_summary = (
+            f"秘纹《{name}》主位、协奏位置与辅位效果"
+            if secondary_reps
+            else f"秘纹《{name}》主位与辅位效果"
+        )
         insert_doc(
             doc_key=f"card:sigil:{eid}",
             doc_kind="sigil_card",
             entity_id=eid,
             content_id=cid,
             title=name,
-            aliases_list=[*ent_aliases, f"{name}特效", f"{name}效果"],
+            aliases_list=[*ent_aliases, f"{name}特效", f"{name}效果", f"{name}主位", f"{name}协奏", f"{name}辅位"],
             tree_path=ent["tree_path"] or "",
-            summary=meta_text or f"秘纹《{name}》主位与辅位效果",
+            summary=meta_text or default_summary,
             source_url=ent["source_url"],
             chunks=sig_chunks,
         )
@@ -774,7 +1228,7 @@ def project_rag_documents(
             chunks=[("外部参考入口", body, json.dumps(["/"], ensure_ascii=False))],
         )
 
-    # 6. xtlrwiki 三族卡：按有意义单位聚合（能力/潜能/天赋/秘纹效果/道具），
+    # 6. xtlrwiki 现役两族卡（旅人、道具）：按有意义单位聚合（能力/潜能/天赋/道具），
     #    绝不把每个等级单独做成一个召回块；数值题由查询侧读 fact，这里只帮助定位文本。
     #    先于 GameKee 的通用文章循环执行：两者正文重合时（道具风味文本 ↔ 心钥文本），
     #    由道具条目占用通用召回位，GameKee 侧只保留它独有的内容。
@@ -784,7 +1238,12 @@ def project_rag_documents(
     special_pages = connections.get("special_pages") or {}
     newbie_cid = int(special_pages.get("newbie_guide_cid") or 705622)
     emoji_cid = int(special_pages.get("emoji_collection_cid") or 719780)
-    heart_key_cid = int(special_pages.get("heart_key_cid") or 726575)
+    heart_key_topic = find_topic(connections, "heart_key")
+    heart_key_cid = int(
+        special_pages.get("heart_key_cid")
+        or (heart_key_topic.get("content_id") if heart_key_topic else None)
+        or 726575
+    )
 
     for art_row in conn.execute(
         """
@@ -805,20 +1264,25 @@ def project_rag_documents(
                 (cid,),
             ).fetchall()
             merged = _merge_article_chunks(raw_chunks)
+            hk_aliases: List[str] = ["心钥", "角色心钥"]
+            if heart_key_topic:
+                for trig in heart_key_topic.get("triggers") or []:
+                    if isinstance(trig, str) and trig.strip() and trig.strip() not in hk_aliases:
+                        hk_aliases.append(trig.strip())
             insert_doc(
                 doc_key=f"card:heart_key:{cid}",
                 doc_kind="heart_key_doc",
                 entity_id=art_row["entity_id"],
                 content_id=cid,
                 title=art_row["title"] or "各角色心钥文本整理",
-                aliases_list=["心钥", "角色心钥"],
+                aliases_list=hk_aliases,
                 tree_path=art_row["tree_path"] or "",
                 summary="各已实装角色心钥文本整理（仅查询心钥时使用）",
                 source_url=art_row["source_url"],
                 chunks=merged,
                 # 心钥池由查询侧单独开闸，只服务「按旅人查心钥」这个入口；
                 # 与道具风味文本重合的段落已在通用池里由道具条目占用一份，
-                # 这里不再登记通用所有权，避免把通用召回挤成心钥副本。
+                # 这里既不被通用池抹除，也不登记通用所有权，避免把通用召回挤成心钥副本。
                 dedupe_scope="heart_key",
             )
             continue
@@ -889,7 +1353,7 @@ def project_rag_documents(
             chunks=merged,
         )
 
-    # 7. xtlrwiki 三族卡已在第 6 步投影完毕（先占通用召回位，避免与心钥文本重复）。
+    # 7. xtlrwiki 现役两族卡已在第 6 步投影完毕（先占通用召回位，避免与心钥文本重复）。
 
     return docs_count, chunks_count
 
@@ -906,10 +1370,11 @@ def _project_wiki_cards(
     text_source: str,
     insert_doc: Any,
 ) -> None:
-    """把 xtlrwiki 三族的块聚合成卡片文档。
+    """把 xtlrwiki 现役两族（旅人、道具）的块聚合成卡片文档。
 
-    `block_kind` 已由解析侧按能力/潜能/天赋/秘纹三种效果/道具分开，这里只按
+    `block_kind` 已由解析侧按能力/潜能/天赋/道具分开，这里只按
     （文档，标题）分组，同组的多档描述合成一个块——降等级噪声，不丢原文。
+    秘纹全盘仅用 GameKee，严禁在此投影 wiki 秘纹。
     """
     rows = conn.execute(
         """
@@ -917,7 +1382,7 @@ def _project_wiki_cards(
                a.source_url, e.entity_id, e.kind AS ent_kind, e.canonical_name
         FROM article a
         LEFT JOIN entity e ON e.content_id = a.content_id
-        WHERE a.source = ? AND a.doc_role IN ('traveler', 'sigil', 'item')
+        WHERE a.source = ? AND a.doc_role IN ('traveler', 'item')
         ORDER BY a.content_id
         """,
         (text_source,),

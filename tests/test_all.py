@@ -3896,6 +3896,7 @@ class FakeGeneration:
         mode: str = "lexical_only",
         degraded_reason: Optional[str] = None,
         source_verified: Optional[Dict[str, str]] = None,
+        source_policy: Optional[str] = None,
     ) -> None:
         self.name = name
         self.db_path = Path("/tmp") / name
@@ -3910,6 +3911,7 @@ class FakeGeneration:
         self.mode = mode
         self.degraded_reason = degraded_reason
         self.source_verified: Dict[str, str] = dict(source_verified or {})
+        self.source_policy: Optional[str] = source_policy
         self._age = age
 
     def as_meta(self) -> Dict[str, Any]:
@@ -3918,6 +3920,7 @@ class FakeGeneration:
             "built_at": self.built_at,
             "last_verified": self.last_verified,
             "article_count": self.articles,
+            "source_policy": self.source_policy,
         }
 
     def age_hours(self, now: Optional[float] = None) -> float:
@@ -3989,6 +3992,7 @@ class FakeRefreshResult:
         embed_reused: int = 0,
         embed_computed: int = 0,
         embed_failed: int = 0,
+        source_policy: Optional[str] = None,
     ) -> None:
         self.status = status
         self.stage = stage
@@ -4014,6 +4018,7 @@ class FakeRefreshResult:
         self.embed_reused = embed_reused
         self.embed_computed = embed_computed
         self.embed_failed = embed_failed
+        self.source_policy = source_policy
 
 
 class FakeReport:
@@ -4504,6 +4509,15 @@ async def section_intent(runtime: FakeRuntime) -> None:
           and what_rag.contains_team_code("A" * 36)
           and not what_rag.contains_team_code("优叶90级攻击")
           and what_rag.sanitize_content_text("第一行\n队伍码：ABC\n第三行") == "第一行\n第三行")
+
+    # W3g 第二轮 glossary 边界：独立 Q/R/E 映射规范字段，Rei/Que 与「圣遗物」不误扩写
+    q_fields, _ = what_rag._extract_fields_and_levels("优叶Q技能和E以及Rei")
+    check("W3g 第二轮 glossary 词界：Q→绝招，E→主控/援护双槽，不误伤 Rei",
+          "traveler.ability.ultimate" in q_fields
+          and "traveler.ability.main" in q_fields
+          and "traveler.ability.support" in q_fields
+          and what_rag._extract_fields_and_levels("圣遗物")[0] == [],
+          f"q_fields={q_fields}")
     await p.on_unload()
 
 
@@ -5216,7 +5230,7 @@ async def section_update(runtime: FakeRuntime) -> None:
         await p2.on_load()
         _stop_bg(p2)
 
-        async def fake_embed(*, text=None, texts=None, task_name="embedding"):
+        async def fake_embed(*, text=None, texts=None, task_name="embedding", max_concurrent=None):
             return {"success": True, "embedding": [1.0, 0.0, 0.0, 0.0], "model_name": "fake-embed"}
         ctx2.llm.embed = fake_embed
         runtime.lease_held = False
@@ -5247,6 +5261,38 @@ async def section_update(runtime: FakeRuntime) -> None:
               f"status={report_r.status} mode={commit_kwargs.get('mode')!r} "
               f"degraded={commit_kwargs.get('degraded_reason')!r} "
               f"held={runtime.lease_held} rel={runtime.release_count}")
+
+        # W6t 启用嵌入但 Stage B 真实失败（如 429 限流）：绝不降级发布、不调用 Stage C 提交、仍释放租约
+        p2b, ctx2b = new_plugin(runtime, what_enabled=True)
+        await p2b.on_load()
+        _stop_bg(p2b)
+
+        async def failing_embed(*, text=None, texts=None, task_name="embedding", max_concurrent=None):
+            return {"success": False, "error": "HTTP 429 rate limited"}
+
+        ctx2b.llm.embed = failing_embed
+        runtime.lease_held = False
+        runtime.acquire_count = 0
+        runtime.release_count = 0
+        runtime.lease_violations.clear()
+        runtime.library_state["refresh"] = lambda progress=None, should_stop=None: FakeRefreshResult(
+            status="published", added=1, source_policy="gk-sigil_xw-3000-3004/v1"
+        )
+        runtime.library_state["commit_kwargs"] = None
+        try:
+            report_t = await p2b._run_what_update_pipeline(threading.Event())
+        finally:
+            await p2b.on_unload()
+        check("W6t Stage B 嵌入失败阻断发布（不调 Stage C 提交、报 embed 阶段并释放租约）",
+              report_t.status == "failed"
+              and report_t.stage == "embed"
+              and report_t.error_code == "embed_rate_limited"
+              and getattr(report_t, "source_policy", None) == "gk-sigil_xw-3000-3004/v1"
+              and runtime.library_state.get("commit_kwargs") is None
+              and runtime.lease_held is False and runtime.release_count == 1
+              and not runtime.lease_violations,
+              f"status={report_t.status} stage={report_t.stage} code={report_t.error_code} "
+              f"commit={runtime.library_state.get('commit_kwargs')}")
 
         # W6s 卸载超时不得取消流水线：写租约必须由工作线程自己释放，绝不提前
         p3, _ctx3 = new_plugin(runtime, what_enabled=True)
@@ -5442,8 +5488,24 @@ async def section_contract_smoke(runtime: FakeRuntime) -> None:
                   "clear_runtime_caches",
                   "needs_semantic_search",
                   "query_text",
+                  "prepare_query",
               )
           ))
+
+    real_policy = _load_real_module("what_source_policy")
+    real_cards = _load_real_module("what_cards")
+    conn_cfg = real_cards.load_connections(ROOT / "assets" / "what_connections.json") if real_cards else {}
+    topic_ids = {t.get("topic_id") for t in (conn_cfg.get("topic_collections") or [])}
+    check("W7i 1.6.1 第二轮契约齐备（C3 策略/C5 预处理与心钥心链主题/C6 礼物与潜能筛选）",
+          real_policy is not None
+          and getattr(real_policy, "SOURCE_POLICY", None) == "gk-sigil_xw-3000-3004/v1"
+          and getattr(real_policy, "ACTIVE_WIKI_NAMESPACES", None) == frozenset({3000, 3004})
+          and {"heart_key", "heart_link"} <= topic_ids
+          and real_query_mod is not None
+          and hasattr(real_query_mod, "resolve_gift_request")
+          and hasattr(real_query_mod, "select_potential_rows")
+          and hasattr(real_query_mod, "normalize_query_fields")
+          and hasattr(real_query_mod, "lookup_sigil"))
 
 
 _SMOKE_MODULE_NAMES: List[str] = []
@@ -5661,15 +5723,33 @@ async def section_embedding_switch_and_status(runtime: FakeRuntime) -> None:
                   "运行期已回退仅词面" in msg_fb and "query_model_mismatch:qwen3-emb!=other" in msg_fb,
                   msg_fb)
 
-            # 4d) 建库期就是 lexical_only（如 embed_unavailable）
-            runtime.library_state["generation"] = FakeGeneration(mode="lexical_only", degraded_reason="embed_unavailable")
+            # 4d) 建库期就是 lexical_only（如 embed_unavailable）+ v3 来源策略显示
+            runtime.library_state["generation"] = FakeGeneration(
+                mode="lexical_only",
+                degraded_reason="embed_unavailable",
+                schema_version=3,
+                source_policy="gk-sigil_xw-3000-3004/v1",
+            )
             p._what_last_rag_status = None
             ctx.send.sent.clear()
             await p.handle_status(stream_id="s_st", group_id="g1", platform="qq")
             msg_lex = ctx.send.sent[-1][1] if ctx.send.sent else ""
-            check("W8i /st_status 报告建库回退 lexical_only 及原因",
-                  "仅词面回退（lexical_only｜建库原因：embed_unavailable）" in msg_lex,
+            check("W8i /st_status 报告建库回退 lexical_only 及原因，并展示 v3 source_policy",
+                  "仅词面回退（lexical_only｜建库原因：embed_unavailable）" in msg_lex
+                  and "schema=3，策略=gk-sigil_xw-3000-3004/v1" in msg_lex,
                   msg_lex)
+            embed_fail_text = plug.StellaSoraPlugin._what_update_report_text(
+                FakeRefreshResult(
+                    status="failed",
+                    stage="embed",
+                    error_code="embed_timeout",
+                    old_generation_ready=True,
+                    previous_last_verified=None,
+                )
+            )
+            check("W8q 向量阶段失败终报停在向量阶段且不泄错误码",
+                  embed_fail_text == "资料库同步失败（停在向量阶段）；旧库仍为上次发布版本",
+                  embed_fail_text)
 
             # 4e) 坏代理端口与坏缓存 JSON（非对象 JSON）不得打断 /st_status
             lb_dir = p._lb_data_dir()

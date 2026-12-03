@@ -53,6 +53,7 @@ import net_common  # noqa: E402
 import what_cards  # noqa: E402
 import what_db  # noqa: E402
 import what_parse  # noqa: E402
+import what_source_policy  # noqa: E402
 
 # ---------------------------------------------------------------- 上游契约
 
@@ -133,6 +134,7 @@ _GAMEKEE_ART_RE = re.compile(r"gamekee\.com/stellasora/(\d+)\.html", re.I)
 _USER_TEXT = {
     "pending": "资料库还没建好，请让有权限的操作员执行 /st_update",
     "corrupt": "读取失败",
+    "schema_upgrade": "资料库来源策略已更新，请让有权限的操作员执行 /st_update 重建",
 }
 
 
@@ -242,6 +244,8 @@ class Generation:
     embed_fingerprint: Dict[str, Any] = field(default_factory=dict)
     source_verified: Dict[str, str] = field(default_factory=dict)
     schema_version: int = what_db.SCHEMA_VERSION
+    source_policy: Optional[str] = None
+    source_mode: Optional[str] = None
 
     def as_meta(self) -> Dict[str, Any]:
         return {
@@ -252,6 +256,8 @@ class Generation:
             "mode": self.mode,
             "degraded_reason": self.degraded_reason,
             "schema_version": self.schema_version,
+            "source_policy": self.source_policy,
+            "source_mode": self.source_mode,
         }
 
     def age_hours(self, now: Optional[datetime] = None) -> Optional[float]:
@@ -318,6 +324,8 @@ class RefreshResult:
     wiki_pages: int = 0
     wiki_digest: Optional[str] = None
     wiki_changed: bool = False
+    source_policy: Optional[str] = None
+    source_mode: Optional[str] = None
     reasons: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -364,6 +372,8 @@ class RefreshResult:
             "wiki_pages": self.wiki_pages,
             "wiki_digest": self.wiki_digest,
             "wiki_changed": self.wiki_changed,
+            "source_policy": self.source_policy,
+            "source_mode": self.source_mode,
             "reasons": list(self.reasons),
         }
 
@@ -385,6 +395,7 @@ class PreparedStaging:
     previous_pointer: Optional[Dict[str, Any]]
     previous_schema_version: Optional[int]
     rag_items: List[Tuple[int, str, str]] = field(default_factory=list)  # (chunk_id, chunk_hash, embed_text)
+    source_mode: str = what_source_policy.SOURCE_MODE_GAMEKEE_ONLY
 
 
 # ---------------------------------------------------------------- 传输与锁
@@ -581,6 +592,7 @@ class WhatLibrary:
                 expected_articles=generation.articles,
                 allow_v1_upgrade=True,
                 readable_versions=READABLE_SCHEMA_VERSIONS,
+                pointer=pointer,
             )
             if schema_ver == 1:
                 # 在线查询不开放未隔离/未建立连接的 v1 全文，也不报库损坏
@@ -609,6 +621,65 @@ class WhatLibrary:
         finally:
             conn.close()
 
+    def _check_v3_source_policy(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        pointer: Optional[Dict[str, Any]],
+    ) -> None:
+        """A5 开库策略校验：schema >= 3 时指针与 DB meta 必须同时匹配现役 SOURCE_POLICY。"""
+        if pointer is not None and pointer.get("source_policy") != what_source_policy.SOURCE_POLICY:
+            raise WhatLibraryUnavailable(
+                "schema_upgrade",
+                f"资料库指针来源策略不匹配（pointer={pointer.get('source_policy')!r}, "
+                f"期望={what_source_policy.SOURCE_POLICY!r}），请执行 /st_update 重建",
+                reason=what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+            )
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('source_policy', 'source_mode')"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise WhatLibraryUnavailable(
+                "schema_upgrade",
+                f"资料库缺少可用的来源策略元数据（{exc}），请执行 /st_update 重建",
+                reason=what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+            ) from exc
+        meta_vals: Dict[str, Any] = {}
+        for row in rows:
+            try:
+                meta_vals[str(row[0])] = json.loads(row[1])
+            except (TypeError, ValueError) as exc:
+                raise WhatLibraryUnavailable(
+                    "corrupt",
+                    f"资料库 meta[{row[0]!r}] JSON 损坏: {exc}",
+                    reason="meta_invalid",
+                ) from exc
+        db_policy = meta_vals.get("source_policy")
+        if db_policy != what_source_policy.SOURCE_POLICY:
+            raise WhatLibraryUnavailable(
+                "schema_upgrade",
+                f"资料库来源策略不匹配（db={db_policy!r}, "
+                f"期望={what_source_policy.SOURCE_POLICY!r}），请执行 /st_update 重建",
+                reason=what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+            )
+        db_mode = meta_vals.get("source_mode")
+        if db_mode is not None and db_mode not in what_source_policy.ALLOWED_SOURCE_MODES:
+            raise WhatLibraryUnavailable(
+                "schema_upgrade",
+                f"资料库 source_mode 非法（{db_mode!r}），请执行 /st_update 重建",
+                reason=what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+            )
+        if pointer is not None:
+            ptr_mode = pointer.get("source_mode")
+            if ptr_mode is not None and db_mode is not None and ptr_mode != db_mode:
+                raise WhatLibraryUnavailable(
+                    "schema_upgrade",
+                    f"指针与资料库 source_mode 不一致（pointer={ptr_mode!r}, db={db_mode!r}），"
+                    "请执行 /st_update 重建",
+                    reason=what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                )
+
     def _check_generation(
         self,
         conn: sqlite3.Connection,
@@ -616,8 +687,9 @@ class WhatLibrary:
         expected_articles: Optional[int] = None,
         allow_v1_upgrade: bool = False,
         readable_versions: Optional[Tuple[int, ...]] = None,
+        pointer: Optional[Dict[str, Any]] = None,
     ) -> int:
-        """校验库的 schema 版本与（可选的）篇数，返回实际版本。
+        """校验库的 schema 版本、篇数及（v3+）来源策略，返回实际版本。
 
         `readable_versions` 是只读侧的显式白名单；不给就只认当前
         `what_db.SCHEMA_VERSION`（发布校验走这条路，绝不放宽）。
@@ -654,6 +726,12 @@ class WhatLibrary:
                     f"库内篇数 {count} != 指针声明 {expected_articles}",
                     reason="article_count",
                 )
+        ptr_ver = _as_int(pointer.get("schema_version")) if pointer is not None else None
+        if (
+            version >= what_source_policy.EXPECTED_DB_USER_VERSION
+            or (ptr_ver is not None and ptr_ver >= what_source_policy.EXPECTED_DB_USER_VERSION)
+        ):
+            self._check_v3_source_policy(conn, pointer=pointer)
         return version
 
     def restore_v1_backup(self) -> Generation:
@@ -1168,6 +1246,13 @@ class WhatLibrary:
             )
 
             # 7) 写 staging 并做完备校验
+            source_mode = (
+                what_source_policy.SOURCE_MODE_DUAL
+                if wiki_pages
+                else what_source_policy.SOURCE_MODE_GAMEKEE_ONLY
+            )
+            result.source_policy = what_source_policy.SOURCE_POLICY
+            result.source_mode = source_mode
             result.stage = "build"
             result.done = 0
             result.total = 0
@@ -1190,6 +1275,8 @@ class WhatLibrary:
                     wiki_pages=wiki_pages,
                     wiki_digest=wiki_info.get("digest"),
                 )
+            except what_source_policy.SourcePolicyError as exc:
+                raise _Stop(exc.code, exc.detail, stage="build") from exc
             except what_db.IdentityAmbiguityError as exc:
                 # 未决主体映射：整代不发布，旧指针不动（计划 §7 阶段 4）
                 raise _Stop(
@@ -1220,6 +1307,7 @@ class WhatLibrary:
                 expected_articles=len(all_articles) + len(wiki_pages),
                 expected_chunks=expected_chunks,
                 expected_rag_chunks=expected_rag_chunks,
+                source_mode=source_mode,
             )
 
             last_verified = self._now_iso()
@@ -1242,6 +1330,7 @@ class WhatLibrary:
                 previous_pointer=prev_pointer,
                 previous_schema_version=prev_schema_ver,
                 rag_items=rag_items,
+                source_mode=source_mode,
             )
             return prep, result
 
@@ -1325,6 +1414,36 @@ class WhatLibrary:
 
         try:
             self._check_cancel()
+            fp_dict = embed_fingerprint or {}
+            if mode == "hybrid":
+                if faiss_staging_path is None or not faiss_staging_path.is_file():
+                    raise _Stop(
+                        "faiss_invalid",
+                        "hybrid 模式缺少有效的 staging FAISS 索引文件",
+                        stage="publish",
+                    )
+                dim = _as_int(fp_dict.get("dim"))
+                if dim is None or dim <= 0:
+                    raise _Stop(
+                        "faiss_invalid",
+                        f"hybrid 模式缺少有效的向量维度: {fp_dict.get('dim')!r}",
+                        stage="publish",
+                    )
+                import what_embed
+
+                try:
+                    what_embed.validate_staging_faiss(
+                        faiss_staging_path,
+                        expected_ids={int(item[0]) for item in prep.rag_items},
+                        expected_dim=dim,
+                    )
+                except Exception as exc:
+                    raise _Stop(
+                        "faiss_invalid",
+                        f"staging FAISS 索引校验失败: {type(exc).__name__}: {exc}",
+                        stage="publish",
+                    ) from exc
+
             generation, published_db = self._deliver_generation(prep.staging_db)
             faiss_name: Optional[str] = None
             if faiss_staging_path is not None and faiss_staging_path.is_file():
@@ -1351,9 +1470,11 @@ class WhatLibrary:
                 "mode": mode,
                 "degraded_reason": degraded_reason,
                 "faiss_file": faiss_name,
-                "embed_fingerprint": embed_fingerprint or {},
+                "embed_fingerprint": fp_dict,
                 "source_verified": prep.source_verified,
                 "schema_version": what_db.SCHEMA_VERSION,
+                "source_policy": what_source_policy.SOURCE_POLICY,
+                "source_mode": prep.source_mode,
             }
 
             tmp_ptr = self.root / f".{POINTER_NAME}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -1393,6 +1514,8 @@ class WhatLibrary:
             result.last_verified = prep.last_verified
             result.mode = mode
             result.degraded_reason = degraded_reason
+            result.source_policy = what_source_policy.SOURCE_POLICY
+            result.source_mode = prep.source_mode
             result.done = result.total
 
             try:
@@ -1427,6 +1550,17 @@ class WhatLibrary:
                 )
             result.stage = result.stage or "cancel"
             self._touch_state(state, last_failure_at=None)
+            self._finish(result, reasons, started)
+            return result
+
+        except _Stop as stop:
+            result.status = STATUS_FAILED
+            result.stage = stop.stage or "publish"
+            result.error_code = stop.code
+            result.error = stop.detail
+            result.last_failure_at = self._now_iso()
+            result.last_verified = result.previous_last_verified
+            reasons.append({"code": stop.code, "detail": stop.detail, "stage": result.stage})
             self._finish(result, reasons, started)
             return result
 
@@ -1896,6 +2030,7 @@ class WhatLibrary:
                 expected_articles=generation.articles,
                 allow_v1_upgrade=True,
                 readable_versions=READABLE_SCHEMA_VERSIONS,
+                pointer=pointer,
             )
             base_cols = (
                 "content_id,title,summary,type,word_count,image_num,list_entry_id,"
@@ -2012,6 +2147,12 @@ class WhatLibrary:
             "seg_separator": "U+0001",
             "wiki_pages": len(wiki_pages or ()),
             "wiki_digest": wiki_digest,
+            "source_policy": what_source_policy.SOURCE_POLICY,
+            "source_mode": (
+                what_source_policy.SOURCE_MODE_DUAL
+                if wiki_pages
+                else what_source_policy.SOURCE_MODE_GAMEKEE_ONLY
+            ),
         }
         stats = what_db.build_from_articles(
             staging_path,
@@ -2067,6 +2208,12 @@ class WhatLibrary:
         try:
             report = what_wiki_collect.collect_snapshot(self.wiki_snapshot_dir, client=client)
         except what_wiki_collect.CollectFailed as exc:
+            if exc.reason == what_source_policy.ERR_SOURCE_POLICY_MISMATCH:
+                raise _Stop(
+                    what_source_policy.ERR_SOURCE_POLICY_MISMATCH,
+                    exc.message,
+                    stage="wiki",
+                ) from exc
             raise _Stop(
                 "wiki_collect_failed",
                 f"xtlrwiki 采集失败（{exc.reason}）：{exc.message}",
@@ -2142,47 +2289,19 @@ class WhatLibrary:
                 stage="wiki",
             ) from exc
 
-        if loaded.body_issues:
-            head = ", ".join(f"ns{i.ns}:{i.pageid}" for i in loaded.body_issues[:5])
-            raise _Stop(
-                "wiki_page_missing",
-                f"{len(loaded.body_issues)} 页正文缺失或与清单哈希不符（{head}），整批不发布",
-                stage="wiki",
-            )
+        issues = what_source_policy.validate_wiki_snapshot(loaded)
+        if issues:
+            primary = issues[0]
+            detail = primary.detail or primary.code
+            if len(issues) > 1:
+                detail = f"{detail}（另有 {len(issues) - 1} 项问题）"
+            raise _Stop(primary.code, detail, stage="wiki")
 
         facts = what_db.audit_wiki_snapshot(loaded)
-        if facts.unexpected_namespaces:
-            raise _Stop(
-                "wiki_unexpected_namespace",
-                f"xtlrwiki 快照含非三族命名空间 {facts.unexpected_namespaces}"
-                f"（只处理 {list(facts.expected_namespaces)}）",
-                stage="wiki",
-            )
-        if facts.missing_namespaces:
-            raise _Stop(
-                "wiki_namespace_missing",
-                f"xtlrwiki 快照缺命名空间 {facts.missing_namespaces}，缩水清单不发布",
-                stage="wiki",
-            )
-        if facts.page_count_mismatch:
-            raise _Stop(
-                "wiki_page_count_mismatch",
-                f"xtlrwiki 清单声明 {facts.declared_pages} 页，实际解析 {len(loaded.pages)} 页",
-                stage="wiki",
-            )
-        if facts.not_ok:
-            head = ", ".join(
-                f"ns{page.namespace}:{page.pageid}={page.status}" for page in facts.not_ok[:5]
-            )
-            raise _Stop(
-                "wiki_page_not_ok",
-                f"{len(facts.not_ok)}/{len(loaded.pages)} 页不是 ok（{head}），整批不发布",
-                stage="wiki",
-            )
-
         digest = _wiki_digest(loaded.pages)
         summary = {
             "pages": len(loaded.pages),
+            "source_policy": loaded.snapshot.source_policy,
             "namespaces": {str(ns): n for ns, n in sorted(facts.namespace_counts.items())},
             "generated_at": loaded.snapshot.generated_at,
             "removed": len(facts.removed),
@@ -2191,7 +2310,7 @@ class WhatLibrary:
         self._parts.emit(
             {"stage": "wiki", "done": 1, "total": 1, "label": f"{len(loaded.pages)} 页"}
         )
-        return loaded.pages, {"digest": digest, "summary": summary}
+        return loaded.pages, {"digest": digest, "source_policy": loaded.snapshot.source_policy, "summary": summary}
 
     def _wiki_digest_changed(self, digest: Optional[str]) -> bool:
         """这一代的 wiki 内容与当前已发布代相比有没有变（只报告，不决定建不建）。
@@ -2235,6 +2354,7 @@ class WhatLibrary:
         expected_articles: int,
         expected_chunks: int,
         expected_rag_chunks: Optional[int] = None,
+        source_mode: Optional[str] = None,
     ) -> None:
         conn = sqlite3.connect(str(path))
         conn.row_factory = sqlite3.Row
@@ -2269,6 +2389,25 @@ class WhatLibrary:
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if version != what_db.SCHEMA_VERSION:
                 raise _VerifyFailed(f"user_version {version} != {what_db.SCHEMA_VERSION}")
+
+            effective_mode = source_mode
+            if effective_mode is None:
+                mode_row = conn.execute("SELECT value FROM meta WHERE key='source_mode'").fetchone()
+                if mode_row is None:
+                    raise _VerifyFailed(
+                        f"{what_source_policy.ERR_SOURCE_POLICY_MISMATCH}: meta.source_mode 缺失"
+                    )
+                try:
+                    effective_mode = json.loads(mode_row[0])
+                except (TypeError, ValueError) as exc:
+                    raise _VerifyFailed(
+                        f"{what_source_policy.ERR_STAGING_INTEGRITY_FAILED}: meta.source_mode 非法 JSON: {exc}"
+                    ) from exc
+
+            try:
+                what_source_policy.validate_staging(conn, source_mode=str(effective_mode))
+            except what_source_policy.SourcePolicyError as exc:
+                raise _VerifyFailed(f"{exc.code}: {exc.detail}") from exc
 
             self._verify_fts_probe(conn)
         finally:
@@ -2367,6 +2506,8 @@ class WhatLibrary:
             embed_fingerprint=pointer.get("embed_fingerprint") if isinstance(pointer.get("embed_fingerprint"), dict) else {},
             source_verified=pointer.get("source_verified") if isinstance(pointer.get("source_verified"), dict) else {},
             schema_version=_as_int(pointer.get("schema_version")) or 1,
+            source_policy=_as_text(pointer.get("source_policy")),
+            source_mode=_as_text(pointer.get("source_mode")),
         )
 
     def _pointer_generation(self, pointer: Optional[Dict[str, Any]]) -> Optional[str]:

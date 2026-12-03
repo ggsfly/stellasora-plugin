@@ -17,9 +17,10 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import asyncio
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -31,6 +32,7 @@ PREPROCESS_VERSION = 1
 DEFAULT_EMBED_TASK = "embedding"
 DEFAULT_EMBED_EPOCH = "v1"
 DEFAULT_BATCH_SIZE = 32
+DEFAULT_MAX_CONCURRENT = 1
 _NORM_EPS = 1e-12
 _CACHE_FETCH_BATCH = 500
 _FAISS_CACHE_MAX = 2
@@ -103,6 +105,73 @@ class BuildVectorOutcome:
     reused: int = 0
     computed: int = 0
     failed: int = 0
+    failure_code: Optional[str] = None
+    reused_unique_hashes: int = 0
+    computed_unique_hashes: int = 0
+    indexed_chunks: int = 0
+
+
+_TIMEOUT_ERR_RE = re.compile(r"(?:\btime(?:d)?\s*out\b|\btimeout\b|超时)", re.I)
+_RATE_LIMIT_ERR_RE = re.compile(
+    r"(?:\bhttp\s*429\b|\bstatus(?:\s*code)?\s*[:=]?\s*429\b|\b429\b|rate[_\s-]?limit(?:ed)?|too\s+many\s+requests)",
+    re.I,
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]+")
+_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9._\-]{4,}")
+_KV_SECRET_RE = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization)"
+    r"(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|\S+)"
+)
+_URL_AUTH_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_MAX_REASON_LEN = 96
+
+
+class _CacheWriteError(Exception):
+    """内部：向量缓存写入或打开失败（与 FAISS 构建错误区分）。"""
+
+
+def _sanitize_reason(raw: str, *, sensitive_texts: Sequence[str] = ()) -> str:
+    """脱敏并截断底层错误串，绝不泄露凭据、用户问句或大段模型正文。"""
+    text = " ".join(str(raw or "").split())
+    if not text:
+        return ""
+    text = _BEARER_RE.sub("Bearer ***", text)
+    text = _SK_TOKEN_RE.sub("sk-***", text)
+    text = _KV_SECRET_RE.sub(r"\1\2***", text)
+    text = _URL_AUTH_RE.sub("://***@", text)
+    for snippet in sensitive_texts:
+        cleaned = " ".join(str(snippet or "").split())
+        if len(cleaned) >= 6 and cleaned in text:
+            text = text.replace(cleaned, "***")
+    if len(text) > _MAX_REASON_LEN:
+        text = text[:_MAX_REASON_LEN].rstrip() + "..."
+    return text
+
+
+def _classify_error_message(raw: str) -> str:
+    """按明确特征将 SDK 失败消息归类为超时 / 限流 / 未分类失败（不臆测）。"""
+    text = str(raw or "")
+    if _TIMEOUT_ERR_RE.search(text):
+        return "embed_timeout"
+    if _RATE_LIMIT_ERR_RE.search(text):
+        return "embed_rate_limited"
+    return "embed_failed"
+
+
+async def _run_to_thread_shielded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """执行 `to_thread` 并在外层被取消时等待该工作线程收尾后再传播 CancelledError。"""
+    fut = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        while not fut.done():
+            try:
+                await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                pass
+        if not fut.cancelled():
+            _ = fut.exception()
+        raise
 
 
 def normalize_l2(vec: Sequence[float]) -> Optional[np.ndarray]:
@@ -271,6 +340,65 @@ def _load_cached_vecs(
         conn.close()
 
 
+def validate_staging_faiss(
+    path: Path,
+    *,
+    expected_ids: Iterable[int],
+    expected_dim: int,
+) -> None:
+    """校验 staging FAISS 索引文件：非空、可读、维度匹配、具合法 id_map、无重复 ID 且 ID 集完全一致。"""
+    if isinstance(expected_dim, bool) or not isinstance(expected_dim, int) or expected_dim <= 0:
+        raise ValueError(f"expected_dim 必须为正整数，收到 {expected_dim!r}")
+    expected_set: Set[int] = {int(cid) for cid in expected_ids}
+
+    faiss_path = Path(path)
+    if not faiss_path.is_file():
+        raise ValueError(f"FAISS staging 索引不存在: {faiss_path}")
+    try:
+        file_size = faiss_path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"无法读取 FAISS 索引文件信息: {exc}") from exc
+    if file_size <= 0:
+        raise ValueError(f"FAISS staging 索引为空文件: {faiss_path.name}")
+
+    _np, faiss_mod, dep_reason = _probe_vector_deps()
+    if faiss_mod is None:
+        raise RuntimeError(f"FAISS 依赖不可用: {dep_reason}")
+
+    try:
+        index = faiss_mod.read_index(str(faiss_path))
+    except Exception as exc:
+        raise ValueError(f"FAISS 索引读取失败: {type(exc).__name__}: {exc}") from exc
+
+    actual_dim = int(index.d)
+    if actual_dim != expected_dim:
+        raise ValueError(f"FAISS 索引维度不匹配: expected={expected_dim}, actual={actual_dim}")
+
+    if not hasattr(index, "id_map"):
+        raise ValueError("FAISS 索引缺少 id_map（必须为 IndexIDMap/IndexIDMap2）")
+
+    try:
+        raw_ids = [int(v) for v in faiss_mod.vector_to_array(index.id_map).tolist()]
+    except Exception as exc:
+        raise ValueError(f"FAISS id_map 读取失败: {type(exc).__name__}: {exc}") from exc
+
+    ntotal = int(index.ntotal)
+    if len(raw_ids) != ntotal:
+        raise ValueError(f"FAISS id_map 长度({len(raw_ids)})与 ntotal({ntotal})不一致")
+
+    actual_set: Set[int] = set(raw_ids)
+    if len(actual_set) != len(raw_ids):
+        raise ValueError(f"FAISS 索引存在重复 ID（总数 {len(raw_ids)}，唯一 {len(actual_set)}）")
+
+    if actual_set != expected_set:
+        missing_ids = sorted(expected_set - actual_set)[:5]
+        extra_ids = sorted(actual_set - expected_set)[:5]
+        raise ValueError(
+            f"FAISS 索引 ID 集合与预期不一致: expected={len(expected_set)}, "
+            f"actual={len(actual_set)}, missing={missing_ids}, extra={extra_ids}"
+        )
+
+
 def _persist_and_build_faiss_sync(
     *,
     cache_path: Path,
@@ -278,11 +406,16 @@ def _persist_and_build_faiss_sync(
     vectors_by_cid: Dict[int, np.ndarray],
     dim: int,
     staging_dir: Path,
+    expected_ids: Optional[Set[int]] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> Path:
     import faiss  # type: ignore
     import numpy as np
 
-    _upsert_chunk_vecs(cache_path, to_cache)
+    try:
+        _upsert_chunk_vecs(cache_path, to_cache)
+    except (sqlite3.Error, OSError) as exc:
+        raise _CacheWriteError(f"{type(exc).__name__}: {exc}") from exc
 
     ordered_cids = sorted(vectors_by_cid.keys())
     mat = np.vstack([vectors_by_cid[cid] for cid in ordered_cids]).astype(np.float32, copy=False)
@@ -293,7 +426,21 @@ def _persist_and_build_faiss_sync(
 
     staging_dir.mkdir(parents=True, exist_ok=True)
     faiss_staging = staging_dir / f"build-{time.time_ns()}.faiss"
-    faiss.write_index(id_index, str(faiss_staging))
+    try:
+        faiss.write_index(id_index, str(faiss_staging))
+        validate_staging_faiss(
+            faiss_staging,
+            expected_ids=expected_ids if expected_ids is not None else ordered_cids,
+            expected_dim=dim,
+        )
+        if stop_event is not None and stop_event.is_set():
+            faiss_staging.unlink(missing_ok=True)
+    except Exception:
+        try:
+            faiss_staging.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return faiss_staging
 
 
@@ -328,7 +475,7 @@ def _parse_single_embed_response(resp: Any) -> Tuple[Optional[np.ndarray], str, 
     if not isinstance(resp, dict):
         return None, "", "embed 返回非对象"
     if resp.get("success") is False:
-        return None, "", str(resp.get("error") or "embed_failed")
+        return None, "", _sanitize_reason(str(resp.get("error") or "embed_failed")) or "embed_failed"
     raw_vec = resp.get("embedding")
     model = str(resp.get("model_name") or "").strip()
     if not isinstance(raw_vec, list) or not raw_vec:
@@ -339,26 +486,54 @@ def _parse_single_embed_response(resp: Any) -> Tuple[Optional[np.ndarray], str, 
     return normed, model, ""
 
 
-def _parse_batch_embed_response(resp: Any, expected_count: int) -> Tuple[List[Optional[np.ndarray]], List[str], str]:
-    """解析宿主 `ctx.llm.embed(texts=...)` 的批量返回。"""
+def _parse_batch_embed_response(
+    resp: Any, expected_count: int
+) -> Tuple[List[Optional[np.ndarray]], List[str], List[Tuple[bool, str]], str]:
+    """解析宿主 `ctx.llm.embed(texts=...)` 的批量返回（依赖 SDK 输入顺序契约）。"""
     if not isinstance(resp, dict):
-        return [], [], "embed 返回非对象"
+        return [], [], [], "embed 返回非对象"
     if resp.get("success") is False:
-        return [], [], str(resp.get("error") or "embed_failed")
+        return [], [], [], str(resp.get("error") or "embed_failed")
     items = resp.get("results")
     if not isinstance(items, list) or len(items) != expected_count:
-        return [], [], f"batch_size_mismatch({len(items) if isinstance(items, list) else -1}!={expected_count})"
+        return (
+            [],
+            [],
+            [],
+            f"batch_size_mismatch({len(items) if isinstance(items, list) else -1}!={expected_count})",
+        )
     vecs: List[Optional[np.ndarray]] = []
     models: List[str] = []
-    for item in items:
+    item_errors: List[Tuple[bool, str]] = []
+    for idx, item in enumerate(items):
         if not isinstance(item, dict):
             vecs.append(None)
             models.append("")
+            item_errors.append((False, "item_not_dict"))
             continue
-        vec, model, _err = _parse_single_embed_response({"success": True, **item})
+        if "index" in item and item["index"] is not None:
+            raw_idx = item["index"]
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx != idx:
+                vecs.append(None)
+                models.append("")
+                item_errors.append((False, f"order_mismatch({raw_idx}!={idx})"))
+                continue
+        if item.get("success") is False:
+            vecs.append(None)
+            models.append("")
+            item_errors.append((True, str(item.get("error") or "embed_failed")))
+            continue
+        vec, model, err = _parse_single_embed_response({"success": True, **item})
         vecs.append(vec)
         models.append(model)
-    return vecs, models, ""
+        item_errors.append((False, err))
+    return vecs, models, item_errors, ""
+
+
+def _validate_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} 必须为正整数，收到 {value!r}")
+    return value
 
 
 async def build_faiss_for_staging(
@@ -371,31 +546,76 @@ async def build_faiss_for_staging(
     embed_epoch: str = DEFAULT_EMBED_EPOCH,
     stop_event: Optional[threading.Event] = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
 ) -> BuildVectorOutcome:
     """阶段 B：为 staging 库中的 `rag_items` 计算/复用向量并构建 `IndexIDMap2(IndexFlatIP)`。"""
+    batch_size = _validate_positive_int("batch_size", batch_size)
+    max_concurrent = _validate_positive_int("max_concurrent", max_concurrent)
+
     if embed_fn is None:
-        return BuildVectorOutcome(mode="lexical_only", degraded_reason="embed_unavailable")
+        return BuildVectorOutcome(mode="lexical_only", degraded_reason="embed_unavailable", failure_code=None)
     if not rag_items:
-        return BuildVectorOutcome(mode="lexical_only", degraded_reason="empty_rag_chunks")
+        return BuildVectorOutcome(mode="lexical_only", degraded_reason="empty_rag_chunks", failure_code=None)
 
     _np, _faiss, dep_reason = _probe_vector_deps()
     if dep_reason is not None:
-        return BuildVectorOutcome(mode="lexical_only", degraded_reason=dep_reason)
+        return BuildVectorOutcome(mode="lexical_only", degraded_reason=dep_reason, failure_code=None)
 
-    # 1. 探测一次真实向量以确定运行时的 (model_name, dim) 指纹
+    # 1. 探测一次真实向量以确定运行时的 (model_name, dim) 指纹（探针保持单请求）
     if stop_event is not None and stop_event.is_set():
-        return BuildVectorOutcome(mode="lexical_only", degraded_reason="cancelled")
+        return BuildVectorOutcome(mode="lexical_only", degraded_reason="cancelled", failure_code="cancelled")
 
     probe_text = rag_items[0][2]
     try:
         probe_resp = await embed_fn(text=probe_text, task_name=task_name)
+    except asyncio.CancelledError:
+        if stop_event is not None and stop_event.is_set():
+            return BuildVectorOutcome(mode="lexical_only", degraded_reason="cancelled", failure_code="cancelled")
+        raise
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason=f"embed_probe_timeout:{type(exc).__name__}",
+            failure_code="embed_timeout",
+            failed=1,
+        )
     except Exception as exc:
-        return BuildVectorOutcome(mode="lexical_only", degraded_reason=f"embed_probe_error:{type(exc).__name__}")
+        code = _classify_error_message(str(exc))
+        safe = _sanitize_reason(str(exc), sensitive_texts=(probe_text,))
+        if code == "embed_timeout":
+            reason = f"embed_probe_timeout:{safe or type(exc).__name__}"
+        elif code == "embed_rate_limited":
+            reason = f"embed_probe_rate_limited:{safe or type(exc).__name__}"
+        else:
+            reason = f"embed_probe_error:{type(exc).__name__}" + (f":{safe}" if safe else "")
+        return BuildVectorOutcome(mode="lexical_only", degraded_reason=reason, failure_code=code, failed=1)
+
+    if stop_event is not None and stop_event.is_set():
+        return BuildVectorOutcome(mode="lexical_only", degraded_reason="cancelled", failure_code="cancelled")
+
+    if isinstance(probe_resp, dict) and probe_resp.get("success") is False:
+        raw_err = str(probe_resp.get("error") or "")
+        code = _classify_error_message(raw_err)
+        safe = _sanitize_reason(raw_err, sensitive_texts=(probe_text,))
+        reason = f"{code}:{safe}" if safe else code
+        return BuildVectorOutcome(mode="lexical_only", degraded_reason=reason, failure_code=code, failed=1)
 
     probe_vec, probe_model, probe_err = _parse_single_embed_response(probe_resp)
-    if probe_vec is None or not probe_model:
-        reason = probe_err or "missing_model_name"
-        return BuildVectorOutcome(mode="lexical_only", degraded_reason=f"embed_probe_invalid:{reason}")
+    if probe_vec is None:
+        safe = _sanitize_reason(probe_err, sensitive_texts=(probe_text,)) or "invalid_embedding"
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason=f"embed_probe_invalid:{safe}",
+            failure_code="embed_invalid",
+            failed=1,
+        )
+    if not probe_model:
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason="embed_probe_missing_model_name",
+            failure_code="embed_model_drift",
+            failed=1,
+        )
 
     fp = EmbedFingerprint(
         task_name=task_name,
@@ -407,40 +627,111 @@ async def build_faiss_for_staging(
 
     cache_path = Path(root) / "embed_cache.sqlite3"
     probe_hash = rag_items[0][1]
-    cached_vecs = await asyncio.to_thread(
-        _load_cached_vecs, cache_path, fp, [item[1] for item in rag_items]
-    )
+    try:
+        cached_vecs = await _run_to_thread_shielded(
+            _load_cached_vecs, cache_path, fp, [item[1] for item in rag_items]
+        )
+    except asyncio.CancelledError:
+        if stop_event is not None and stop_event.is_set():
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason="cancelled",
+                failure_code="cancelled",
+                fingerprint=fp,
+            )
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        safe = _sanitize_reason(str(exc))
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason=f"embed_cache_write_failed:{type(exc).__name__}" + (f":{safe}" if safe else ""),
+            failure_code="embed_cache_write_failed",
+            fingerprint=fp,
+        )
 
     vectors_by_cid: Dict[int, np.ndarray] = {}
     missing: List[Tuple[int, str, str]] = []
     reused_count = 0
+    reused_hashes: Set[str] = set()
     for cid, chash, text in rag_items:
         hit = cached_vecs.get(chash)
         if hit is not None:
             vectors_by_cid[cid] = hit
             reused_count += 1
+            reused_hashes.add(chash)
         else:
             missing.append((cid, chash, text))
+    reused_unique_hashes = len(reused_hashes)
 
-    # 3. 批量请求缺失 chunk 的向量；若发现模型路由 drift 或异常，立即整批停算并降级 lexical_only
     computed_count = 0
-    failed_count = 0
-    to_cache: List[Tuple[str, str, str, int, str, int, bytes, str]] = []
+    computed_unique_hashes = 0
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    # 探针向量就是首个 chunk 的真实向量，直接复用，不再重算也不用来回删 missing
+    # 2. 探针向量若未命中缓存，单事务实时持久化到 embed_cache.sqlite3 后再纳入候选
+    probe_cids: List[int] = []
     remaining_missing: List[Tuple[int, str, str]] = []
     for cid, chash, text in missing:
         if chash == probe_hash:
-            vectors_by_cid[cid] = probe_vec
-            computed_count += 1
-            to_cache.append(
-                (chash, fp.task_name, fp.model_name, fp.dim, fp.embed_epoch, fp.preprocess_version, probe_vec.tobytes(), now_iso)
-            )
+            probe_cids.append(cid)
         else:
             remaining_missing.append((cid, chash, text))
 
-    # 去重同 hash 只调用一次 embed
+    if probe_cids:
+        if stop_event is not None and stop_event.is_set():
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason="cancelled",
+                failure_code="cancelled",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+        probe_row = (
+            probe_hash,
+            fp.task_name,
+            fp.model_name,
+            fp.dim,
+            fp.embed_epoch,
+            fp.preprocess_version,
+            probe_vec.tobytes(),
+            now_iso,
+        )
+        try:
+            await _run_to_thread_shielded(_upsert_chunk_vecs, cache_path, [probe_row])
+        except asyncio.CancelledError:
+            if stop_event is not None and stop_event.is_set():
+                return BuildVectorOutcome(
+                    mode="lexical_only",
+                    degraded_reason="cancelled",
+                    failure_code="cancelled",
+                    fingerprint=fp,
+                    reused=reused_count,
+                    computed=computed_count,
+                    reused_unique_hashes=reused_unique_hashes,
+                    computed_unique_hashes=computed_unique_hashes,
+                )
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            safe = _sanitize_reason(str(exc))
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=f"embed_cache_write_failed:{type(exc).__name__}" + (f":{safe}" if safe else ""),
+                failure_code="embed_cache_write_failed",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=len(probe_cids),
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+        for cid in probe_cids:
+            vectors_by_cid[cid] = probe_vec
+            computed_count += 1
+        computed_unique_hashes += 1
+
+    # 3. 串行批处理未命中 chunk（同 hash 去重）：每批先全批校验，再单事务落缓存
     by_hash_missing: Dict[str, List[int]] = {}
     hash_to_text: Dict[str, str] = {}
     for cid, chash, text in remaining_missing:
@@ -448,72 +739,367 @@ async def build_faiss_for_staging(
         hash_to_text.setdefault(chash, text)
 
     unique_hashes = list(by_hash_missing.keys())
-    for start in range(0, len(unique_hashes), max(1, batch_size)):
+    for start in range(0, len(unique_hashes), batch_size):
         if stop_event is not None and stop_event.is_set():
-            return BuildVectorOutcome(mode="lexical_only", degraded_reason="cancelled")
-        batch_hashes = unique_hashes[start:start + max(1, batch_size)]
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason="cancelled",
+                failure_code="cancelled",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+        batch_hashes = unique_hashes[start:start + batch_size]
         batch_texts = [hash_to_text[h] for h in batch_hashes]
+        batch_chunk_count = sum(len(by_hash_missing[h]) for h in batch_hashes)
+        eff_concurrent = min(max_concurrent, len(batch_texts))
+
         try:
-            resp = await embed_fn(texts=batch_texts, task_name=task_name)
-        except Exception as exc:
-            return BuildVectorOutcome(
-                mode="lexical_only",
-                degraded_reason=f"embed_batch_error:{type(exc).__name__}",
-                reused=reused_count,
-                computed=computed_count,
+            resp = await embed_fn(
+                texts=batch_texts,
+                task_name=task_name,
+                max_concurrent=eff_concurrent,
             )
-        vecs, models, berr = _parse_batch_embed_response(resp, len(batch_texts))
-        if berr:
-            return BuildVectorOutcome(
-                mode="lexical_only",
-                degraded_reason=f"embed_batch_invalid:{berr}",
-                reused=reused_count,
-                computed=computed_count,
-            )
-        for h, vec, mname in zip(batch_hashes, vecs, models, strict=True):
-            # 同维异模型防线：batch 每项必须显式携带模型身份且与探针模型一致，缺省或漂移均整批退回 lexical_only
-            if not mname or mname != fp.model_name:
-                reason = (
-                    f"model_drift:{fp.model_name}->{mname}"
-                    if mname
-                    else f"batch_missing_model_name:{fp.model_name}"
-                )
+        except asyncio.CancelledError:
+            if stop_event is not None and stop_event.is_set():
                 return BuildVectorOutcome(
                     mode="lexical_only",
-                    degraded_reason=reason,
+                    degraded_reason="cancelled",
+                    failure_code="cancelled",
+                    fingerprint=fp,
                     reused=reused_count,
                     computed=computed_count,
+                    reused_unique_hashes=reused_unique_hashes,
+                    computed_unique_hashes=computed_unique_hashes,
+                )
+            raise
+        except TypeError as exc:
+            safe = _sanitize_reason(str(exc), sensitive_texts=batch_texts)
+            reason = "embed_sdk_contract_mismatch:TypeError" + (f":{safe}" if safe else "")
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=reason,
+                failure_code="embed_failed",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=batch_chunk_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=f"embed_batch_timeout:{type(exc).__name__}",
+                failure_code="embed_timeout",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=batch_chunk_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+        except Exception as exc:
+            code = _classify_error_message(str(exc))
+            safe = _sanitize_reason(str(exc), sensitive_texts=batch_texts)
+            if code == "embed_timeout":
+                reason = f"embed_batch_timeout:{safe or type(exc).__name__}"
+            elif code == "embed_rate_limited":
+                reason = f"embed_batch_rate_limited:{safe or type(exc).__name__}"
+            else:
+                reason = f"embed_batch_error:{type(exc).__name__}" + (f":{safe}" if safe else "")
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=reason,
+                failure_code=code,
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=batch_chunk_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+
+        if stop_event is not None and stop_event.is_set():
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason="cancelled",
+                failure_code="cancelled",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raw_err = str(resp.get("error") or "")
+            code = _classify_error_message(raw_err)
+            safe = _sanitize_reason(raw_err, sensitive_texts=batch_texts)
+            reason = f"{code}:{safe}" if safe else code
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=reason,
+                failure_code=code,
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=batch_chunk_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+
+        vecs, models, item_errors, berr = _parse_batch_embed_response(resp, len(batch_texts))
+        if berr:
+            safe = _sanitize_reason(berr, sensitive_texts=batch_texts)
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=f"embed_batch_invalid:{safe}",
+                failure_code="embed_invalid",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=batch_chunk_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+
+        # 全批严格校验：先检查所有项；任何一项不合格则整批拒收、绝不写入缓存
+        invalid_chunk_count = 0
+        first_invalid_reason = ""
+        validated_batch: List[Tuple[str, np.ndarray]] = []
+        for h, vec, mname, (is_env_err, ierr) in zip(batch_hashes, vecs, models, item_errors, strict=True):
+            if is_env_err:
+                code = _classify_error_message(ierr)
+                safe = _sanitize_reason(ierr, sensitive_texts=batch_texts)
+                return BuildVectorOutcome(
+                    mode="lexical_only",
+                    degraded_reason=f"{code}:{safe}" if safe else code,
+                    failure_code=code,
+                    fingerprint=fp,
+                    reused=reused_count,
+                    computed=computed_count,
+                    failed=batch_chunk_count,
+                    reused_unique_hashes=reused_unique_hashes,
+                    computed_unique_hashes=computed_unique_hashes,
+                )
+            if ierr == "item_not_dict" or ierr.startswith("order_mismatch"):
+                return BuildVectorOutcome(
+                    mode="lexical_only",
+                    degraded_reason=f"embed_batch_invalid:{ierr}",
+                    failure_code="embed_invalid",
+                    fingerprint=fp,
+                    reused=reused_count,
+                    computed=computed_count,
+                    failed=batch_chunk_count,
+                    reused_unique_hashes=reused_unique_hashes,
+                    computed_unique_hashes=computed_unique_hashes,
+                )
+            if mname and mname != fp.model_name:
+                return BuildVectorOutcome(
+                    mode="lexical_only",
+                    degraded_reason=f"model_drift:{fp.model_name}->{mname}",
+                    failure_code="embed_model_drift",
+                    fingerprint=fp,
+                    reused=reused_count,
+                    computed=computed_count,
+                    failed=batch_chunk_count,
+                    reused_unique_hashes=reused_unique_hashes,
+                    computed_unique_hashes=computed_unique_hashes,
                 )
             if vec is None or vec.size != fp.dim:
-                failed_count += len(by_hash_missing[h])
+                invalid_chunk_count += len(by_hash_missing[h])
+                if not first_invalid_reason:
+                    first_invalid_reason = ierr or ("dim_mismatch" if vec is not None else "invalid_embedding")
                 continue
+            # 同维异模型防线：batch 每项必须显式携带模型身份且与探针模型一致
+            if not mname:
+                return BuildVectorOutcome(
+                    mode="lexical_only",
+                    degraded_reason=f"batch_missing_model_name:{fp.model_name}",
+                    failure_code="embed_model_drift",
+                    fingerprint=fp,
+                    reused=reused_count,
+                    computed=computed_count,
+                    failed=batch_chunk_count,
+                    reused_unique_hashes=reused_unique_hashes,
+                    computed_unique_hashes=computed_unique_hashes,
+                )
+            validated_batch.append((h, vec))
+
+        if invalid_chunk_count > 0:
+            detail_suffix = f":{first_invalid_reason}" if first_invalid_reason else ""
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=f"incomplete_vectors:failed={invalid_chunk_count}{detail_suffix}",
+                failure_code="embed_invalid",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=invalid_chunk_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+
+        if stop_event is not None and stop_event.is_set():
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason="cancelled",
+                failure_code="cancelled",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+
+        # 整批全部合法通过：一次 SQLite 事务实时持久化本批，再纳入本代候选
+        batch_cache_rows = [
+            (
+                h,
+                fp.task_name,
+                fp.model_name,
+                fp.dim,
+                fp.embed_epoch,
+                fp.preprocess_version,
+                vec.tobytes(),
+                now_iso,
+            )
+            for h, vec in validated_batch
+        ]
+        try:
+            await _run_to_thread_shielded(_upsert_chunk_vecs, cache_path, batch_cache_rows)
+        except asyncio.CancelledError:
+            if stop_event is not None and stop_event.is_set():
+                return BuildVectorOutcome(
+                    mode="lexical_only",
+                    degraded_reason="cancelled",
+                    failure_code="cancelled",
+                    fingerprint=fp,
+                    reused=reused_count,
+                    computed=computed_count,
+                    reused_unique_hashes=reused_unique_hashes,
+                    computed_unique_hashes=computed_unique_hashes,
+                )
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            safe = _sanitize_reason(str(exc))
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason=f"embed_cache_write_failed:{type(exc).__name__}" + (f":{safe}" if safe else ""),
+                failure_code="embed_cache_write_failed",
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                failed=batch_chunk_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+
+        for h, vec in validated_batch:
             for cid in by_hash_missing[h]:
                 vectors_by_cid[cid] = vec
                 computed_count += 1
-            to_cache.append(
-                (h, fp.task_name, fp.model_name, fp.dim, fp.embed_epoch, fp.preprocess_version, vec.tobytes(), now_iso)
-            )
+            computed_unique_hashes += 1
 
-    # 只有全部 chunk 均为合法非零向量（无单条失败）时才持久化并发布 FAISS
-    if not vectors_by_cid or failed_count > 0:
-        await asyncio.to_thread(_upsert_chunk_vecs, cache_path, to_cache)
+    if stop_event is not None and stop_event.is_set():
         return BuildVectorOutcome(
             mode="lexical_only",
-            degraded_reason=f"incomplete_vectors:failed={failed_count}",
+            degraded_reason="cancelled",
+            failure_code="cancelled",
             fingerprint=fp,
             reused=reused_count,
             computed=computed_count,
-            failed=failed_count,
+            reused_unique_hashes=reused_unique_hashes,
+            computed_unique_hashes=computed_unique_hashes,
         )
 
-    faiss_staging = await asyncio.to_thread(
-        _persist_and_build_faiss_sync,
-        cache_path=cache_path,
-        to_cache=to_cache,
-        vectors_by_cid=vectors_by_cid,
-        dim=fp.dim,
-        staging_dir=staging_dir,
-    )
+    expected_ids = {int(item[0]) for item in rag_items}
+    if not vectors_by_cid or set(vectors_by_cid.keys()) != expected_ids:
+        missing_chunks = len(expected_ids - set(vectors_by_cid.keys()))
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason=f"incomplete_vectors:failed={missing_chunks}",
+            failure_code="embed_invalid",
+            fingerprint=fp,
+            reused=reused_count,
+            computed=computed_count,
+            failed=missing_chunks,
+            reused_unique_hashes=reused_unique_hashes,
+            computed_unique_hashes=computed_unique_hashes,
+        )
+
+    try:
+        faiss_staging = await _run_to_thread_shielded(
+            _persist_and_build_faiss_sync,
+            cache_path=cache_path,
+            to_cache=(),
+            vectors_by_cid=vectors_by_cid,
+            dim=fp.dim,
+            staging_dir=staging_dir,
+            expected_ids=expected_ids,
+            stop_event=stop_event,
+        )
+    except asyncio.CancelledError:
+        if stop_event is not None and stop_event.is_set():
+            return BuildVectorOutcome(
+                mode="lexical_only",
+                degraded_reason="cancelled",
+                failure_code="cancelled",
+                faiss_staging_path=None,
+                fingerprint=fp,
+                reused=reused_count,
+                computed=computed_count,
+                reused_unique_hashes=reused_unique_hashes,
+                computed_unique_hashes=computed_unique_hashes,
+            )
+        raise
+    except _CacheWriteError as exc:
+        safe = _sanitize_reason(str(exc))
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason=f"embed_cache_write_failed:{safe}" if safe else "embed_cache_write_failed",
+            failure_code="embed_cache_write_failed",
+            fingerprint=fp,
+            reused=reused_count,
+            computed=computed_count,
+            failed=0,
+            reused_unique_hashes=reused_unique_hashes,
+            computed_unique_hashes=computed_unique_hashes,
+        )
+    except Exception as exc:
+        safe = _sanitize_reason(str(exc))
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason=f"faiss_invalid:{type(exc).__name__}" + (f":{safe}" if safe else ""),
+            failure_code="faiss_invalid",
+            faiss_staging_path=None,
+            fingerprint=fp,
+            reused=reused_count,
+            computed=computed_count,
+            failed=0,
+            reused_unique_hashes=reused_unique_hashes,
+            computed_unique_hashes=computed_unique_hashes,
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        try:
+            faiss_staging.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return BuildVectorOutcome(
+            mode="lexical_only",
+            degraded_reason="cancelled",
+            failure_code="cancelled",
+            faiss_staging_path=None,
+            fingerprint=fp,
+            reused=reused_count,
+            computed=computed_count,
+            reused_unique_hashes=reused_unique_hashes,
+            computed_unique_hashes=computed_unique_hashes,
+        )
 
     return BuildVectorOutcome(
         mode="hybrid",
@@ -523,6 +1109,10 @@ async def build_faiss_for_staging(
         reused=reused_count,
         computed=computed_count,
         failed=0,
+        failure_code=None,
+        reused_unique_hashes=reused_unique_hashes,
+        computed_unique_hashes=computed_unique_hashes,
+        indexed_chunks=len(vectors_by_cid),
     )
 
 
@@ -559,7 +1149,8 @@ async def search_faiss_for_query(
     except Exception as exc:
         return [], "lexical_only", f"query_embed_error:{type(exc).__name__}"
     if qvec is None:
-        return [], "lexical_only", f"query_embed_invalid:{qerr}"
+        safe_qerr = _sanitize_reason(qerr, sensitive_texts=(query,))
+        return [], "lexical_only", f"query_embed_invalid:{safe_qerr}"
     # 同维异模型硬守卫：查询模型名或维度与建库指纹任一不等，立即拒绝向量召回
     if qmodel != fp.model_name:
         return [], "lexical_only", f"query_model_mismatch:{fp.model_name}!={qmodel or '?'}"

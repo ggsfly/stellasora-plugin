@@ -12,13 +12,13 @@
   },
   "wiki_sources": {
     "traveler_ns": 3000,
-    "sigil_ns": 3002,
     "item_ns": 3004,
+    "source_policy": "gk-sigil_xw-3000-3004/v1",
     "site": "https://www.xtlrwiki.cc",
-    "note": "xtlrwiki 三族详情页；采集与解析由 what_wiki_collect.py / what_parse.py 负责，本文件只记合库侧的稳定身份与人工核验锚定"
+    "note": "xtlrwiki 现役两族详情页（仅 ns3000 旅人与 ns3004 道具；秘纹全盘仅用 GameKee，已停用 ns3002）；采集与解析由 what_wiki_collect.py / what_parse.py 负责，本文件只记合库侧的稳定身份与人工核验锚定"
   },
   "wiki_entity_links": [],
-  "wiki_entity_links_note": "2026-12-03 对账：xtlrwiki 42 旅人 + 102 秘纹，与 GameKee 同类型名册按 NFKC 归一后逐条唯一命中（42/42、102/102，0 多处命中、0 未命中），全部自动绑定，无需人工锚定，故本表为空。键格式为 '<ns>:<pageid>'（pageid，不是 oldid）；kind 必须与被锚定实体的类型一致。仅当**将来**出现归一后无法唯一命中的页面时才在此补条目，并在 note 写明核验依据。",
+  "wiki_entity_links_note": "现役两族对账：xtlrwiki 42 旅人（ns3000）+ 189 道具（ns3004）；秘纹全盘仅用 GameKee，不纳入 wiki 秘纹（已移除 ns3002）。42 位旅人与 GameKee 同类型名册按 NFKC 归一后逐条唯一命中（42/42，0 多处命中、0 未命中），道具由 wiki 道具详情与礼物游戏 ID 关联入库，无需人工锚定，故本表为空。键格式为 '<ns>:<pageid>'（pageid，不是 oldid）；kind 必须与被锚定实体的类型一致。仅当**将来**现役两族出现归一后无法唯一命中的页面时才在此补条目，并在 note 写明核验依据。",
   "entity_merges": [
     {
       "canonical_content_id": 728992,
@@ -98,6 +98,23 @@
       "title": "秘纹养成材料类型表",
       "triggers": ["秘纹材料", "秘纹养成材料", "秘纹突破材料", "秘纹升阶材料", "专武材料"],
       "content_id": 726203
+    },
+    {
+      "topic_id": "heart_key",
+      "title": "心钥机制与各角色心钥文本",
+      "triggers": ["心钥", "心钥文本", "重复抽卡", "角色心钥", "心钥怎么获得", "心钥有什么用"],
+      "content_id": 726575,
+      "mechanism_note": "心钥是抽卡抽到重复旅人时获得的道具，用于解锁该旅人的天赋（与外游「命座」「星魂」类比）；心钥文本是该道具的剧情/风味描述；送礼不会获得心钥。",
+      "mechanism_evidence": "product_confirmed"
+    },
+    {
+      "topic_id": "heart_link",
+      "title": "心链系统与 HeartLibrary 对话档案",
+      "triggers": ["心链", "桃信", "心链系统", "心链送礼", "心链邀约"],
+      "archive_content_id": 702541,
+      "archive_triggers": ["心链对话", "心链记录", "对话导出", "HeartLibrary", "聊天记录", "心链档案", "对话整理"],
+      "mechanism_note": "心链是游戏内的「桃信」式角色对话互动、送礼与邀约系统；HeartLibrary（702541）是第三方心链对话整理与导出档案，仅用于查阅或导出过往对话记录，不能替代游戏内的送礼、邀约或好感互动操作。",
+      "mechanism_evidence": "product_confirmed"
     }
   ],
   "external_tools": [
@@ -116,8 +133,8 @@
     {
       "content_id": 702541,
       "name": "HeartLibrary",
-      "purpose": "全角色心链对话整理与导出（看心链，非心钥）",
-      "keywords": ["心链", "心链对话", "HeartLibrary"]
+      "purpose": "全角色心链对话整理与导出（仅作第三方对话档案查阅与导出，不能替代游戏内送礼/邀约操作；看心链，非心钥）",
+      "keywords": ["心链", "心链对话", "心链记录", "对话导出", "HeartLibrary"]
     },
     {
       "content_id": 698913,
@@ -127,22 +144,192 @@
     }
   ],
   "concept_glossary": [
-    {"alias": "大招", "canonical": "绝招", "relation": "exact", "note": "玩家常称大招/Q/R对应游戏内「绝招」"},
-    {"alias": "Q", "canonical": "绝招", "relation": "exact", "note": "玩家常称大招/Q/R对应游戏内「绝招」"},
-    {"alias": "R", "canonical": "绝招", "relation": "exact", "note": "玩家常称大招/Q/R对应游戏内「绝招」"},
-    {"alias": "E", "canonical": "主控技/援护技", "relation": "exact", "note": "战技/E对应游戏内「主控技」或「援护技」"},
-    {"alias": "战技", "canonical": "主控技/援护技", "relation": "exact", "note": "战技/E对应游戏内「主控技」或「援护技」"},
-    {"alias": "命座", "canonical": "天赋", "relation": "exact", "note": "玩家称N命/命座/星魂对应官方「第N天赋」"},
-    {"alias": "星魂", "canonical": "天赋", "relation": "exact", "note": "玩家称N命/命座/星魂对应官方「第N天赋」"},
-    {"alias": "专武", "canonical": "卡池配套秘纹", "relation": "exact", "note": "星塔旅人无「专武」字段，玩家所称专武即712509卡池与角色配套UP的秘纹"},
-    {"alias": "体力", "canonical": "干劲", "relation": "exact", "note": "体力/理智对应游戏内「干劲」"},
-    {"alias": "理智", "canonical": "干劲", "relation": "exact", "note": "体力/理智对应游戏内「干劲」"},
-    {"alias": "前台角色", "canonical": "主控", "relation": "exact", "note": "前台对应「主控」站位"},
-    {"alias": "前台", "canonical": "主控", "relation": "exact", "note": "前台对应「主控」站位"},
-    {"alias": "后台角色", "canonical": "援护", "relation": "exact", "note": "后台对应「援护」站位"},
-    {"alias": "后台", "canonical": "援护", "relation": "exact", "note": "后台对应「援护」站位"},
-    {"alias": "原石", "canonical": "星之砂", "relation": "exact", "note": "抽卡货币「星之砂」的常见外游类比"},
-    {"alias": "圣遗物", "canonical": "纹章", "relation": "analogy_only", "note": "圣遗物仅可类比游戏内「纹章」（不可连作「秘纹」；当前百科暂缺纹章图鉴）"}
+    {
+      "alias": "大招",
+      "canonical": "绝招",
+      "relation": "exact",
+      "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "zh_longest",
+      "note": "玩家常称大招/Q/R对应游戏内「绝招」"
+    },
+    {
+      "alias": "Q",
+      "canonical": "绝招",
+      "relation": "exact",
+      "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "ascii_word",
+      "note": "玩家常称大招/Q/R对应游戏内「绝招」"
+    },
+    {
+      "alias": "R",
+      "canonical": "绝招",
+      "relation": "exact",
+      "targets": [{"kind": "field", "value": "traveler.ability.ultimate"}],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "ascii_word",
+      "note": "玩家常称大招/Q/R对应游戏内「绝招」"
+    },
+    {
+      "alias": "E",
+      "canonical": "主控技/援护技",
+      "relation": "exact",
+      "targets": [
+        {"kind": "field", "value": "traveler.ability.main"},
+        {"kind": "field", "value": "traveler.ability.support"}
+      ],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "ascii_word",
+      "note": "战技/E对应游戏内「主控技」或「援护技」"
+    },
+    {
+      "alias": "战技",
+      "canonical": "主控技/援护技",
+      "relation": "exact",
+      "targets": [
+        {"kind": "field", "value": "traveler.ability.main"},
+        {"kind": "field", "value": "traveler.ability.support"}
+      ],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "zh_longest",
+      "note": "战技/E对应游戏内「主控技」或「援护技」"
+    },
+    {
+      "alias": "平A",
+      "canonical": "普攻",
+      "relation": "exact",
+      "targets": [{"kind": "field", "value": "traveler.ability.normal"}],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "zh_longest",
+      "note": "玩家常称平A/平a对应游戏内「普攻」"
+    },
+    {
+      "alias": "平a",
+      "canonical": "普攻",
+      "relation": "exact",
+      "targets": [{"kind": "field", "value": "traveler.ability.normal"}],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "zh_longest",
+      "note": "玩家常称平A/平a对应游戏内「普攻」"
+    },
+    {
+      "alias": "命座",
+      "canonical": "天赋",
+      "relation": "exact",
+      "targets": [{"kind": "field", "value": "skill.talent"}],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "zh_longest",
+      "note": "玩家称N命/命座/星魂对应官方「第N天赋」"
+    },
+    {
+      "alias": "星魂",
+      "canonical": "天赋",
+      "relation": "exact",
+      "targets": [{"kind": "field", "value": "skill.talent"}],
+      "kinds": ["traveler"],
+      "context": "ability",
+      "boundary": "zh_longest",
+      "note": "玩家称N命/命座/星魂对应官方「第N天赋」"
+    },
+    {
+      "alias": "专武",
+      "canonical": "卡池配套秘纹",
+      "relation": "exact",
+      "targets": [],
+      "kinds": ["traveler", "sigil"],
+      "context": "game",
+      "boundary": "zh_longest",
+      "note": "星塔旅人无「专武」字段，玩家所称专武即712509卡池与角色配套UP的秘纹"
+    },
+    {
+      "alias": "体力",
+      "canonical": "干劲",
+      "relation": "exact",
+      "targets": [{"kind": "entity", "value": "干劲"}],
+      "kinds": ["item"],
+      "context": "game",
+      "boundary": "zh_longest",
+      "note": "体力/理智对应游戏内「干劲」（需保护「体力之音」等音符跨度不被误扩写）"
+    },
+    {
+      "alias": "理智",
+      "canonical": "干劲",
+      "relation": "exact",
+      "targets": [{"kind": "entity", "value": "干劲"}],
+      "kinds": ["item"],
+      "context": "game",
+      "boundary": "zh_longest",
+      "note": "体力/理智对应游戏内「干劲」"
+    },
+    {
+      "alias": "原石",
+      "canonical": "星之砂",
+      "relation": "exact",
+      "targets": [{"kind": "entity", "value": "星之砂"}],
+      "kinds": ["item"],
+      "context": "game",
+      "boundary": "zh_longest",
+      "note": "抽卡货币「星之砂」的常见外游类比"
+    },
+    {
+      "alias": "前台角色",
+      "canonical": "主控",
+      "relation": "exact",
+      "targets": [],
+      "kinds": ["traveler"],
+      "context": "position",
+      "boundary": "zh_longest",
+      "note": "前台对应「主控」站位"
+    },
+    {
+      "alias": "前台",
+      "canonical": "主控",
+      "relation": "exact",
+      "targets": [],
+      "kinds": ["traveler"],
+      "context": "position",
+      "boundary": "zh_longest",
+      "note": "前台对应「主控」站位"
+    },
+    {
+      "alias": "后台角色",
+      "canonical": "援护",
+      "relation": "exact",
+      "targets": [],
+      "kinds": ["traveler"],
+      "context": "position",
+      "boundary": "zh_longest",
+      "note": "后台对应「援护」站位"
+    },
+    {
+      "alias": "后台",
+      "canonical": "援护",
+      "relation": "exact",
+      "targets": [],
+      "kinds": ["traveler"],
+      "context": "position",
+      "boundary": "zh_longest",
+      "note": "后台对应「援护」站位"
+    },
+    {
+      "alias": "圣遗物",
+      "canonical": "纹章",
+      "relation": "analogy_only",
+      "targets": [],
+      "kinds": [],
+      "context": "game",
+      "boundary": "zh_longest",
+      "note": "圣遗物仅可类比游戏内「纹章」（不可连作「秘纹」；当前百科暂缺纹章图鉴）"
+    }
   ],
   "leaderboard_commands": {
     "联合讨伐": "/st_bb",

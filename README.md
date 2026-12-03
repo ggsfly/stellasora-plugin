@@ -52,7 +52,10 @@
 发一下国服和日服的联合讨伐榜  → 一次请求同时发送国服与日服两份联合讨伐榜
 联合讨伐全球总榜前十是什么    → 发送联合讨伐跨服全球总榜（Top500）
 优叶90级攻击                  → 查询优叶 Lv.90 基础面板（需开启 WHAT 并建库）
-艾蕾主控技倍率                → 查询指定能力默认 Lv.10 倍率与描述
+优叶Q/R、E和平A10级倍率       → 查询优叶绝招、主控技/援护技双槽与普攻 Lv.10 倍率
+《浮光掠影》三音30级协奏几档  → 按结构化音符门槛判定 Lv.2《碧海回音》与《白沙映日》
+薇洛的专武主位、协奏和辅位    → 经卡池表二跳至《浮光掠影》并分轴列出 Lv.1 / Lv.0 默认效果
+乙叶的心钥和心链有什么区别    → 区分重复抽卡心钥（726575）与桃信式心链 / HeartLibrary（702541）
 乙叶喜欢什么礼物              → 直接列出适合乙叶的具体礼物名称（不答礼物类别）
 送乙叶奢豪风枪加多少默契？    → 按道具说明报出具体默契点数（如「奢豪风枪能增加 2000 点默契」）
 ```
@@ -192,34 +195,45 @@ official = "地"
 ### 启用步骤
 
 1. 在 WebUI 插件设置中将 `[what] enabled` 设为 `true` 并保存（实时热启用，无需重启）。
-2. 由操作员在 QQ 中发送 `/st_update`，在同一轮同步完成 **xtlrwiki 快照采集** 与 **GameKee 资料抓取** 并建库。
+2. 由操作员在 QQ 中发送 `/st_update`，在同一轮同步完成 **xtlrwiki 快照采集（仅旅人 `ns3000` + 道具 `ns3004` 两族）** 与 **GameKee 资料抓取（含秘纹独占数据）** 并建库。
 3. 建库完成后即可自然语言提问。后续仅在执行 `/st_update` 时更新，更新失败会自动保留上一版可用库。
 
-> **升级兼容说明**：从 `1.6.0`（schema v2）升级到 `1.6.1` 后，资料库结构会升级至 v3，建议执行一次 `/st_update` 全量重建以解锁 xtlrwiki 技能倍率、逐级面板与礼物喜好数据；重建前 **v2 旧库** 仍可只读兼容查询旧字段，而 **v1 更早的旧库** 必须先重建后才能查询。
+> **双源范围、向量发布与升级兼容说明**：
+> - **双源分工（策略 `gk-sigil_xw-3000-3004/v1`）**：秘纹资料、主/协/辅三轴效果、音符门槛与面板**仅由 GameKee 提供**；`xtlrwiki` 生产快照仅采集与入库 **旅人（`ns3000`）+ 道具（`ns3004`）** 两族（历史 `ns3002` 不再进入生产采集、合库或检索卡片，也不会自动删除用户既有历史目录）。
+> - **向量发布阻断与分批缓存语义**：`embedding_enabled = true` 且依赖/能力已启用时，Stage B 按批校验响应顺序、模型名、维度与非零模长后以事务写入 `embed_cache.sqlite3`（`max_concurrent` 与 `batch_size` 独立），发布前由同步工作线程执行 `validate_staging_faiss` 校验索引 `id_map` 与维度；若探针、批请求、模型指纹或 FAISS 校验失败，本代将停在向量阶段并阻断发布（保留旧代继续服务，取消时亦须等同步线程收尾再释放写租约）。仅当显式设置 `embedding_enabled = false` 或明确缺少 `numpy`/`faiss-cpu`/宿主 `llm.embed` 时，才以合法的 `lexical_only` 模式运行（可在 `/st_status` 查看 `mode`、`degraded_reason` 与 `source_policy`）。
+> - **v2 / v3 兼容与无策略旧 dev 库拒绝**：从 `1.6.0`（正式 `schema v2`）升级后，重建前 **v2 正式库** 仍可只读兼容查询旧字段；**v1 更早的旧库** 与 **无 `source_policy` 或含三族策略的旧 dev `v3` 库** 均会被 `source_policy_mismatch` 拒绝，不会被静默打开或自动删除。
 
 ### 回复模式与查询边界
 
 - **`replyer`（默认）**：Planner 获取短版预览并在回复中转交一次性证据引用；当引用有效且宿主钩子接收到该引用时，插件会把完整证据与出处交给宿主回复器组织并发送（若 Planner 未转交、引用失效或未触发钩子，则不会自动补发）。
 - **`direct`**：将检索到的客观证据与来源直接合并转发到会话，不经过大语言模型二次改写。
 - **消息边界与外部调用**：WHAT 在任何情况下都不会发送图片、附带队伍码或回显问句原文与调试信息（提示：若开启 `embedding_enabled`，向量检索仍会调用宿主配置的 `llm.embed` 模型）。
-- **不查实时排名与养成耗材**：询问「多少分进榜」会引导使用榜单功能；具体养成材料数量不入库，泛问材料只引导查看 GameKee 总表。
-- **约会事件**：询问「XX 角色/旅人的约会事件选什么」不会触发工具检索，直接回复「约会选项已经可以直接看到选什么」。
-- **礼物喜好**：问喜欢什么礼物时直接给出具体礼物名称（不答类别）；问送指定礼物加多少默契时按道具说明报出点数（例如「奢豪风枪能增加 2000 点默契」）。
+- **不查实时排名与养成耗材**：询问「多少分进榜」会引导使用榜单功能；具体养成材料数量不入库，泛问材料只引导查看 GameKee 总表，而具名道具（如「后台旧帽」「罐装干劲汽水」）会直查 `item.desc` / `item.literary`，不被泛材料表截胡。
+- **心钥 vs 心链（机制规则为产品确认 `product_confirmed`）**：
+  - **心钥**：抽卡抽到重复旅人时获得的道具，用于解锁该旅人天赋（与外游「命座」「星魂」类比），送礼不会获得心钥，未标注单次重复获得把数或解锁消耗数量；心钥文本与道具风味同文时通用池去重并保留 `xtlrwiki` 与 GameKee `726575` 双出处。
+  - **心链与约会边界**：心链是游戏内「桃信」式角色对话互动、送礼与邀约系统；`HeartLibrary`（`702541`）仅用于第三方对话档案查阅与导出，不能替代游戏内送礼、邀约或好感互动操作。含糊询问「约会/邀约剧情去哪看、属于心链还是限时活动」时会澄清范围并说明过期/限时邀约剧情正文不收录；具名秘纹《甜蜜邀约》（`713178`）不会被「邀约/约会」误截；仅问「XX 角色/旅人的约会事件选什么」不触发工具检索，直接回复「约会选项已经可以直接看到选什么」。
+- **潜能与天赋边界**：潜能与天赋（星魂/命座）为两套独立系统。按序号询问潜能时会标明「按图鉴收录顺序，不承诺游戏内 UI 顺序」，无可靠顺序时拒绝猜测；指定 `N 星魂 / N 命` 仅返回对应第 `N` 天赋，不泄露其余天赋。
+- **黑话术语、面板与专武二跳**：
+  - 精确映射：`大招 / Q / R → 绝招`、`E / 战技 → 主控技 / 援护技`（分槽作答、不合并倍率）、`平A → 普攻`、`命座 / 星魂 → 天赋`、`原石 → 星之砂`、`体力 / 理智 → 干劲`（保护 `体力之音` 等音符跨度不被误替换）、`前台 / 后台 → 主控 / 援护`（保护 `后台旧帽` 等具名道具跨度）；ASCII 按键仅按独立词界匹配，不误伤拉丁人名/编号。
+  - 类比隔离：`圣遗物 → 纹章` 仅作概念类比，不映射为秘纹结构字段。
+  - 面板与专武：秘纹面板支持 `攻击` 与 `普攻伤害 / 技能伤害 / 绝招伤害` 独立查询；问「专武 / 卡池配套秘纹」先查 `712509`《角色卡池一览》，再按 `sigil_cid` 严格二跳至 GameKee 秘纹词条（裸名「薇洛」在专武/面板意图转向 `薇洛(盛夏)` `713800`，立绘/剧情保持 NPC `715279`）；裸称「尘沙」并列原版与 `尘沙(源初)`，显式形态/「艾琳娜」只答该形态，默认「魔王」指向 `魔王(女)`（`715262`）。
+- **礼物喜好**：按游戏道具 ID 关联，支持偏好列表、反向适用角色与默契点数多意图共存；问喜欢什么礼物时直接给出具体礼物名称（不答类别）；未标注偏好时仅说明「未标注」，不说「不能送」；点数仅来自道具说明原文，不据此猜测偏好倍率。
 
 ### 未指定等级时的默认查询档位
 
-当问题中未指定等级时按以下默认档位作答；指定了具体等级则按指定档位查询（若图鉴未收录该档位则如实告知）：
+当问题中未指定等级时按以下默认档位作答；指定了具体等级则按指定档位查询（若图鉴未收录该档位则如实告知，绝不换邻档插值）：
 
 | 查询内容 | 默认档位 | 备注 |
 |---|---|---|
-| 旅人面板 / 秘纹面板 | `Lv.90` | — |
-| 旅人能力（普攻 / 主技 / 援护 / 绝招） | `Lv.10` | 11–13 级需纹章且 wiki 无原文，答复未收录 |
+| 旅人面板 / 秘纹面板 | `Lv.90` | 秘纹含攻击/生命及 `普攻/技能/绝招伤害` |
+| 旅人能力（普攻 / 主技 / 援护 / 绝招） | `Lv.10` | 11–13 级需纹章且 wiki 无原文，答复未收录；战技/`E` 分主控/援护两槽 |
 | 核心潜能（有分级） | `Lv.10` | 若条目最高仅到 9 级则取 `Lv.9` 并标注 |
 | 核心潜能（无分级） | 固定描述 | 不标等级 |
-| 稀有 / 普通潜能 | `Lv.6` | — |
-| 秘纹主位效果 / 协奏 | `Lv.1` | 协奏附带完整音符门槛；提问「满叠」取最高档 |
-| 秘纹辅位 | 无等级 | 返回初始音符与各音符效果 |
-| 天赋 / 道具 / 礼物 | 无等级 | — |
+| 稀有 / 普通潜能 | `Lv.6` | 按图鉴顺序定位时显式注明非 UI 承诺 |
+| 秘纹主位效果 | `Lv.1` | 仅取 GameKee；提问「满叠」取最高档 `Lv.6` |
+| 秘纹协奏效果 | `Lv.1` 概览 | 附完整音符门槛；未报齐音符时不判定为「已激活」，提问「满叠」取 `Lv.5` |
+| 秘纹辅位效果 | `Lv.0` | 支持指定 `0–8` 级或「满叠」，返回音符枚数与单枚效果 |
+| 天赋 / 道具 / 礼物 | 无等级 | 指定 `N 星魂 / N 命` 仅返回第 `N` 天赋 |
 
 ---
 
@@ -231,8 +245,8 @@ official = "地"
 **Q：同一轮对话里为什么通常不会既发攻略图又查文字资料？**
 > 插件工具描述中已引导模型在同一轮内择一调用（询问一图流或队伍码时优先使用 `stellasora_how`），且 `stellasora_what` 本身绝不会发送图片或队伍编成码。
 
-**Q：缺少向量库依赖或开启 `bili` 源时缺少 WebP 支持会怎样？**
-> 本插件遵循「失败即暴露」原则：缺少 `numpy`/`faiss-cpu` 或未配置 embed 模型时，WHAT 会明确降级为纯词面检索并告知原因；`bili` 源若遇依赖缺失或动态未收录，会直接向用户给出对应提示，不会静默发原图或偷偷替换为 GameKee 来源。
+**Q：缺少向量库依赖或启用嵌入时调用失败，或者开启 `bili` 源时缺少 WebP 支持会怎样？**
+> 本插件遵循「失败即暴露」原则：缺少 `numpy`/`faiss-cpu`、宿主未挂载 `llm.embed` 或配置 `embedding_enabled = false` 时，WHAT 会以合法的 `lexical_only` 模式运行并在 `/st_status` 写明原因；若 `embedding_enabled = true` 且依赖就绪但实际向量生成/校验失败，建库期会停在向量阶段阻断发布（保留旧代），查询期则显式回退纯词面检索。`bili` 源若遇依赖缺失或动态未收录，会直接向用户给出对应提示，不会静默发原图或偷偷替换为 GameKee 来源。
 
 ---
 
@@ -252,7 +266,7 @@ official = "地"
 | `<MaiBot>/temp/plugins/ggsfly.stellasora-plugin/cache/gamekee_images/` | GameKee 攻略图缓存（7 天 / 128MiB 自动回收） |
 | `<MaiBot>/temp/plugins/ggsfly.stellasora-plugin/cache/bili_guides/` | 猫猫球攻略图 WebP 缓存（无 TTL，随临时目录清理） |
 
-### 常用维护脚本
+### 常用维护脚本与手动回退
 
 以下命令请在插件根目录（`plugins/ggsfly_stellasora-plugin`）下执行：
 
@@ -260,18 +274,38 @@ official = "地"
 # 离线重建 WHAT 双源资料库（全局选项须写在 build 之前，--build-dir 需指向新目录）
 python -B tools/what_offline.py --snapshot "<GameKee快照>" --wiki-snapshot "<xtlrwiki快照>" --build-dir "<新目录>" build
 
+# 1.6.1 只读判题重放（mode=ro 打开库，支持 --round 1 与 --round 2，校验状态/主体/数字/出处/禁项，失败返回非零码）
+python -B tools/what_replay_161.py --db "<资料库.sqlite3>" --cases "<题库.json>" --round 1
+python -B tools/what_replay_161.py --db "<资料库.sqlite3>" --cases "<题库.json>" --round 2
+
 # B 站猫猫球清单核验（仅输出可粘贴候选报告，不修改 assets/bili_guides/manifest.json）
 python tools/bili_update.py --ids "opus_id1,opus_id2"
 python tools/bili_update.py --dry-run
 ```
+
+> **操作员安全重建步骤（含旧库/三族实验快照迁移）**：
+> 1. 停止 MaiBot 宿主进程，防止写入并发；
+> 2. 在宿主运行日志中确认分配给本插件的数据目录（通常为 `<MaiBot>/data/plugins/ggsfly.stellasora-plugin/`）；
+> 3. 手工将 `what/` 目录完整备份并移出至未占用的备份路径（如 `what.bak.<日期>/`；切勿依赖脚本删库，也不破坏同目录下的 `gamekee/` 与 `leaderboard/`）；
+> 4. 升级至 `1.6.1` 插件代码后重启宿主，核对 `[what] enabled = true` 及宿主 `permission` 操作员权限；
+> 5. 由操作员执行 `/st_update`，通过日志、`what/current.json`（确认指向新 `kb-*.sqlite3` 且 `source_policy` 为 `gk-sigil_xw-3000-3004/v1`）及 `/st_status` 验证建库成功；
+> 6. 在 QQ 中做交互验收（例如发送 1 条秘纹协奏问句 + 1 条礼物喜好/默契问句确认双源检索与出处正常）。
+>
+> **操作员手动回退步骤**：若升级或同步失败，请保留脱敏报错阶段与指针记录（勿覆写备份），停止 MaiBot 宿主进程后，将与原库版本匹配的 `1.6.0` 插件代码与对应的 `what/` 备份目录一并恢复再重启宿主，并用 `/st_status` 确认版本与库代一致（严禁将 `1.6.0` 代码或指针直接指向不匹配的 `1.6.1` / dev 库）。
 
 ### 运行测试
 
 以下命令同样在插件根目录（`plugins/ggsfly_stellasora-plugin`）下执行（Windows 下可用宿主虚拟环境 Python，如 `F:/MaiBot/.venv/Scripts/python.exe`）：
 
 ```bash
-# 运行全部单测与集成测试（test_all.py + test_what.py）
-python -X utf8 -B -m pytest -p no:cacheprovider tests -v
+# 运行全部单测、集成测试与 1.6.1 第一轮 / 第二轮专题验收
+python -X utf8 -B -m pytest -p no:cacheprovider -q
+
+# 运行 WP10 端到端合成验收与共享回归
+python -X utf8 -B -m pytest -p no:cacheprovider -v tests/test_wp_161_e2e.py tests/test_what.py tests/test_all.py
+
+# 运行 1.6.1 全部专题测试（第一轮 WP1–WP6 + 第二轮 WP7–WP10）
+python -X utf8 -B -m pytest -p no:cacheprovider -v tests/test_wp_sigil_parse.py tests/test_wp_wiki_policy.py tests/test_wp_sigil_query.py tests/test_wp_source_publish.py tests/test_wp_vector_publish.py tests/test_wp_embed_batches.py tests/test_wp_replay_161.py tests/test_wp_conn_assets.py tests/test_wp_conn_query.py tests/test_wp_conn_route.py tests/test_wp_161_e2e.py
 
 # 按节快速回归（可用节：A B G I J K R S E T U V W）
 python -X utf8 -B tests/test_all.py G S E U V W
@@ -280,7 +314,9 @@ python -X utf8 -B tests/test_all.py G S E U V W
 python -X utf8 -B tests/test_what.py
 ```
 
-> 依赖本地离线研究快照（`.zcode/what-research/20261125-full/` 与 `.zcode/what-research/20261125-offline-eval/gold.json`）的全量真实语料回归用例，在干净仓库中缺少该快照时会自动跳过（`SKIP`），其余测试均正常执行。
+> - 第一轮专题测试：`test_wp_sigil_parse.py`（GameKee 秘纹分档 C1）、`test_wp_wiki_policy.py`（两族策略 C3）、`test_wp_sigil_query.py`（统一秘纹查档 C2）、`test_wp_source_publish.py`（切源与 staging 闸门）、`test_wp_vector_publish.py` / `test_wp_embed_batches.py`（向量发布安全与分批限并发 C4）、`test_wp_replay_161.py`（只读判题脚本回归）。
+> - 第二轮专题与收官测试：`test_wp_conn_assets.py`（心钥/心链主题配置与 `concept_glossary` C5）、`test_wp_conn_query.py`（结构字段、潜能排序与多形态礼物 C6）、`test_wp_conn_route.py`（统一预检 `prepare_query`、专题与专武二跳）、`test_wp_161_e2e.py`（C1–C6 全链路与 Q01–Q27 端到端合成验收）。
+> - 依赖本地离线研究快照（`.zcode/what-research/20261125-full/` 与 `.zcode/what-research/20261125-offline-eval/gold.json`）的全量真实语料回归用例，在干净仓库中缺少该快照时会自动跳过（`SKIP`），其余测试均正常执行。
 
 ---
 
