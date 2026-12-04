@@ -90,6 +90,11 @@ class BiliGuideError(Exception):
     """猫猫球攻略源失败（清单损坏 / 详情请求失败 / 结构漂移 / 压缩失败 / 缓存重建失败）。"""
 
 
+class BiliNoImages(BiliGuideError):
+    """详情正常响应，但动态没有可用的图片段落。"""
+
+
+
 def _opus_lock(opus_id: str) -> threading.Lock:
     with _OPUS_LOCKS_GUARD:
         lock = _OPUS_LOCKS.get(opus_id)
@@ -227,17 +232,25 @@ def match_guides(
     for guide in candidates:
         role = str(guide["role"])
         base = role.split("·", 1)[0]
-        matched = (
-            role in q_norm
-            or _normalize_role(base) in _normalize_role(q_norm)
-            or (
-                core
-                and (
-                    _normalize_role(base).startswith(_normalize_role(core))
-                    or _normalize_role(core).startswith(_normalize_role(base))
+        if len(base) == 1:
+            # 单字旅人只按完整查询词识别，避免「枫叶攻略」命中「枫」。
+            matched = re.fullmatch(
+                rf"(?:请|麻烦)?(?:发一下|发个|发下|求|查一下)?\s*{re.escape(base)}\s*"
+                r"(?:的)?(?:攻略|一图流|怎么玩|怎么配队|配队|玩法|指南)?(?:看看)?[?？。！!]?",
+                q_norm,
+            ) is not None
+        else:
+            matched = (
+                role in q_norm
+                or _normalize_role(base) in _normalize_role(q_norm)
+                or (
+                    core
+                    and (
+                        _normalize_role(base).startswith(_normalize_role(core))
+                        or _normalize_role(core).startswith(_normalize_role(base))
+                    )
                 )
             )
-        )
         if not matched:
             continue
         # 点名了分篇/形态：只收自身带 `·` 分篇标记且分篇名被点名的条目。
@@ -308,7 +321,9 @@ def _match_element(q: str) -> List[str]:
 # ===== opus 详情 =====
 
 
-def parse_opus_detail(payload: Any, opus_id: str) -> Dict[str, Any]:
+def parse_opus_detail(
+    payload: Any, opus_id: str, *, expected_author_uid: Optional[str] = None,
+) -> Dict[str, Any]:
     """opus/detail 响应 → {title, image_urls}（结构不符抛 BiliGuideError）。
 
     只认 para_type==2 的图片段落；文本段落忽略（攻略信息在图里）。
@@ -330,24 +345,42 @@ def parse_opus_detail(payload: Any, opus_id: str) -> Dict[str, Any]:
 
     title = ""
     urls: List[str] = []
+    author_ids: List[str] = []
     for module in modules:
         if not isinstance(module, dict):
             continue
         mtype = module.get("module_type")
         if mtype == "MODULE_TYPE_TITLE":
-            title = str((module.get("module_title") or {}).get("text") or "").strip()
+            title_data = module.get("module_title")
+            if not isinstance(title_data, dict) or not isinstance(title_data.get("text"), str):
+                raise BiliGuideError(f"动态详情标题结构异常: opus={opus_id}")
+            title = title_data["text"].strip()
+        elif mtype == "MODULE_TYPE_AUTHOR":
+            author = module.get("module_author")
+            if isinstance(author, dict):
+                author_ids.append(str(author.get("mid")))
         elif mtype == "MODULE_TYPE_CONTENT":
-            paragraphs = (module.get("module_content") or {}).get("paragraphs") or []
+            content = module.get("module_content")
+            paragraphs = content.get("paragraphs") if isinstance(content, dict) else None
+            if not isinstance(paragraphs, list):
+                raise BiliGuideError(f"动态详情段落结构异常: opus={opus_id}")
             for para in paragraphs:
                 if not isinstance(para, dict) or para.get("para_type") != 2:
                     continue
-                pics = ((para.get("pic") or {}).get("pics")) or []
-                for pic in pics:
-                    url = str((pic or {}).get("url") or "").strip()
-                    if url:
-                        urls.append(url)
+                pic_data = para.get("pic")
+                pics = pic_data.get("pics") if isinstance(pic_data, dict) else None
+                if not isinstance(pics, list) or any(
+                    not isinstance(pic, dict) or not isinstance(pic.get("url"), str) or not pic["url"].strip()
+                    for pic in pics
+                ):
+                    raise BiliGuideError(f"动态详情图片结构异常: opus={opus_id}")
+                urls.extend(pic["url"].strip() for pic in pics)
+    if expected_author_uid is not None and (
+        item.get("id_str") != opus_id or author_ids != [expected_author_uid]
+    ):
+        raise BiliGuideError(f"动态详情 ID 或作者不符: opus={opus_id}, authors={author_ids!r}")
     if not urls:
-        raise BiliGuideError(f"opus 详情无图片段落: opus={opus_id} title={title!r}")
+        raise BiliNoImages(f"opus 详情无图片段落: opus={opus_id} title={title!r}")
     return {"title": title, "image_urls": urls}
 
 
@@ -355,6 +388,8 @@ def fetch_opus_detail(
     opus_id: str,
     proxy_url: Optional[str] = None,
     timeout: int = 20,
+    *,
+    expected_author_uid: Optional[str] = None,
 ) -> Dict[str, Any]:
     """请求 opus 详情（同步；调用方负责 to_thread）。"""
     url = f"{_OPUS_DETAIL_API}?id={opus_id}"
@@ -373,7 +408,7 @@ def fetch_opus_detail(
         payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise BiliGuideError(f"opus 详情不是合法 JSON: opus={opus_id}: {exc}") from exc
-    return parse_opus_detail(payload, opus_id)
+    return parse_opus_detail(payload, opus_id, expected_author_uid=expected_author_uid)
 
 
 # ===== 图片下载与 webp 压缩 =====

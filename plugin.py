@@ -70,9 +70,9 @@ from access import check_permission  # noqa: E402
 from bili_guides import (  # noqa: E402
     BiliGuideError,
     fetch_guide_images as bili_fetch_guide_images,
-    load_manifest as bili_load_manifest,
     match_guides as bili_match_guides,
 )
+from bili_sync import load_discovered_manifest, sync_discoveries  # noqa: E402
 from gamekee import (  # noqa: E402
     GameKeeError,
     build_index as gamekee_build_index,
@@ -401,6 +401,10 @@ class StellaSoraPlugin(MaiBotPlugin):
         self._gamekee_batch: Optional[asyncio.Future] = None  # single-flight 在飞批次（并发入口共享）
         self._gamekee_executor_task: Optional[asyncio.Task] = None  # 批次执行体（独立于入口，取消入口不中断它）
         self._gamekee_probe_task: Optional[asyncio.Task[None]] = None  # 后台到期探查任务
+        self._bili_schedule_task: Optional[asyncio.Task[None]] = None
+        self._bili_sync_future: Optional[asyncio.Future[int]] = None
+        self._bili_stop = threading.Event()
+        self._bili_next_check = 0.0
         self._gamekee_probe_waiter: Optional[asyncio.Future] = None  # 启动延迟可被手动更新取消
         self._gamekee_waiter_phase: str = ""  # waiter 阶段标记（boot=可接管 / normal=保持排程）
         self._gamekee_commit_lock = threading.Lock()  # 提交与卸载互斥（晚写守卫，P2）
@@ -456,9 +460,11 @@ class StellaSoraPlugin(MaiBotPlugin):
         可随时重建）。全部磁盘初始化收拢在 `_init_storage_sync` 里经 to_thread 执行。
         """
         self._data_dir = Path(self.ctx.paths.data_dir)
+        self._bili_stop.clear()
         what_ready = await asyncio.to_thread(self._init_storage_sync, self._data_dir)
         self._last_how_source = self.config.how.source
         self._ensure_probe_task_if_enabled()
+        self._configure_bili_schedule()
         await self._sync_what_component()
         self._log_what_library_state(what_ready)
         self.ctx.logger.info("星塔旅人插件已加载，数据目录: %s", self._data_dir)
@@ -543,6 +549,50 @@ class StellaSoraPlugin(MaiBotPlugin):
             return  # 已有在飞任务，不重复创建
         self._gamekee_probe_task = asyncio.create_task(self._schedule_gamekee_probe())
 
+    _BILI_SCAN_INTERVAL = 24 * 3600
+
+    def _bili_enabled(self) -> bool:
+        return self.config.how.source in ("bili", "all")
+
+    def _configure_bili_schedule(self) -> None:
+        task = self._bili_schedule_task
+        if not self._bili_enabled():
+            if task is not None and not task.done():
+                task.cancel()
+            self._bili_schedule_task = None
+        elif task is None or task.done():
+            if not self._bili_next_check:
+                self._bili_next_check = time.monotonic() + self._GAMEKEE_BOOT_DELAY
+            self._bili_schedule_task = asyncio.create_task(self._schedule_bili_scan())
+
+    async def _schedule_bili_scan(self) -> None:
+        while self._bili_enabled():
+            await asyncio.sleep(max(0.0, self._bili_next_check - time.monotonic()))
+            if not self._bili_enabled() or time.monotonic() < self._bili_next_check:
+                continue  # 手动扫描已推进到期时间
+            try:
+                await self._run_bili_scan()
+            except BiliGuideError as exc:
+                self.ctx.logger.warning("猫猫球定时扫描失败: %s", exc)
+
+    def _bili_data_dir(self) -> Path:
+        return Path(self.ctx.paths.data_dir) / "bili_guides"
+
+    def _bili_scan_finished(self, future: asyncio.Future[int]) -> None:
+        self._bili_next_check = time.monotonic() + self._BILI_SCAN_INTERVAL
+        if not future.cancelled() and future.exception() is None and future.result():
+            self.ctx.logger.info("猫猫球攻略新增 %d 条", future.result())
+
+    async def _run_bili_scan(self) -> int:
+        future = self._bili_sync_future
+        if future is None or future.done():
+            # Runner 卸载会直接取消各入口 Task；保留 executor Future 才能确实等到工作线程。
+            future = self._bili_sync_future = asyncio.get_running_loop().run_in_executor(
+                None, sync_discoveries, Path(__file__).resolve().parent, self._bili_data_dir(), self._bili_stop.is_set,
+            )
+            future.add_done_callback(self._bili_scan_finished)
+        return await asyncio.shield(future)
+
     async def on_unload(self) -> None:
         """插件卸载：取消全部后台任务并清空运行时缓存引用（文件留给磁盘回收）。
 
@@ -550,6 +600,12 @@ class StellaSoraPlugin(MaiBotPlugin):
         任务（1.5.0 已不自 reload）同样取消并等待，防止卸载后旧任务继续刷榜或
         重新排程。
         """
+        self._bili_stop.set()
+        bili_schedule = self._bili_schedule_task
+        if bili_schedule is not None:
+            bili_schedule.cancel()
+            await asyncio.gather(bili_schedule, return_exceptions=True)
+            self._bili_schedule_task = None
         # 代际自增需与提交线程互斥（晚写守卫）；锁可能被慢盘写持有一段，
         # 用 to_thread 获取避免阻塞事件循环（AGENTS.md 事件循环规范）
         await asyncio.to_thread(self._bump_generation_locked)
@@ -567,6 +623,10 @@ class StellaSoraPlugin(MaiBotPlugin):
             self._update_task.cancel()
             await asyncio.gather(self._update_task, return_exceptions=True)
         self._update_task = None
+        # 定时和手动入口取消后，仍等同一个扫描线程收尾，避免卸载后晚写清单。
+        if self._bili_sync_future is not None:
+            await asyncio.gather(self._bili_sync_future, return_exceptions=True)
+            self._bili_sync_future = None
         # 资料同步先置取消信号再取消外层协程，再等待底层线程/收尾句柄收敛（防卸载后晚写）。
         # 这里必须用 asyncio.wait（只等不取消）：wait_for 超时会把内层 pipeline_task 一并
         # cancel 掉，被判 CancelledError 的流水线会在工作线程仍写盘时提前释放写租约。
@@ -655,6 +715,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             return
         self._last_how_source = source
         self.ctx.logger.info("攻略来源已切换为 %s（原 %s）", source, previous_source)
+        self._configure_bili_schedule()
         if source == "bili":
             # 切入猫猫球单源：停调度不再排新的探查；在飞批次继续跑完（见方法注释）
             task = self._gamekee_probe_task
@@ -1475,12 +1536,8 @@ class StellaSoraPlugin(MaiBotPlugin):
         return GuideResult(nodes=nodes, image_count=sent_total, code_pages=code_pages)
 
     def _bili_manifest(self) -> Dict[str, Any]:
-        """加载内置猫猫球清单（每次调用现读，清单随包发放不会运行时变化）。
-
-        加载失败直接抛 BiliGuideError，由 how 分支转用户可见提示——清单损坏
-        属于分发包问题，静默降级成"未收录"会掩盖故障。
-        """
-        return bili_load_manifest(Path(__file__).resolve().parent)
+        """现读内置清单与已持久化的增量条目，不联网扫描。"""
+        return load_discovered_manifest(Path(__file__).resolve().parent, self._bili_data_dir())
 
     def _bili_cache_root(self) -> Path:
         """猫猫球缓存根目录（runtime_dir/cache/bili_guides，永久缓存）。"""
@@ -2587,7 +2644,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             gate.set()
 
     async def _run_routes_update(self, stream_id: str, gate: asyncio.Event) -> None:
-        """原有三路实体（1.5.0 语义不变）：探查 → 两榜 → 三路独立报告。
+        """手动探查 GameKee、刷新双榜，并按来源同步猫猫球。
 
         不再 reload 插件：字典（唯一进程单例）已删，榜单/索引数据落盘即时生效
         （裁决 e）。三路结果独立报告（K 节断言：一榜失败不吞另一榜与探查）。
@@ -2621,11 +2678,21 @@ class StellaSoraPlugin(MaiBotPlugin):
         bb_text = self._format_board_update_result("联合讨伐", bb)
         fe_text = self._format_board_update_result("终焉绝响", fe)
 
+        bili_line = ""
+        if self._bili_enabled():
+            try:
+                added = await self._run_bili_scan()
+                if added:
+                    bili_line = f"\n· 猫猫球：新增 {added} 条攻略"
+            except BiliGuideError as exc:
+                self.ctx.logger.warning("猫猫球手动扫描失败: %s", exc)
+                bili_line = "\n· 猫猫球：扫描失败，未更新清单"
+
         await self._send_update_msg(
             "星塔旅人数据更新完成：\n"
             f"· 攻略源：{probe_summary}\n"
             f"· {bb_text}\n"
-            f"· {fe_text}",
+            f"· {fe_text}{bili_line}",
             stream_id,
         )
 
@@ -3288,7 +3355,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             gk_idx_str += f"，上次失败于 {gk_fail_str}"
 
         try:
-            bili_total = len(bili_load_manifest(plugin_dir).get("guides") or [])
+            bili_total = len(self._bili_manifest()["guides"])
         except BiliGuideError as exc:
             bili_total_str = f"清单读取失败({exc})"
         else:

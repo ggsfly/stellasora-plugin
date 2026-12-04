@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import argparse
 import json
 import sys
@@ -86,10 +86,12 @@ def _fetch_feed_page(
         raise BiliGuideError(
             f"动态列表业务码非 0: code={payload.get('code')!r} message={payload.get('message')!r}"
         )
-    data = payload.get("data") or {}
-    items = data.get("items")
-    if not isinstance(items, list):
-        raise BiliGuideError("动态列表缺 data.items")
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise BiliGuideError("动态列表缺合法的 data.items")
+    if not isinstance(data.get("has_more"), bool):
+        raise BiliGuideError("动态列表缺合法的翻页状态")
+    items = data["items"]
     return {
         "items": items,
         "offset": str(data.get("offset") or ""),
@@ -235,6 +237,44 @@ def scan(
             "scanned_at": int(time.time()),
         }
     return candidates, new_state, boundary_ok
+
+
+def scan_new_ids(
+    known_ids: Set[str], anchor: str, max_pages: int, check_active: Callable[[], None],
+) -> Tuple[List[str], str]:
+    """验证新到旧的区间；首页首条允许是乱序的置顶动态。"""
+    newer: Set[str] = set()
+    bound = int(anchor) if anchor else 0
+    newest = bound
+    offset = ""
+    offsets = set()
+    previous: Optional[int] = None
+    for page in range(1, max_pages + 1):
+        check_active()
+        feed = _fetch_feed_page(page, offset)
+        reached = False
+        for position, item in enumerate(feed["items"]):
+            candidate = _item_to_candidate(item)
+            if candidate is None or not candidate["opus_id"].isascii() or len(candidate["opus_id"]) > 20:
+                raise BiliGuideError("动态列表有无效编号，未推进锚点")
+            opus_id = candidate["opus_id"]
+            order = int(opus_id)
+            newest = max(newest, order)
+            if page != 1 or position != 0:
+                if previous is not None and order > previous:
+                    raise BiliGuideError("动态列表顺序异常，未推进锚点")
+                previous = order
+                # 按新到旧完整跨过编号，只需分界，不要求原动态永远可见。
+                reached = order <= bound
+            if order > bound and opus_id not in known_ids:
+                newer.add(opus_id)
+        if reached or not feed["has_more"]:
+            return sorted(newer, key=int, reverse=True), str(newest) if newest else ""
+        offset = feed["offset"]
+        if not feed["items"] or not offset or offset in offsets:
+            break
+        offsets.add(offset)
+    raise BiliGuideError("未确认猫猫球增量扫描边界，未推进锚点")
 
 
 def verify_ids(ids: List[str], manifest: Dict[str, Any], proxy_url: Optional[str] = None) -> int:

@@ -1616,9 +1616,17 @@ async def run_manual_update() -> None:
     check("K26 bili 模式 on_load 不创建 P2 后台任务",
           p2._gamekee_probe_task is None, f"task={p2._gamekee_probe_task}")
 
-    # K27 bili 模式下 /st_update 仍显式探查（不扫 B 站、不清 B 站缓存），结束后无 P2 任务
+    # K27 手动触发既探查 GameKee，也同步猫猫球；不恢复 GameKee 定时任务。
     plug.gamekee_build_index = fake_index2
     plug.refresh_board_for_update = fake_refresh
+    orig_bili_scan = plug.sync_discoveries
+    bili_scan_paths = []
+
+    def fake_bili_scan(plugin_dir, data_dir, should_stop):
+        bili_scan_paths.append(data_dir)
+        return 1
+
+    plug.sync_discoveries = fake_bili_scan
     try:
         n_sent = len(ctx2.send.sent)
         ok27, _msg27, _code27 = await p2.handle_update(
@@ -1628,9 +1636,12 @@ async def run_manual_update() -> None:
         check("K27 bili 模式 /st_update 仍探查 GameKee 并报告",
               ok27 is True and len(msgs27) == 1 and "攻略源：" in msgs27[0],
               msgs27[0][:80] if msgs27 else "no msg")
-        check("K27b bili 模式 /st_update 结束后不重建 P2 任务（无悄悄恢复后台流量）",
+        check("K27b bili 模式 /st_update 结束后不重建 GameKee P2 任务",
               p2._gamekee_probe_task is None, f"task={p2._gamekee_probe_task}")
+        check("K27c 手动更新仅扫描猫猫球一次并报告新增",
+              bili_scan_paths == [p2._bili_data_dir()] and "猫猫球：新增 1 条攻略" in msgs27[0])
     finally:
+        plug.sync_discoveries = orig_bili_scan
         plug.gamekee_build_index = orig_build
         plug.refresh_board_for_update = orig_refresh
 
@@ -6960,6 +6971,135 @@ async def test_st_status_displays_source_policy_and_modes(tmp_path: Path, monkey
     msg_v2 = ctx3.send.sent[-1][1]
     assert "schema=2，截至" in msg_v2
     assert "策略=" not in msg_v2
+
+
+def test_bili_increment_pending_and_anchor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bili_sync
+    import bili_update
+
+    anchor = "1270198910947688484"
+    maple = "1277925965167591424"
+    unrelated = "1277460231803109377"
+    old_pin = "1214070302656430088"
+    wiki = object()
+    roster = {}
+    feed_calls = []
+    detail_calls = []
+
+    def feed(page, offset):
+        feed_calls.append(page)
+        # 作者首条可能是旧置顶；摘要不等于标题，即便为空也要查详情。
+        return {"items": [{"opus_id": opus_id, "content": ""} for opus_id in (old_pin, maple, unrelated, anchor)],
+                "has_more": True, "offset": "page2"}
+
+    def detail(opus_id, *, expected_author_uid):
+        assert expected_author_uid == "12716510"
+        detail_calls.append(opus_id)
+        return {"title": "枫 一图流" if opus_id == maple else "像素深渊 配队组件选择一图流", "image_urls": ["x"]}
+
+    monkeypatch.setattr(bili_update, "_fetch_feed_page", feed)
+    monkeypatch.setattr(bili_sync, "fetch_opus_detail", detail)
+    monkeypatch.setattr(bili_sync, "_traveler_catalog", lambda check_active: ({"优叶"}, wiki, roster))
+    monkeypatch.setattr(bili_sync, "read_namespace_json", lambda *args: {"name": "枫", "element": "火"})
+    assert bili_sync.sync_discoveries(ROOT, tmp_path) == 0
+    state_path = tmp_path / "discovery.json"
+    state = json.loads(state_path.read_text(encoding="utf8"))
+    assert state["anchor"] == maple and state["pending"] == {maple: "枫 一图流"}
+    assert detail_calls == [maple, unrelated]
+
+    roster["枫"] = (568, "旅人详情:枫")
+    assert bili_sync.sync_discoveries(ROOT, tmp_path) == 1
+    manifest = bili_sync.load_discovered_manifest(ROOT, tmp_path)
+    assert [item["opus_id"] for item in bgmod.match_guides(manifest, "发一下枫攻略")[0]] == [maple]
+    assert maple in {item["opus_id"] for item in bgmod.match_guides(manifest, "火队攻略")[0]}
+    assert not bgmod.match_guides(manifest, "枫叶攻略")[0]
+    assert len(manifest["guides"]) == 21
+    assert bili_sync.sync_discoveries(ROOT, tmp_path) == 0
+    assert feed_calls == [1, 1, 1] and detail_calls == [maple, unrelated, maple]
+
+    previous = state_path.read_bytes()
+    monkeypatch.setattr(bili_update, "_fetch_feed_page", lambda page, offset: {
+        "items": [{"opus_id": str(int(maple) + 1)}], "offset": "stuck", "has_more": True,
+    })
+    with pytest.raises(bgmod.BiliGuideError, match="未确认.*边界"):
+        bili_sync.sync_discoveries(ROOT, tmp_path)
+    assert state_path.read_bytes() == previous
+
+    newest = str(int(maple) + 2)
+    # 锚点被删时，正常动态的连续降序仍能明确跨过旧分界。
+    monkeypatch.setattr(bili_update, "_fetch_feed_page", lambda page, offset: {
+        "items": [{"opus_id": newest}, {"opus_id": unrelated}], "offset": "more", "has_more": True,
+    })
+
+    def failed_detail(opus_id, **kwargs):
+        raise bgmod.BiliGuideError("详情暂不可读")
+
+    monkeypatch.setattr(bili_sync, "fetch_opus_detail", failed_detail)
+    with pytest.raises(bgmod.BiliGuideError, match="详情暂不可读"):
+        bili_sync.sync_discoveries(ROOT, tmp_path)
+    assert state_path.read_bytes() == previous  # 详情失败既不丢旧清单，也不吞新编号
+    monkeypatch.setattr(bili_sync, "fetch_opus_detail", detail)
+    assert bili_sync.sync_discoveries(ROOT, tmp_path) == 0
+    assert json.loads(state_path.read_text(encoding="utf8"))["anchor"] == newest
+
+
+def test_bili_discovery_validates_detail_author() -> None:
+    opus = "1277925965167591424"
+    detail = {"code": 0, "data": {"item": {"id_str": opus, "modules": [
+        {"module_type": "MODULE_TYPE_AUTHOR", "module_author": {"mid": 12716510}},
+        {"module_type": "MODULE_TYPE_CONTENT", "module_content": {"paragraphs": [
+            {"para_type": 2, "pic": {"pics": [{"url": "https://i0.hdslb.com/pic.png"}]}},
+        ]}},
+    ]}}}
+    assert bgmod.parse_opus_detail(detail, opus, expected_author_uid="12716510")["image_urls"]
+    with pytest.raises(bgmod.BiliGuideError, match="ID 或作者不符"):
+        bgmod.parse_opus_detail(detail, opus, expected_author_uid="123")
+    detail["data"]["item"]["modules"][1]["module_content"] = [1]
+    with pytest.raises(bgmod.BiliGuideError, match="段落结构异常"):
+        bgmod.parse_opus_detail(detail, opus, expected_author_uid="12716510")
+
+
+@pytest.mark.asyncio
+async def test_bili_schedule_shares_worker_and_unload_drains(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, _ctx = _make_plugin(tmp_path, what_enabled=False)
+    p.config.how.source = "bili"
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def worker(plugin_dir, data_dir, should_stop):
+        calls.append(data_dir)
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("测试未放行")
+        return 1
+
+    monkeypatch.setattr(plug, "sync_discoveries", worker)
+    await p.on_load()
+    # 强制正常周期到期，不能通过改间隔令后台不断触发。
+    schedule = p._bili_schedule_task
+    schedule.cancel()
+    await asyncio.gather(schedule, return_exceptions=True)
+    p._bili_next_check = 1.0
+    p._configure_bili_schedule()
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        manual = asyncio.create_task(p._run_bili_scan())
+        await asyncio.sleep(0)
+        assert calls == [p._bili_data_dir()]
+        assert not manual.done()
+        # 宿主先取消入口 Task，再调用卸载：executor 不能被任一等待者取消。
+        p._bili_schedule_task.cancel()
+        manual.cancel()
+        await asyncio.gather(p._bili_schedule_task, manual, return_exceptions=True)
+        unload = asyncio.create_task(p.on_unload())
+        await asyncio.sleep(0)
+        assert not unload.done() and not p._bili_sync_future.done()
+    finally:
+        release.set()
+    await asyncio.wait_for(unload, 5)
+    assert p._bili_sync_future is None and p._bili_schedule_task is None
+    assert calls == [p._bili_data_dir()]
 
 
 if __name__ == "__main__":

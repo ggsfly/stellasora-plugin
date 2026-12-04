@@ -788,31 +788,10 @@ class Collector:
 
     def _scan_namespace(self, spec: NamespaceSpec) -> List[_ManifestEntry]:
         def run() -> List[_ManifestEntry]:
-            params = {
-                "action": "query",
-                "format": "json",
-                "formatversion": 2,
-                "list": "allpages",
-                "apnamespace": spec.ns,
-                "aplimit": SCAN_BATCH,
-                "apfilterredir": "nonredirects",
-            }
-            entries: List[_ManifestEntry] = []
-            seen: Set[int] = set()
-            for payload in self.client.paginate(params, kind="listing"):
-                for page in _query_allpages(payload):
-                    pageid = _require_int(page, "pageid")
-                    if pageid in seen:
-                        raise ContinueTokenError(f"清单 pageid 重复（续页标记失效？）: {pageid}")
-                    seen.add(pageid)
-                    entries.append(
-                        _ManifestEntry(
-                            ns=_require_int(page, "ns"),
-                            pageid=pageid,
-                            title=_require_str(page, "title"),
-                        )
-                    )
-            return entries
+            return [
+                _ManifestEntry(ns=spec.ns, pageid=pageid, title=title)
+                for pageid, title in list_namespace_titles(self.client, spec.ns).items()
+            ]
 
         return self._with_rescan(spec, "listing", run)
 
@@ -1438,6 +1417,55 @@ def _reason_for(exc: WikiError) -> str:
     if isinstance(exc, WikiContractError):
         return "contract_drift"
     return "wiki_error"
+
+
+def list_namespace_titles(
+    client: WikiClient, namespace: int, *, check_active: Optional[Callable[[], None]] = None,
+) -> Dict[int, str]:
+    """读取非重定向的页面标题，不拉正文。"""
+    params = {
+        "action": "query", "format": "json", "formatversion": 2,
+        "list": "allpages", "apnamespace": namespace, "aplimit": SCAN_BATCH,
+        "apfilterredir": "nonredirects",
+    }
+    titles: Dict[int, str] = {}
+    for payload in client.paginate(params, kind="listing"):
+        if check_active is not None:
+            check_active()
+        for page in _query_allpages(payload):
+            pageid = _require_int(page, "pageid")
+            if pageid in titles:
+                raise ContinueTokenError(f"清单 pageid 重复（续页标记失效？）: {pageid}")
+            if _require_int(page, "ns") != namespace:
+                raise WikiContractError(f"清单 pageid={pageid} 不属于 ns{namespace}")
+            titles[pageid] = _require_str(page, "title")
+    return titles
+
+
+def read_namespace_json(client: WikiClient, namespace: int, pageid: int, title: str) -> Dict[str, Any]:
+    """针对已匹配的旅人读取当前正文，并校验目录身份未变。"""
+    payload = client.request({
+        "action": "query", "format": "json", "formatversion": 2,
+        "pageids": pageid, "prop": "revisions", "rvprop": "ids|timestamp|content", "rvslots": "main",
+    }, kind="content")
+    pages = _query_pages(payload)
+    if len(pages) != 1 or pages[0].get("missing") or (
+        pages[0].get("pageid"), pages[0].get("ns"), pages[0].get("title")
+    ) != (pageid, namespace, title):
+        raise WikiContractError(f"读取正文时页面身份已变化: {title!r}")
+    revision = _first_revision(pages[0])
+    slots = revision.get("slots")
+    slot = slots.get("main") if isinstance(slots, dict) else None
+    raw = slot.get("content") if isinstance(slot, dict) else None
+    if not isinstance(raw, str):
+        raise WikiContractError(f"页面正文缺失: {title!r}")
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise WikiContractError(f"页面正文不是合法 JSON: {title!r}") from exc
+    if not isinstance(doc, dict):
+        raise WikiContractError(f"页面正文不是对象: {title!r}")
+    return doc
 
 
 def _query_pages(payload: Dict[str, Any]) -> List[Dict[str, Any]]:

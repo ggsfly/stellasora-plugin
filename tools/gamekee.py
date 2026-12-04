@@ -147,6 +147,33 @@ def _request_article(
     return data
 
 
+def fetch_traveler_names() -> List[str]:
+    """只读旅人图鉴目录，不把 NPC 或卫星图鉴算作已实装旅人。"""
+    try:
+        body = _read_http_bytes(
+            f"{_API_BASE}/v1/entry/treesByPidV1", allowed_hosts=("www.gamekee.com",),
+            headers=_API_HEADERS, timeout=20, max_bytes=16 * 1024 * 1024,
+        )
+        payload = json.loads(body)
+    except (_HttpBytesError, ValueError, RecursionError) as exc:
+        raise GameKeeError(f"旅人图鉴目录请求失败: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), list):
+        raise GameKeeError("旅人图鉴目录响应异常")
+
+    def children(nodes: List[Any], node_id: int) -> List[Any]:
+        rows = [row for row in nodes if isinstance(row, dict) and row.get("id") == node_id]
+        if len(rows) != 1 or not isinstance(rows[0].get("child"), list) or not rows[0]["child"]:
+            raise GameKeeError(f"旅人图鉴目录节点 {node_id} 缺失或结构变更")
+        return rows[0]["child"]
+
+    rows = children(children(payload["data"], 211502), 211572)
+    if any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
+           or not row["name"].strip() or not isinstance(row.get("content_id"), int)
+           or row.get("child") for row in rows):
+        raise GameKeeError("旅人图鉴条目结构变更")
+    return [row["name"] for row in rows]
+
+
 def fetch_element_page(
     element: str,
     proxy_url: Optional[str] = None,
