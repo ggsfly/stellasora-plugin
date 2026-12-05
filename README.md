@@ -24,7 +24,7 @@
 |---|---|---|---|
 | `stellasora_how` | 自然语言提问 | 查询角色或属性系的一图流攻略与队伍码 | 合并转发攻略原图（GameKee 源附队伍码） |
 | `stellasora_leaderboard` | 自然语言提问 | 查询当期联合讨伐（`bb`）或终焉绝响（`fe`）排行榜，支持同时查多个区服 | 合并转发图片或纯文字榜单（单服通常 Top100，全球 Top500） |
-| `stellasora_what` | 自然语言提问（默认关闭） | 查询客观资料与数值（能力/潜能倍率、面板、秘纹、道具、礼物、卡池、兑换码） | 交给回复器整理或直接合并转发文字证据（含出处） |
+| `stellasora_what` | 自然语言提问（默认关闭） | 查询客观资料与数值（能力/潜能倍率、面板、秘纹、道具、礼物、卡池、兑换码） | 交给 Planner 或同时交给回复器整理，也可直接合并转发原文（含出处） |
 | `/st_bb [区服]` | 斜杠命令 | 查询当期联合讨伐（Boss Blitz）榜，省略区服默认国服 | 图片或纯文字榜单（合并转发） |
 | `/st_fe [区服]` | 斜杠命令 | 查询当期终焉绝响（Finale Echoing）榜，参数同 `/st_bb` | 图片或纯文字榜单（合并转发） |
 | `/st_update` | 命令（仅操作员） | 强刷双榜、探查 GameKee 攻略；`bili` / `all` 时同时同步猫猫球新攻略，开启 `[what]` 时同步重建资料库 | 文本状态报告 |
@@ -114,15 +114,25 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 
 ### 完整配置模板
 
+下列配置节按 WebUI 的显示顺序排列；`[plugin]` 是宿主基础配置，其中版本号不在可视化表单中编辑。
+
 ```toml
 [plugin]
 enabled = true
-config_version = "1.6.2"
+config_version = "1.6.3"
 
 [access_control]
 mode = "off"          # 可选: "off" / "whitelist" / "blacklist"
 whitelist = []
 blacklist = []
+
+[[overrides.aliases]]    # 中文别名映射，可配置多组
+alias = "春科"
+official = "科洛妮丝（新春）"
+
+[[overrides.aliases]]
+alias = "土"
+official = "地"
 
 [leaderboard]
 ttl_minutes = 10      # 榜单正文缓存有效期（分钟）；0 表示每次非去重调用均刷新
@@ -138,17 +148,9 @@ source = "gamekee"    # 可选: "gamekee" / "bili" / "all"
 
 [what]
 enabled = false          # 是否向模型暴露 stellasora_what 工具
-reply_mode = "replyer"   # 可选: "planner" / "replyer" / "both" / "direct"
+reply_mode = "both"      # 可选: "planner" / "both" / "direct"
 stale_warn_hours = 168   # 资料库超过该小时数后仅在答复中提示「资料可能过时」
 embedding_enabled = true # 是否启用向量混合检索
-
-[[overrides.aliases]]    # 中文别名映射，可配置多组
-alias = "春科"
-official = "科洛妮丝（新春）"
-
-[[overrides.aliases]]
-alias = "土"
-official = "地"
 ```
 
 ### 重点配置说明
@@ -206,8 +208,7 @@ official = "地"
 ### 回复模式与查询边界
 
 - **`planner`**：向 Planner 返回完整证据，由宿主走正常回复流程；插件不向回复器另行注入证据。
-- **`replyer`（默认）**：Planner 只收到查询回执和一次性引用，不再收到短预览；插件凭有效引用把完整证据交给回复器。
-- **`both`**：插件给 Planner 和回复器交付同一份证据正文，Planner 另收到一次性引用。宿主若开启「超长工具结果整理」，Planner 最终收到的可能是宿主整理过的文本。`replyer` / `both` 没有有效引用时不会自动补发。
+- **`both`（默认）**：Planner 收到证据正文和一次性引用；Planner 发起回复时带上有效引用，插件把同一份正文交给回复器。若宿主开启「超长工具结果整理」，Planner 最终看到的可能是宿主整理过的文本；引用未转交或失效时不会自动补发。旧配置的 `replyer` 在重载插件后自动转为 `both`，无需重建资料库。
 - **`direct`**：插件把证据与出处直接合并转发，不经模型改写；长文按顺序拆分，全部确认送达后才结束本轮，不自动重发失败的包。
 - **消息边界与外部调用**：WHAT 在任何情况下都不会发送图片、附带队伍码或回显问句原文与调试信息（提示：若开启 `embedding_enabled`，向量检索仍会调用宿主配置的 `llm.embed` 模型）。
 - **不查实时排名与养成耗材**：询问「多少分进榜」会引导使用榜单功能；具体养成材料数量不入库，泛问材料只引导查看 GameKee 总表，而具名道具（如「后台旧帽」「罐装干劲汽水」）会直查 `item.desc` / `item.literary`，不被泛材料表截胡。

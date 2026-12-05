@@ -32,6 +32,7 @@ import unicodedata
 
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import HookMode, ToolParamType, ToolParameterInfo
+from pydantic import field_validator
 
 
 MAX_SESSION_CACHE_ENTRIES = 2000  # session 身份缓存硬上界（Hook 前置过滤用），防内存无界增长
@@ -44,7 +45,7 @@ _WHAT_REF_RE = re.compile(r"\[WHAT:([0-9a-f]{32})\]")
 _WHAT_REF_TTL = 120.0
 _WHAT_REF_LIMIT = 32
 _WHAT_RETRY_REF = "_stellasora_what_retry_ref"
-_WhatReplyMode = Literal["planner", "replyer", "both", "direct"]
+_WhatReplyMode = Literal["planner", "both", "direct"]
 _WHAT_FORWARD_NODE_CHARS = 2000
 _WHAT_FORWARD_PACKET_NODES = 8
 
@@ -221,8 +222,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.6.2",
-        description="配置版本（1.6.2=资料回复模式增至四种；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
+        default="1.6.3",
+        description="配置版本（1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
@@ -320,9 +321,15 @@ class WhatConfig(PluginConfigBase):
         "零网络、零后台任务；开启只开通查询，不会自动抓取，建库/更新仍需操作员执行 /st_update",
     )
     reply_mode: _WhatReplyMode = Field(
-        default="replyer",
-        description="资料交付：planner 仅给规划器全文；replyer 仅给回复器全文；both 两边均给全文；direct 合并转发原文。",
+        default="both",
+        description="资料交付：planner 仅给规划器全文；both 给规划器和回复器同一份全文；direct 合并转发原文。",
     )
+
+    @field_validator("reply_mode", mode="before")
+    @classmethod
+    def _migrate_replyer_mode(cls, value: Any) -> Any:
+        return "both" if value == "replyer" else value
+
     stale_warn_hours: int = Field(
         default=168,
         description="资料库时效提示阈值（小时）：已发布代距 last_verified 超过此值只在答复里"
@@ -1919,8 +1926,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             "若没有 reply 工具，只把标记作为 Planner 最终正文交给被动回复器。"
             "不要向用户复述标记。"
         )
-        content = f"{handoff}\n\n【星塔旅人资料】\n{evidence}" if mode == "both" else handoff
-        return self._what_result(success=True, content=content)
+        return self._what_result(success=True, content=f"{handoff}\n\n【星塔旅人资料】\n{evidence}")
 
     @staticmethod
     def _what_forward_nodes(evidence: str) -> List[Dict[str, Any]]:
@@ -1965,7 +1971,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         entry = refs.get(ref)
         valid = (len(set(matches)) == 1 and entry is not None and entry[0] > time.monotonic()
                  and entry[1] == session_id and self._what_enabled()
-                 and self.config.what.reply_mode in ("replyer", "both"))
+                 and self.config.what.reply_mode == "both")
         if valid and entry is not None:
             # 复用宿主已确认的会话身份来执行名单，不让引用跨会话或跨撤权使用。
             identity = self._session_identity_cache.get(session_id)
@@ -1973,7 +1979,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 identity = await self._resolve_session_identity(session_id)
             valid = (identity is not None and not self._denied(group_id=identity[0], user_id=identity[1])
                      and self._session_platform_cache.get(session_id) == "qq"
-                     and self._what_enabled() and self.config.what.reply_mode in ("replyer", "both")
+                     and self._what_enabled() and self.config.what.reply_mode == "both"
                      and refs.get(ref) is entry and entry[0] > time.monotonic())
         next_args = dict(reply_tool_args)
         next_args.pop(_WHAT_RETRY_REF, None)
