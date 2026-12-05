@@ -5066,6 +5066,23 @@ def _query_collection_entity(
     )
 
 
+def _rag_evidence_body(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    if row["doc_kind"] != "sigil_card" or row["heading_path"] != "秘纹故事":
+        return str(row["body"])
+
+    # 卡片正文为召回预览；只回读本次选中的实体及文章，不从其它来源补故事。
+    stories = [
+        clean
+        for fact in conn.execute(
+            "SELECT value_text FROM fact WHERE entity_id=? AND content_id=? "
+            "AND field_key='sigil.story' ORDER BY ordinal, fact_id",
+            (row["entity_id"], row["content_id"]),
+        )
+        if (clean := sanitize_content_text(fact["value_text"]))
+    ]
+    return "\n".join(stories) or "本地资料未收录可引用的秘纹故事全文；检索卡预览不作为证据。"
+
+
 def _summarize_article_by_cid(
     conn: sqlite3.Connection,
     cid: int,
@@ -5094,7 +5111,9 @@ def _summarize_article_by_cid(
             fact_lines.append(f"- 链接：{lk['anchor_text']} {lk['url']}")
             urls.append(lk["url"])
     rchunks = conn.execute(
-        "SELECT heading_path, body FROM rag_chunk WHERE content_id=? ORDER BY chunk_id LIMIT 3",
+        "SELECT rc.content_id, rc.heading_path, rc.body, rd.doc_kind, rd.entity_id "
+        "FROM rag_chunk rc LEFT JOIN rag_doc rd ON rd.doc_id=rc.doc_id "
+        "WHERE rc.content_id=? ORDER BY rc.chunk_id LIMIT 3",
         (cid,),
     ).fetchall()
     excerpts = [f"[{rc['heading_path'] or title}] {clip_safe(rc['body'], 280)}" for rc in rchunks]
@@ -5110,7 +5129,7 @@ def _summarize_article_by_cid(
         degraded_reason=degraded_reason,
         stale_note=stale_note,
         matched_cids=[cid],
-        evidence_excerpts=[f"[{rc['heading_path'] or title}] {rc['body']}" for rc in rchunks],
+        evidence_excerpts=[f"[{rc['heading_path'] or title}] {_rag_evidence_body(conn, rc)}" for rc in rchunks],
     )
 
 
@@ -5235,7 +5254,7 @@ def _query_rag_hybrid(
         row = conn.execute(
             """
             SELECT rc.chunk_id, rc.doc_id, rc.content_id, rc.heading_path, rc.body,
-                   rd.title, rd.doc_kind, rd.source_url
+                   rd.title, rd.doc_kind, rd.entity_id, rd.source_url
             FROM rag_chunk rc
             JOIN rag_doc rd ON rd.doc_id = rc.doc_id
             WHERE rc.chunk_id = ?
@@ -5262,7 +5281,7 @@ def _query_rag_hybrid(
         head = row["heading_path"] or row["title"]
         prefix = f"[E{len(selected_excerpts)+1}] {row['title']}｜{head}："
         selected_excerpts.append(prefix + clip_safe(row['body']))
-        evidence_excerpts.append(prefix + str(row['body']))
+        evidence_excerpts.append(prefix + _rag_evidence_body(conn, row))
         if len(selected_excerpts) >= 5:
             break
 

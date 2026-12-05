@@ -10602,6 +10602,74 @@ def sigil_db(tmp_path: Path) -> sqlite3.Connection:
         what_rag.clear_runtime_caches()
 
 
+@pytest.mark.parametrize("has_full_story", [True, False])
+def test_sigil_story_evidence_hydrates_selected_card_only(tmp_path: Path, has_full_story: bool) -> None:
+    db_path = tmp_path / "sigil_story.sqlite3"
+    cid, other_cid = 711486, 711482
+    title, other_title = "烟灯暮色", "霜铃唱片"
+    preview = "索引预览句。" + "檐雨淅沥。" * 120
+    unrelated = "另一张卡的故事全文。"
+
+    def article(page_id: int, name: str, story: str) -> Any:
+        payload = _sigil_detail(page_id, name, [_skill_block("秘纹故事", [
+            _skill_entry(name="故事", desc_paras=[_para(story)], include_more_key=False),
+        ])])
+        return what_parse.parse_detail(payload["data"], tree_path=f"/秘纹图鉴/秘纹图鉴/{name}")
+
+    what_db.build_from_articles(db_path, [article(cid, title, preview), article(other_cid, other_title, unrelated)])
+    first = "首段。" + "烟灯明灭，雨落石街。" * 75
+    last = "最后一段：烟灯终于亮起。"
+    same_ordinal = "同序补段。"
+    code = "A" * 36
+    unsafe = f"不应引用的含码行：https://example.invalid/?code={code}"
+    conn = what_db.open_db(str(db_path))
+    try:
+        eid, other_eid = _eid_of(conn, cid), _eid_of(conn, other_cid)
+        stored_preview = conn.execute(
+            "SELECT body FROM rag_chunk WHERE content_id=? AND heading_path='秘纹故事'", (cid,),
+        ).fetchone()["body"]
+        assert stored_preview == preview[:540] + "…"
+        if has_full_story:
+            conn.execute(
+                "UPDATE fact SET ordinal=1, value_text=? WHERE entity_id=? AND field_key='sigil.story'",
+                (f"{first}\n{unsafe}\n安全续句。", eid),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM source_evidence WHERE fact_id IN "
+                "(SELECT fact_id FROM fact WHERE entity_id=? AND field_key='sigil.story')", (eid,),
+            )
+            conn.execute("DELETE FROM fact WHERE entity_id=? AND field_key='sigil.story'", (eid,))
+        additions = [(eid, other_cid, "wrong-cid", 1, "同实体异文章，不应引用。"),
+                     (other_eid, cid, "wrong-eid", 1, "同文章异实体，不应引用。")]
+        if has_full_story:
+            additions.extend([(eid, cid, "last", 2, last), (eid, cid, "same", 1, same_ordinal)])
+        conn.executemany(
+            "INSERT INTO fact(entity_id,content_id,qualifier,ordinal,value_text,field_key,source_path) "
+            "VALUES(?,?,?,?,?,'sigil.story','/')",
+            additions,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    conn = what_db.open_db(str(db_path), readonly=True)
+    try:
+        for query in ("索引预览句", f"https://www.gamekee.com/stellasora/{cid}.html"):
+            report = what_rag.query_text(conn, query)
+            assert report.status == "ok" and report.matched_cids == [cid]
+            assert "索引预览句。" in report.content and "索引预览句。" not in report.evidence_text
+            assert unrelated not in report.evidence_text and "不应引用" not in report.evidence_text
+            assert not what_rag.contains_team_code(report.evidence_text)
+            if has_full_story:
+                assert f"{first}\n安全续句。\n{same_ordinal}\n{last}" in report.evidence_text
+                assert last not in report.content
+            else:
+                assert "未收录可引用的秘纹故事全文" in report.evidence_text
+    finally:
+        conn.close()
+
+
 def _eid_of(conn: sqlite3.Connection, content_id: int) -> int:
     row = conn.execute(
         "SELECT entity_id FROM entity WHERE content_id=?", (content_id,)
@@ -17532,7 +17600,7 @@ def _q01_to_q27_matrix_cases() -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------- 1. 离线双源建库 + Q01–Q27 全量回放
 
 
-def test_e2e_offline_build_and_replay_q01_to_q27_matrix(tmp_path: Path) -> None:
+def test_e2e_offline_build_and_replay_q01_to_q27_matrix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """用合成双源快照走完整 `what_offline build` 与 `what_replay_161` Round 1 + Round 2 判题矩阵。"""
     gk_root, wiki_root = _write_synthetic_snapshots(tmp_path)
     db_path = _build_dual_offline(gk_root, wiki_root, tmp_path / "offline_build")
@@ -17557,6 +17625,13 @@ def test_e2e_offline_build_and_replay_q01_to_q27_matrix(tmp_path: Path) -> None:
     cases_path = tmp_path / "cases_q01_q27.json"
     cases = _q01_to_q27_matrix_cases()
     cases_path.write_text(json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 回放「当前卡池」时使用快照对应的日期，而不是运行测试当天。
+    query_text = what_rag.query_text
+    fixture_now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(what_rag, "query_text", lambda conn, query, **kwargs: query_text(
+        conn, query, now=fixture_now, **kwargs,
+    ))
 
     # Round 1 与 Round 2 全部通过，且只读库字节零改动
     before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()

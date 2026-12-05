@@ -4363,8 +4363,8 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     check("W0i [what] 默认 enabled=False、stale_warn_hours=168、embedding_enabled=True",
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
           and cfg.what.embedding_enabled is True)
-    check("W0j config_version 升级至 1.6.1（新增 [what] reply_mode）",
-          cfg.plugin.config_version == "1.6.1" and cfg.what.reply_mode == "replyer", cfg.plugin.config_version)
+    check("W0j 配置版本升级，默认仍为 replyer",
+          cfg.plugin.config_version == "1.6.2" and cfg.what.reply_mode == "replyer", cfg.plugin.config_version)
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
@@ -4586,7 +4586,7 @@ async def section_states(runtime: FakeRuntime) -> None:
           and not ctx.send.sent and not ctx.send.forwarded
           and "状态：ok" in content and "资料截至：" in content
           and "7484" in content and "https://www.gamekee.com/stellasora/715315.html" in content
-          and "7484" in res["content"] and "本次资料查询已完成" in res["content"]
+          and "7484" not in res["content"] and "资料查询已完成" in res["content"]
            and "不要用 read_tool_result 读取" in res["content"],
           content[:140])
 
@@ -4707,7 +4707,7 @@ async def section_states(runtime: FakeRuntime) -> None:
           and "https://www.gamekee.com/stellasora/715315.html" in c_huge
           and "背景说明行 " * 399 in c_huge
           and len(c_huge) > what_rag._CONTENT_LIMIT
-          and len(res_huge["content"].split("【本次结果预览】\n", 1)[1]) <= what_rag._CONTENT_LIMIT,
+          and "背景说明行" not in res_huge["content"] and plug._WHAT_REF_RE.search(res_huge["content"]),
           f"len={len(c_huge)} content={c_huge[:160]}")
     runtime.query_text_impl = None
 
@@ -4817,7 +4817,7 @@ async def section_what_delivery(runtime: FakeRuntime) -> None:
         )
         consumed = await p._inject_what_evidence(session_id=session, reply_tool_args=args)
         check("W4r 引用仅在本会话可用，回复及重试均收到完整证据且不直发",
-              result["success"] is True and "裁剪旧文本" in result["content"] and "末尾事实" not in result["content"]
+              result["success"] is True and "裁剪旧文本" not in result["content"] and "末尾事实" not in result["content"]
               and "末尾事实" not in other["modified_kwargs"]["extra_prompt"]
               and modified["extra_prompt"].startswith("已有要求\n\n")
               and modified["extra_prompt"].endswith(evidence)
@@ -4825,11 +4825,26 @@ async def section_what_delivery(runtime: FakeRuntime) -> None:
               and "末尾事实" not in consumed["modified_kwargs"]["extra_prompt"]
               and not ctx.send.sent and not ctx.send.forwarded)
 
+        p.config.what.reply_mode = "planner"
+        planner = await p.handle_what(query="优叶的天赋", **chat)
+        check("W4v 仅 Planner：正文完整，无引用和直发",
+              planner["content"] == evidence and not p._what_evidence_refs and not ctx.send.forwarded)
+
+        p.config.what.reply_mode = "both"
+        both = await p.handle_what(query="优叶的天赋", **chat)
+        both_ref = plug._WHAT_REF_RE.search(both["content"])
+        both_replyer = await p._inject_what_evidence(session_id=session, reply_tool_args={"chat_anlyze": both_ref[0]})
+        check("W4w 双注入：Planner 和 Replyer 收到相同全文",
+              both["content"].split("【星塔旅人资料】\n", 1)[1] == evidence
+              and both_replyer["modified_kwargs"]["extra_prompt"].split("\n", 1)[1] == evidence
+              and not ctx.send.forwarded)
+
         p.config.what.reply_mode = "direct"
         direct = await p.handle_what(query="优叶的天赋", **chat)
         check("W4s 直发一次合并转发，使用完整证据且确认后才停轮",
               direct.get("stop_after_execution") is True and len(ctx.send.forwarded) == 1
-              and ctx.send.forwarded[0][1][0]["segments"][0]["content"] == evidence
+              and len(ctx.send.forwarded[0][1]) > 1
+              and "".join(node["segments"][0]["content"] for node in ctx.send.forwarded[0][1]) == evidence
               and not p._what_evidence_refs and not ctx.send.sent)
         with unittest.mock.patch.object(ctx.send, "forward", new_callable=unittest.mock.AsyncMock) as forward:
             forward.return_value = False
@@ -4837,6 +4852,19 @@ async def section_what_delivery(runtime: FakeRuntime) -> None:
             check("W4t 发送未确认不假报成功、不重发、不回传资料",
                   forward.await_count == 1 and failed["success"] is False
                   and "stop_after_execution" not in failed and "末尾事实" not in str(failed))
+        with unittest.mock.patch.object(plug, "_WHAT_FORWARD_PACKET_NODES", 1):
+            start = len(ctx.send.forwarded)
+            split = await p.handle_what(query="优叶的天赋", **chat)
+            packets = ctx.send.forwarded[start:]
+            check("W4x 跨包直发按顺序无损拼回",
+                  split.get("stop_after_execution") is True and len(packets) > 1
+                  and "".join(node["segments"][0]["content"] for _, nodes in packets for node in nodes) == evidence)
+            with unittest.mock.patch.object(ctx.send, "forward", new_callable=unittest.mock.AsyncMock) as forward:
+                forward.side_effect = [True, False]
+                partial = await p.handle_what(query="优叶的天赋", **chat)
+                check("W4y 后续包失败时明确部分送达，不重发",
+                      partial["success"] is False and "前面的资料已发送" in partial["error"]
+                      and forward.await_count == 2 and "stop_after_execution" not in partial)
         count = len(ctx.send.forwarded)
         no_request = await p.handle_what(query="翠煌之刃太难打了吧~", **chat)
         check("W4u 直发模式纯感叹仍零发送", "no_request" in no_request["content"]

@@ -117,7 +117,7 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 ```toml
 [plugin]
 enabled = true
-config_version = "1.6.1"
+config_version = "1.6.2"
 
 [access_control]
 mode = "off"          # 可选: "off" / "whitelist" / "blacklist"
@@ -138,7 +138,7 @@ source = "gamekee"    # 可选: "gamekee" / "bili" / "all"
 
 [what]
 enabled = false          # 是否向模型暴露 stellasora_what 工具
-reply_mode = "replyer"   # 可选: "replyer"（回复器整理）/ "direct"（原文合并转发）
+reply_mode = "replyer"   # 可选: "planner" / "replyer" / "both" / "direct"
 stale_warn_hours = 168   # 资料库超过该小时数后仅在答复中提示「资料可能过时」
 embedding_enabled = true # 是否启用向量混合检索
 
@@ -205,8 +205,10 @@ official = "地"
 
 ### 回复模式与查询边界
 
-- **`replyer`（默认）**：Planner 获取短版预览并在回复中转交一次性证据引用；当引用有效且宿主钩子接收到该引用时，插件会把完整证据与出处交给宿主回复器组织并发送（若 Planner 未转交、引用失效或未触发钩子，则不会自动补发）。
-- **`direct`**：将检索到的客观证据与来源直接合并转发到会话，不经过大语言模型二次改写。
+- **`planner`**：向 Planner 返回完整证据，由宿主走正常回复流程；插件不向回复器另行注入证据。
+- **`replyer`（默认）**：Planner 只收到查询回执和一次性引用，不再收到短预览；插件凭有效引用把完整证据交给回复器。
+- **`both`**：插件给 Planner 和回复器交付同一份证据正文，Planner 另收到一次性引用。宿主若开启「超长工具结果整理」，Planner 最终收到的可能是宿主整理过的文本。`replyer` / `both` 没有有效引用时不会自动补发。
+- **`direct`**：插件把证据与出处直接合并转发，不经模型改写；长文按顺序拆分，全部确认送达后才结束本轮，不自动重发失败的包。
 - **消息边界与外部调用**：WHAT 在任何情况下都不会发送图片、附带队伍码或回显问句原文与调试信息（提示：若开启 `embedding_enabled`，向量检索仍会调用宿主配置的 `llm.embed` 模型）。
 - **不查实时排名与养成耗材**：询问「多少分进榜」会引导使用榜单功能；具体养成材料数量不入库，泛问材料只引导查看 GameKee 总表，而具名道具（如「后台旧帽」「罐装干劲汽水」）会直查 `item.desc` / `item.literary`，不被泛材料表截胡。
 - **心钥 vs 心链（机制规则为产品确认 `product_confirmed`）**：

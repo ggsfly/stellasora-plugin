@@ -44,6 +44,9 @@ _WHAT_REF_RE = re.compile(r"\[WHAT:([0-9a-f]{32})\]")
 _WHAT_REF_TTL = 120.0
 _WHAT_REF_LIMIT = 32
 _WHAT_RETRY_REF = "_stellasora_what_retry_ref"
+_WhatReplyMode = Literal["planner", "replyer", "both", "direct"]
+_WHAT_FORWARD_NODE_CHARS = 2000
+_WHAT_FORWARD_PACKET_NODES = 8
 
 # GameKee 属性键 → 中文标签（攻略图节点头显示用；与 tools/gamekee.ELEMENT_CN 同源）
 _ELEMENT_CN_LABELS = {"water": "水", "fire": "火", "light": "光", "dark": "暗", "wind": "风", "earth": "地"}
@@ -218,8 +221,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.6.1",
-        description="配置版本（1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
+        default="1.6.2",
+        description="配置版本（1.6.2=资料回复模式增至四种；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
@@ -316,9 +319,9 @@ class WhatConfig(PluginConfigBase):
         description="资料查询工具（stellasora_what）是否向 planner 暴露：关闭=零 schema、"
         "零网络、零后台任务；开启只开通查询，不会自动抓取，建库/更新仍需操作员执行 /st_update",
     )
-    reply_mode: Literal["replyer", "direct"] = Field(
+    reply_mode: _WhatReplyMode = Field(
         default="replyer",
-        description="资料交付方式：replyer 将证据交给宿主回复器整理；direct 直接合并转发资料，不调用生成模型",
+        description="资料交付：planner 仅给规划器全文；replyer 仅给回复器全文；both 两边均给全文；direct 合并转发原文。",
     )
     stale_warn_hours: int = Field(
         default=168,
@@ -1822,8 +1825,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 if pre_report.status == "no_request":
                     return self._what_result(success=True, content=pre_content)
                 return await self._deliver_what(
-                    pre_content, self._sanitize_what_content(pre_report.content),
-                    reply_mode, unload_epoch, kwargs,
+                    pre_content, reply_mode, unload_epoch, kwargs,
                 )
 
             # 2. 确需进入开放语义检索：按配置与代元信息决定向量化，关闭或缺失即显式降级 lexical_only
@@ -1849,7 +1851,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 vec_mode_override = "lexical_only"
                 vec_degraded_override = "embed_unavailable"
 
-            content_text, preview, rag_meta = await asyncio.to_thread(
+            content_text, rag_meta = await asyncio.to_thread(
                 self._what_query_sync,
                 query,
                 dense_candidates=dense_candidates or None,
@@ -1867,10 +1869,10 @@ class StellaSoraPlugin(MaiBotPlugin):
             )
         if rag_meta.get("status") == "no_request":
             return self._what_result(success=True, content=content_text)
-        return await self._deliver_what(content_text, preview, reply_mode, unload_epoch, kwargs)
+        return await self._deliver_what(content_text, reply_mode, unload_epoch, kwargs)
 
     async def _deliver_what(
-        self, evidence: str, preview: str, mode: str, unload_epoch: int, chat: Dict[str, Any]
+        self, evidence: str, mode: _WhatReplyMode, unload_epoch: int, chat: Dict[str, Any]
     ) -> Dict[str, Any]:
         if (self._what_unload_epoch != unload_epoch or not self._what_enabled()
                 or self.config.what.reply_mode != mode or self._denied(**chat)):
@@ -1880,20 +1882,27 @@ class StellaSoraPlugin(MaiBotPlugin):
         stream_id = self._resolve_stream_id(chat)
         if not stream_id:
             return self._what_result(success=False, error="资料交付缺少会话。")
+        if mode == "planner":
+            return self._what_result(success=True, content=evidence)
         if mode == "direct":
-            nodes = [{"nickname": _FORWARD_NICKNAME, "segments": [{"type": "text", "content": evidence}]}]
-            try:
-                sent = await self.ctx.send.forward(nodes, stream_id)
-            except Exception:
-                self.ctx.logger.exception("资料合并转发失败")
-                sent = False
-            if sent is not True:
-                return self._what_result(success=False, error="资料转发未确认，请勿自动重发。")
+            nodes = self._what_forward_nodes(evidence)
+            for start in range(0, len(nodes), _WHAT_FORWARD_PACKET_NODES):
+                if (self._what_unload_epoch != unload_epoch or not self._what_enabled()
+                        or self.config.what.reply_mode != mode or self._denied(**chat)):
+                    return self._what_result(success=False, error="资料交付已取消，请勿自动重发。")
+                try:
+                    sent = await self.ctx.send.forward(nodes[start:start + _WHAT_FORWARD_PACKET_NODES], stream_id)
+                except Exception:
+                    self.ctx.logger.exception("资料合并转发失败")
+                    sent = False
+                if sent is not True:
+                    msg = "资料转发未确认，请勿自动重发。" if start == 0 else "前面的资料已发送，后续转发未确认，请勿自动重发。"
+                    return self._what_result(success=False, error=msg)
             return {
                 "name": _WHAT_TOOL, "success": True, "stop_after_execution": True,
                 "content": "资料已直接发送。用户已经可以看到答案，不要再调用 reply，本轮无需再回复。",
             }
-        # 短版让 Planner 确认已查完；Replyer 仍凭一次性引用读取完整证据，不依赖转述。
+        # Replyer 凭一次性引用读取同一份证据，不依赖 Planner 转述。
         now = time.monotonic()
         refs = self._what_evidence_refs
         for key in [key for key, (until, _, _) in refs.items() if until <= now]:
@@ -1903,15 +1912,31 @@ class StellaSoraPlugin(MaiBotPlugin):
         ref = secrets.token_hex(16)
         session_id = str(chat.get("session_id") or stream_id).strip()
         refs[ref] = (now + _WHAT_REF_TTL, session_id, evidence)
-        return self._what_result(
-            success=True,
-            content=("本次资料查询已完成，下方是结果预览，无需再次查询。"
-                     f"请把交接标记 [WHAT:{ref}] 原样写入 reply 的 chat_anlyze。"
-                     "标记不是宿主结果编号，不要用 read_tool_result 读取。"
-                     "若没有 reply 工具，只把标记作为 Planner 最终正文交给被动回复器。"
-                     "回复器会收到完整证据；不要向用户复述标记。\n\n【本次结果预览】\n"
-                     + preview),
+        handoff = (
+            "资料查询已完成，无需再次查询。"
+            f"请把交接标记 [WHAT:{ref}] 原样写入 reply 的 chat_anlyze。"
+            "标记不是宿主结果编号，不要用 read_tool_result 读取。"
+            "若没有 reply 工具，只把标记作为 Planner 最终正文交给被动回复器。"
+            "不要向用户复述标记。"
         )
+        content = f"{handoff}\n\n【星塔旅人资料】\n{evidence}" if mode == "both" else handoff
+        return self._what_result(success=True, content=content)
+
+    @staticmethod
+    def _what_forward_nodes(evidence: str) -> List[Dict[str, Any]]:
+        """尽量按换行拆分，保留分隔符；超长单段也不删字。"""
+        nodes: List[Dict[str, Any]] = []
+        start = 0
+        while start < len(evidence):
+            end = min(start + _WHAT_FORWARD_NODE_CHARS, len(evidence))
+            if end < len(evidence):
+                newline = evidence.rfind("\n", start, end)
+                if newline > start:
+                    end = newline + 1
+            nodes.append({"nickname": _FORWARD_NICKNAME,
+                          "segments": [{"type": "text", "content": evidence[start:end]}]})
+            start = end
+        return nodes
 
     @HookHandler(
         "maisaka.replyer.before_request",
@@ -1940,7 +1965,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         entry = refs.get(ref)
         valid = (len(set(matches)) == 1 and entry is not None and entry[0] > time.monotonic()
                  and entry[1] == session_id and self._what_enabled()
-                 and self.config.what.reply_mode == "replyer")
+                 and self.config.what.reply_mode in ("replyer", "both"))
         if valid and entry is not None:
             # 复用宿主已确认的会话身份来执行名单，不让引用跨会话或跨撤权使用。
             identity = self._session_identity_cache.get(session_id)
@@ -1948,7 +1973,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 identity = await self._resolve_session_identity(session_id)
             valid = (identity is not None and not self._denied(group_id=identity[0], user_id=identity[1])
                      and self._session_platform_cache.get(session_id) == "qq"
-                     and self._what_enabled() and self.config.what.reply_mode == "replyer"
+                     and self._what_enabled() and self.config.what.reply_mode in ("replyer", "both")
                      and refs.get(ref) is entry and entry[0] > time.monotonic())
         next_args = dict(reply_tool_args)
         next_args.pop(_WHAT_RETRY_REF, None)
@@ -2058,7 +2083,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         expected_generation: Optional[str] = None,
         search_mode_override: Optional[str] = None,
         degraded_reason_override: Optional[str] = None,
-    ) -> Tuple[str, str, Dict[str, Any]]:
+    ) -> Tuple[str, Dict[str, Any]]:
         """同步查询体（只在 to_thread 内跑）：开库 → 同代校验 → 查询 → 清洗 → 关库。
 
         跨 await 代际校验：预检拿到 `expected_generation` 后可能已经切代，
@@ -2109,11 +2134,7 @@ class StellaSoraPlugin(MaiBotPlugin):
                 stale_note=self._what_stale_note(generation),
             )
             rag_meta["status"] = report.status
-            return (
-                self._sanitize_what_content(report.evidence_text),
-                self._sanitize_what_content(report.content),
-                rag_meta,
-            )
+            return self._sanitize_what_content(report.evidence_text), rag_meta
 
     @staticmethod
     def _what_format_time(stamp: Optional[str]) -> str:
