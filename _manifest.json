@@ -27,8 +27,8 @@
   "plugin_type": "tool",
   "display": {
     "icon": {
-      "type": "lucide",
-      "value": "compass"
+      "type": "local",
+      "value": "assets/icon.webp"
     }
   },
   "capabilities": [
