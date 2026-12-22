@@ -447,7 +447,8 @@ def _url_class(url: str) -> str:
 
 
 _URL_STRIP_RE = re.compile(r"https?://\S+")
-_TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{36}={0,2}")
+# 旧 36 位 / 新 104 位 Base64 编成码
+_TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{104}={0,2}|[A-Za-z0-9+/]{36}={0,2}")
 _BVID_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
 _GAMEKEE_ARTICLE_URL_RE = re.compile(r"gamekee\.com/stellasora/(\d+)\.html", re.I)
 _GAMEKEE_SECOND_URL_RE = re.compile(r"gamekee\.com/stellasora/second/(\d+)", re.I)

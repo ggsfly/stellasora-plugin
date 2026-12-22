@@ -2373,6 +2373,7 @@ class FirstBuildTests(LibraryTestCase):
 
     def test_how_owned_text_is_included_without_team_code(self):
         # how_owned 6 页攻略正文现在纳入 what，且投影层剥离队伍码区
+        long_code = "AAAApgAAAIkAAAB7MMbYgAbCIAcMAGGEIIwAtwADRDgAA0Q5AANEDAADQ/kAA0P7AAND/QUAAV+bDwABX5wPAAFfnRkAAV+hGQABX6QZ"
         self.game.set_nodes(
             HOW_OWNED,
             [
@@ -2380,6 +2381,8 @@ class FirstBuildTests(LibraryTestCase):
                 {"type": "header1", "children": [{"text": "队伍码："}]},
                 {"type": "header2", "children": [{"text": "水系编队："}]},
                 rich_paragraph({"text": "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG"}),
+                {"type": "header2", "children": [{"text": "新格式编队："}]},
+                rich_paragraph({"text": long_code}),
             ],
         )
         library = self.make()
@@ -2394,6 +2397,7 @@ class FirstBuildTests(LibraryTestCase):
             self.assertIn("水系推荐思路", joined)
             self.assertNotIn("队伍码", joined)
             self.assertNotIn("AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG", joined)
+            self.assertNotIn(long_code, joined)
 
     def test_refresh_state_records_attempt(self):
         library = self.make()
@@ -5095,6 +5099,23 @@ class RealSnapshotRagTests(unittest.TestCase):
         self.assertFalse(what_rag._url_contains_team_code("https://www.example.com/abcdefghijklmnopqrstuvwx/1234567891234567890"))
         self.assertTrue(what_rag._url_contains_team_code("https://example.com/path?code=" + "A" * 34 + "%2B%2F"))
         self.assertTrue(what_rag._url_contains_team_code("https://example.com/path?code=" + "A" * 34 + "+/"))
+
+
+class TeamCodeFormatTests(unittest.TestCase):
+    """36 位旧码与 104 位新码均受支持，清洗与 URL 检查口径一致。"""
+
+    LONG_CODE = "AAAApgAAAIkAAAB7MMbYgAbCIAcMAGGEIIwAtwADRDgAA0Q5AANEDAADQ/kAA0P7AAND/QUAAV+bDwABX5wPAAFfnRkAAV+hGQABX6QZ"
+    SHORT_CODE = "A" * 36
+
+    def test_both_lengths_detected_and_sanitized(self) -> None:
+        for code in (self.SHORT_CODE, self.LONG_CODE):
+            self.assertTrue(what_parse._contains_team_code(code))
+            self.assertTrue(what_rag.contains_team_code(code))
+            self.assertTrue(what_rag.url_contains_team_code("https://example.com/share?code=" + code))
+            cleaned = what_rag.sanitize_content_text(f"前缀{code}后缀\n保留正文")
+            self.assertEqual(cleaned, "保留正文")
+        self.assertTrue(what_rag.contains_team_code("分享码：" + self.LONG_CODE + " 结束"))
+        self.assertFalse(what_rag.url_contains_team_code("https://example.com/share?code=" + "A" * 37))
 
 
 class PoolDateAndBiliParserTests(unittest.TestCase):

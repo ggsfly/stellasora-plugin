@@ -96,8 +96,8 @@ _API_HEADERS = {
 # 角色小节标题的后缀噪声（规范化角色名用）
 _TITLE_SUFFIX_RE = re.compile(r"(一图流|攻略|\s|：.*$|:.*$)+")
 
-# 队伍码编成码格式（36 位 ASCII base64 风格；AAAA 只是已见前缀不是格式约束）
-_TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{36}")
+# 队伍码编成码格式（旧 36 位 / 新 104 位 ASCII base64 风格；AAAA 只是已见前缀不是格式约束）
+_TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{104}|[A-Za-z0-9+/]{36}")
 
 # 索引 schema 版本：2 = 新增 pages[element].team_codes（v1 快照缺码，加载时触发重建）
 INDEX_SCHEMA_VERSION = 2
@@ -268,7 +268,7 @@ def parse_content_json(
 
     队伍码区（header1 含"队伍码"之后的页级公共段）不再整段丢弃：
     header2=编队名（仅清空白与末尾冒号，不进角色索引、不参与角色匹配），
-    其后第一个非空 paragraph 的文本必须完整匹配 36 位 ASCII 编成码
+    其后第一个非空 paragraph 的文本必须完整匹配 36 位或 104 位 ASCII 编成码
     （A-Za-z0-9+/；AAAA 只是已见前缀不是格式约束），否则抛 GameKeeError
     （结构漂移即整批失败，保留旧快照——与 build_index 同纪律）。
     """

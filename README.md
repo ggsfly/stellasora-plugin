@@ -1,8 +1,8 @@
 # 星塔旅人攻略与排行榜 (Stella Sora Guide)
 
-![Version](https://img.shields.io/badge/version-1.6.1-brightgreen.svg)
-![MaiBot](https://img.shields.io/badge/MaiBot-1.4.4--1.4.99-blue.svg)
-![SDK](https://img.shields.io/badge/SDK-2.23.0--2.23.99-blue.svg)
+![Version](https://img.shields.io/badge/version-1.6.2-brightgreen.svg)
+![MaiBot](https://img.shields.io/badge/MaiBot-1.4.4--1.5.99-blue.svg)
+![SDK](https://img.shields.io/badge/SDK-2.23.0--2.24.99-blue.svg)
 ![License](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-QQ%20群聊%20%2F%20私聊-orange.svg)
 
@@ -89,8 +89,8 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 
 | 项目 | 要求 / 说明 |
 |---|---|
-| **插件 ID** | `ggsfly.stellasora-plugin`（当前版本 `1.6.1`） |
-| **兼容版本** | MaiBot Host `1.4.4 – 1.4.99` · Plugin SDK `2.23.0 – 2.23.99` |
+| **插件 ID** | `ggsfly.stellasora-plugin`（当前版本 `1.6.2`） |
+| **兼容版本** | MaiBot Host `1.4.4 – 1.5.99` · Plugin SDK `2.23.0 – 2.24.99` |
 | **运行依赖** | 直接复用宿主 Python 环境，**无需额外执行 `pip install`** |
 | **声明权限** | `send.text`、`send.forward`、`render.html2png`、`chat.get_all_streams`、`component.enable`、`component.disable`、`llm.embed` |
 

@@ -7,7 +7,7 @@
 - 确定性事实优先于语义召回：卡池配套专武（712509）、跨表 CV（727328）、第 N 天赋槽位、
   等级数值面板、立绘分组统计、国服并行卡池与未过期 CDK 均直查结构化表。
 - 错别字/音近只澄清不盲猜：利用 rapidfuzz + pypinyin 召回候选并明确请用户确认。
-- 全通道禁止泄码：剥离任何队伍码/36 位编成码，不回显含任意输入调试串的底层消息。
+- 全通道禁止泄码：剥离任何队伍码/编成码（36 位旧格式与 104 位新格式），不回显含任意输入调试串的底层消息。
 """
 
 from __future__ import annotations
@@ -39,7 +39,8 @@ _DEFAULT_COMICS_TRIGGERS = (
     "琥珀小剧场", "魔王酱小剧场", "魔王小剧场", "夏日魔王小剧场", "小剧场", "游戏鉴赏",
 )
 _URL_STRIP_RE = re.compile(r"https?://[^\s｜|]+")
-_TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{36}={0,2}")
+# 旧 36 位 / 新 104 位 Base64 编成码
+_TEAM_CODE_RE = re.compile(r"[A-Za-z0-9+/]{104}={0,2}|[A-Za-z0-9+/]{36}={0,2}")
 _NUM_TOKEN_RE = re.compile(r"\d+(?:,\d+)*(?:\.\d+)?(?:\s*[%％])?")
 _GAMEKEE_URL_CID_RE = re.compile(r"gamekee\.com/stellasora/(\d+)\.html", re.I)
 
@@ -513,11 +514,13 @@ def norm_key(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or ""))).casefold()
 
 
-_TEAM_CODE_EXACT_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{36}={0,2}(?![A-Za-z0-9+/=])")
+_TEAM_CODE_EXACT_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{104}|[A-Za-z0-9+/]{36})={0,2}(?![A-Za-z0-9+/=])"
+)
 
 
 def url_contains_team_code(url: str) -> bool:
-    """检查 URL query 参数（保留原始 `+` 不被 parse_qs 变空格，并做 unquote）与 path 段是否携带 36 位 Base64 编成码。"""
+    """检查 URL query 参数（保留原始 `+` 不被 parse_qs 变空格，并做 unquote）与 path 段是否携带 36/104 位 Base64 编成码。"""
     try:
         sp = urlsplit(url)
     except ValueError:
@@ -541,7 +544,7 @@ def url_contains_team_code(url: str) -> bool:
 
 
 def contains_team_code(text: Any) -> bool:
-    """检查正文文本（剥离 URL 后）与各 URL query/段（含 %2B/%2F 解码）是否含 36 位编成码。"""
+    """检查正文文本（剥离 URL 后）与各 URL query/段（含 %2B/%2F 解码）是否含 36/104 位编成码。"""
     raw = str(text or "")
     if not raw:
         return False
@@ -553,7 +556,7 @@ def contains_team_code(text: Any) -> bool:
 
 
 def sanitize_content_text(text: Any) -> str:
-    """整段逐行清洗：任一 URL 参数/段带编成码、剥 URL 后正文含 36 位码、或行内含「队伍码：」即丢弃整行。"""
+    """整段逐行清洗：任一 URL 参数/段带编成码、剥 URL 后正文含 36/104 位码、或行内含「队伍码：」即丢弃整行。"""
     out: List[str] = []
     for line in str(text or "").splitlines():
         has_url_code = any(url_contains_team_code(m.group(0)) for m in _URL_STRIP_RE.finditer(line))
@@ -578,7 +581,7 @@ def _sanitize_url(url: Any) -> str:
 
 def _sanitize_line(text: Any) -> str:
     raw = str(text or "")
-    if contains_team_code(raw) or re.search(r"(?:队伍码\s*[:：]|^[A-Za-z0-9+/]{36}={0,2}$)", raw):
+    if contains_team_code(raw) or re.search(r"队伍码\s*[:：]", raw):
         return ""
     return raw.strip()
 

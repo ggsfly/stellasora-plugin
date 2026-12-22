@@ -3533,18 +3533,23 @@ def run_section_u() -> None:
           and gkmod.normalize_character_name("千都世攻略一图流") == "千都世")
 
     # 队伍码区：header1"队伍码"后的 header2（编队名）不进角色索引，码进 team_codes
+    long_code = "AAAApgAAAIkAAAB7MMbYgAbCIAcMAGGEIIwAtwADRDgAA0Q5AANEDAADQ/kAA0P7AAND/QUAAV+bDwABX5wPAAFfnRkAAV+hGQABX6QZ"
     zone = _u_nodes_single("艾蕾", "n", "//x/y.png") + [
         {"type": "header1", "children": [{"text": "队伍码（优先级从高到低）："}]},
         {"type": "header2", "children": [{"text": "技伤（艾蕾多娜薇洛）："}]},
         {"type": "paragraph", "children": [{"text": "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG "}]},
         {"type": "header2", "children": [{"text": "千都世普攻队："}]},
         {"type": "paragraph", "children": [{"text": "AAAAkAAAAH8AAAB9zbADDACsQBRsAMwAAAwA"}]},
+        {"type": "header2", "children": [{"text": "实习记录（只有技伤70%的功力）（小禾埃利诺杏子）"}]},
+        {"type": "paragraph", "children": [{"text": long_code}]},
     ]
-    entries4, codes4 = gkmod.parse_content_json(zone, "water")
-    check("U5 队伍码区：编队名不进角色索引+码保序采集",
+    entries4, codes4 = gkmod.parse_content_json(zone, "wind")
+    check("U5 队伍码区：编队名不进角色索引+36/104 位码保序采集",
           len(entries4) == 1 and entries4[0]["name"] == "艾蕾"
           and codes4 == [{"title": "技伤（艾蕾多娜薇洛）", "code": "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG"},
-                         {"title": "千都世普攻队", "code": "AAAAkAAAAH8AAAB9zbADDACsQBRsAMwAAAwA"}],
+                         {"title": "千都世普攻队", "code": "AAAAkAAAAH8AAAB9zbADDACsQBRsAMwAAAwA"},
+                         {"title": "实习记录（只有技伤70%的功力）（小禾埃利诺杏子）", "code": long_code}]
+          and len(long_code) == 104,
           f"entries={len(entries4)} codes={codes4}")
 
     # 无队伍码区是合法空列表
@@ -3562,6 +3567,18 @@ def run_section_u() -> None:
         check("U5c 队伍码格式漂移抛 GameKeeError", False)
     except gkmod.GameKeeError as exc:
         check("U5c 队伍码格式漂移抛 GameKeeError", "队伍码格式异常" in str(exc), str(exc)[:60])
+
+    # 非 36/104 位长度仍视为结构漂移，不能把任意长串放行成队伍码
+    bad_length_zone = _u_nodes_single("艾蕾", "n", "//x/y.png") + [
+        {"type": "header1", "children": [{"text": "队伍码："}]},
+        {"type": "header2", "children": [{"text": "长度漂移："}]},
+        {"type": "paragraph", "children": [{"text": "A" * 37}]},
+    ]
+    try:
+        gkmod.parse_content_json(bad_length_zone, "fire")
+        check("U5e 非 36/104 位码仍抛 GameKeeError", False)
+    except gkmod.GameKeeError as exc:
+        check("U5e 非 36/104 位码仍抛 GameKeeError", "队伍码格式异常" in str(exc), str(exc)[:60])
 
     # 编队标题后缺码（下一个 header2 或结尾）也暴露
     missing_zone = _u_nodes_single("艾蕾", "n", "//x/y.png") + [
@@ -4370,13 +4387,13 @@ async def section_declaration(runtime: FakeRuntime) -> None:
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
-    check("W0k manifest 版本 1.6.1 且声明组件热切换与嵌入两项能力",
-          manifest.get("version") == "1.6.1"
+    check("W0k manifest 版本 1.6.2 且声明组件热切换与嵌入两项能力",
+          manifest.get("version") == "1.6.2"
           and {"component.enable", "component.disable", "llm.embed"} <= caps,
           f"version={manifest.get('version')} caps={sorted(caps)}")
-    check("W0l 兼容范围收敛（host 1.4.4–1.4.99 / sdk 2.23.0–2.23.99）",
-          manifest["host_application"] == {"min_version": "1.4.4", "max_version": "1.4.99"}
-          and manifest["sdk"] == {"min_version": "2.23.0", "max_version": "2.23.99"},
+    check("W0l 兼容范围收敛（host 1.4.4–1.5.99 / sdk 2.23.0–2.24.99）",
+          manifest["host_application"] == {"min_version": "1.4.4", "max_version": "1.5.99"}
+          and manifest["sdk"] == {"min_version": "2.23.0", "max_version": "2.24.99"},
           f"host={manifest['host_application']} sdk={manifest['sdk']}")
     # 做法 B：复用 MaiBot 宿主内置环境，插件不携带独立依赖清单；
     # manifest 的 dependencies 保持空数组（不向外声明额外依赖）。
@@ -4619,8 +4636,9 @@ async def section_states(runtime: FakeRuntime) -> None:
           and "https://www.gamekee.com/stellasora/702557.html" in clarify_evidence
           and not ctx.send.sent and not ctx.send.forwarded)
 
-    # 队伍码（含连字符前缀的无标签 36 位码）逐行清洗、媒体只给页面链接
+    # 队伍码（含连字符前缀的无标签 36/104 位码）逐行清洗、媒体只给页面链接
     raw_code = "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG"
+    long_code = "AAAApgAAAIkAAAB7MMbYgAbCIAcMAGGEIIwAtwADRDgAA0Q5AANEDAADQ/kAA0P7AAND/QUAAV+bDwABX5wPAAFfnRkAAV+hGQABX6QZ"
     runtime.query_text_impl = lambda q, kw: make_report(
         "ok",
         subject="水系阵容推荐",
@@ -4629,15 +4647,18 @@ async def section_states(runtime: FakeRuntime) -> None:
             f"推荐编队-{raw_code}",
             f"推荐编队/{raw_code}",
             f"资料链接 https://example.org/read#share={raw_code}",
+            f"新格式编队-{long_code}",
+            f"新格式链接 https://example.org/read#share={long_code}",
             "保留正常攻略正文",
         ],
         urls=["https://www.gamekee.com/stellasora/714580.html"],
     )
     res_filter = await p.handle_what(query=f"查编队-{raw_code}", **kwargs)
     c_filter = await injected(res_filter)
-    check("W4d 连字符 36 位码与「队伍码：」行整行丢弃、正常正文保留",
+    check("W4d 连字符 36/104 位码与「队伍码：」行整行丢弃、正常正文保留",
           "队伍码" not in c_filter
           and raw_code not in c_filter
+          and long_code not in c_filter
           and "保留正常攻略正文" in c_filter
           and not ctx.send.sent and not ctx.send.forwarded,
           c_filter[:180])
