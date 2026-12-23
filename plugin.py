@@ -230,8 +230,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.6.5",
-        description="配置版本（1.6.5=资料回复模式默认改为 planner；1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
+        default="1.6.4",
+        description="配置版本（1.6.4=内置猫猫球译名迁入 [overrides.aliases]、资料回复模式默认改为 planner；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
@@ -422,7 +422,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         if not raw_version:
             return normalized, changed
         version = _config_version_tuple(raw_version)
-        if version < (1, 6, 5):
+        if version < (1, 6, 4):
             raw_what = config_data.get("what")
             if isinstance(raw_what, Mapping) and raw_what.get("reply_mode") == "both":
                 what = normalized.get("what")

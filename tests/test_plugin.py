@@ -4380,12 +4380,12 @@ async def section_declaration(runtime: FakeRuntime) -> None:
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
           and cfg.what.embedding_enabled is True)
     check("W0j 配置版本升级，默认 planner，旧 replyer 转为 both",
-          cfg.plugin.config_version == "1.6.5" and cfg.what.reply_mode == "planner"
+          cfg.plugin.config_version == "1.6.4" and cfg.what.reply_mode == "planner"
           and plug.StellaSoraConfig.model_validate({"what": {"reply_mode": "replyer"}}).what.reply_mode == "both",
           cfg.plugin.config_version)
-    old_both_cfg = {"plugin": {"config_version": "1.6.4"}, "what": {"reply_mode": "both"}}
+    old_both_cfg = {"plugin": {"config_version": "1.6.3"}, "what": {"reply_mode": "both"}}
     migrated_both, migrated_both_changed = plug.StellaSoraPlugin().normalize_plugin_config(old_both_cfg)
-    new_both_cfg = {"plugin": {"config_version": "1.6.5"}, "what": {"reply_mode": "both"}}
+    new_both_cfg = {"plugin": {"config_version": "1.6.4"}, "what": {"reply_mode": "both"}}
     normalized_both, _ = plug.StellaSoraPlugin().normalize_plugin_config(new_both_cfg)
     check("W0j1 旧配置 both 升级为 planner，新配置保留显式 both",
           migrated_both_changed and migrated_both["what"]["reply_mode"] == "planner"
@@ -4406,7 +4406,7 @@ async def section_declaration(runtime: FakeRuntime) -> None:
                ("春科", "科洛妮丝（新春）")} <= migrated_pairs,
           f"{sorted(migrated_pairs)}")
     new_cfg = {
-        "plugin": {"config_version": "1.6.5"},
+        "plugin": {"config_version": "1.6.4"},
         "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
     }
     normalized_new, _ = plug.StellaSoraPlugin().normalize_plugin_config(new_cfg)

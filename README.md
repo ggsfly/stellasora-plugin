@@ -114,7 +114,7 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 ```toml
 [plugin]
 enabled = true
-config_version = "1.6.5"
+config_version = "1.6.4"
 
 [access_control]
 mode = "off"          # 可选: "off" / "whitelist" / "blacklist"
