@@ -9,8 +9,8 @@
   `pic.pics[].url`（即原图直链，无 @ 后缀）；标题在 MODULE_TYPE_TITLE 的
   `module_title.text`。
 - 图片：直链 GET 无防盗链，主机必须在 `_IMAGE_HOSTS` 白名单内（跳转目标同样受限）。
-- 不扫列表接口：运行时只按内置清单的 opus_id 精确取详情；扫列表只在
-  tools/bili_update.py 维护脚本里做。
+- 本模块不扫列表接口：只按清单的 opus_id 精确取详情并匹配查询；列表扫描由
+  tools/bili_update.py（人工维护）与 tools/bili_sync.py（运行时增量收录）负责。
 
 格式与缓存：
 - webp 必需，无原图兜底：下载后本地 Pillow 压缩（原分辨率、quality=88、
@@ -203,7 +203,7 @@ def match_guides(
     if not q:
         return [], "empty_query"
     q_norm = q.replace("(", "（").replace(")", "）")
-    # 用户配置的别名优先（配置语义 alias→official），再叠清单内的 B 站译名映射
+    # 用户配置的别名（配置语义 alias→official）
     alias_map = {k: v for k, v in (aliases or {}).items() if k and v}
     for alias, official in alias_map.items():
         if alias in q_norm:

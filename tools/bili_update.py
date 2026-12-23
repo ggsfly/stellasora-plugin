@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """猫猫球（B 站）清单维护脚本：核验/增量扫描新动态 → 输出候选报告（不改清单）。
 
-运行时不扫列表（查询只按内置清单的 opus_id 精确取详情）；本脚本是**维护期**
-工具，人工跑、人工确认、人工更新 assets/bili_guides/manifest.json 并提交。
+运行时由 tools/bili_sync.py 定时增量收录到 data 目录的 discovery.json；本脚本是
+**维护期**工具，人工跑、人工确认、人工更新 assets/bili_guides/manifest.json 并提交。
 
 用法::
 

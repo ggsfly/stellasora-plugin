@@ -1,4 +1,7 @@
-"""猫猫球增量收录：作者动态 + 旅人图鉴 → 持久清单，不下载图片。"""
+"""猫猫球增量收录：作者动态 + 旅人图鉴 → 持久清单，不下载图片。
+
+标题中的旅人叫法按插件配置 [overrides.aliases] 归一后再用图鉴确认。
+"""
 from __future__ import annotations
 
 from pathlib import Path
