@@ -230,8 +230,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.6.4",
-        description="配置版本（1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
+        default="1.6.5",
+        description="配置版本（1.6.5=资料回复模式默认改为 planner；1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
@@ -329,7 +329,7 @@ class WhatConfig(PluginConfigBase):
         "零网络、零后台任务；开启只开通查询，不会自动抓取，建库/更新仍需操作员执行 /st_update",
     )
     reply_mode: _WhatReplyMode = Field(
-        default="both",
+        default="planner",
         description="资料交付：planner 仅给规划器全文；both 给规划器和回复器同一份全文；direct 合并转发原文。",
     )
 
@@ -411,7 +411,7 @@ class StellaSoraPlugin(MaiBotPlugin):
     def normalize_plugin_config(
         self, config_data: Optional[Mapping[str, Any]]
     ) -> Tuple[Dict[str, Any], bool]:
-        """升级旧版配置：把原内置猫猫球译名并入 [overrides.aliases]。"""
+        """升级旧版配置：迁移回复模式默认值，并把原内置猫猫球译名并入 [overrides.aliases]。"""
         normalized, changed = super().normalize_plugin_config(config_data)
         if not isinstance(config_data, Mapping):
             return normalized, changed
@@ -419,7 +419,17 @@ class StellaSoraPlugin(MaiBotPlugin):
         if not isinstance(plugin_section, Mapping):
             return normalized, changed
         raw_version = str(plugin_section.get("config_version") or "").strip()
-        if not raw_version or _config_version_tuple(raw_version) >= (1, 6, 4):
+        if not raw_version:
+            return normalized, changed
+        version = _config_version_tuple(raw_version)
+        if version < (1, 6, 5):
+            raw_what = config_data.get("what")
+            if isinstance(raw_what, Mapping) and raw_what.get("reply_mode") == "both":
+                what = normalized.get("what")
+                if isinstance(what, dict):
+                    what["reply_mode"] = "planner"
+                    changed = True
+        if version >= (1, 6, 4):
             return normalized, changed
         overrides = normalized.get("overrides")
         aliases = overrides.get("aliases") if isinstance(overrides, dict) else None

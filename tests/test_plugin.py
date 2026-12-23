@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""星塔旅人插件统一回归测试（A–V + W 节）。
+"""星塔旅人插件回归测试（A–V + W 节；WHAT 内核与全链路另见 test_what.py）。
 
 运行方式（两种均支持）：
-    python tests/test_all.py               # 全量
-    python tests/test_all.py G U V W       # 只跑指定节
-    python -m pytest tests/test_all.py -v  # pytest：每节一个独立用例（test_section_*）
+    python tests/test_plugin.py               # 全量
+    python tests/test_plugin.py G U V W       # 只跑指定节
+    python -m pytest tests/test_plugin.py -v  # pytest：每节一个独立用例（test_section_*）
 
 测试节：
   A 猫猫球扫描器    —— 分页/锚点/边界推进纪律（全离线桩）
@@ -31,7 +31,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import asyncio
 import contextlib
 import hashlib
-import importlib.util
 import inspect
 import io
 import json
@@ -67,7 +66,6 @@ import leaderboard as lbmod  # noqa: E402
 import leaderboard_render as lbrender  # noqa: E402
 import net_common as ncmod  # noqa: E402
 import plugin as plug  # noqa: E402
-import what_cards  # noqa: E402
 import what_db  # noqa: E402
 import what_embed  # noqa: E402
 import what_library  # noqa: E402
@@ -219,7 +217,7 @@ def make_plugin():
     桩——需要干净计时断言的节（V）开头统一 cancel_gamekee_tasks()。
     """
     p = plug.create_plugin()
-    cache = Path(tempfile.mkdtemp(prefix="stellasora_test_all_"))
+    cache = Path(tempfile.mkdtemp(prefix="stellasora_test_plugin_"))
     data_tmp = Path(tempfile.mkdtemp(prefix="stellasora_test_data_"))
     _LIVE_PLUGINS.append(p)
     ctx = PluginContext(
@@ -4332,7 +4330,7 @@ class FakeComponent:
 
 
 def new_plugin(runtime: FakeRuntime, *, what_enabled: bool = False):
-    """插件 + mock ctx（复用 test_all 的脚手架，外加 component 能力替身）。"""
+    """插件 + mock ctx（复用本文件的脚手架，外加 component 能力替身）。"""
     p, ctx = make_plugin()
     ctx.component = FakeComponent()
     p.config.what.enabled = what_enabled
@@ -4381,10 +4379,17 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     check("W0i [what] 默认 enabled=False、stale_warn_hours=168、embedding_enabled=True",
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
           and cfg.what.embedding_enabled is True)
-    check("W0j 配置版本升级，默认 both，旧 replyer 转为 both",
-          cfg.plugin.config_version == "1.6.4" and cfg.what.reply_mode == "both"
+    check("W0j 配置版本升级，默认 planner，旧 replyer 转为 both",
+          cfg.plugin.config_version == "1.6.5" and cfg.what.reply_mode == "planner"
           and plug.StellaSoraConfig.model_validate({"what": {"reply_mode": "replyer"}}).what.reply_mode == "both",
           cfg.plugin.config_version)
+    old_both_cfg = {"plugin": {"config_version": "1.6.4"}, "what": {"reply_mode": "both"}}
+    migrated_both, migrated_both_changed = plug.StellaSoraPlugin().normalize_plugin_config(old_both_cfg)
+    new_both_cfg = {"plugin": {"config_version": "1.6.5"}, "what": {"reply_mode": "both"}}
+    normalized_both, _ = plug.StellaSoraPlugin().normalize_plugin_config(new_both_cfg)
+    check("W0j1 旧配置 both 升级为 planner，新配置保留显式 both",
+          migrated_both_changed and migrated_both["what"]["reply_mode"] == "planner"
+          and normalized_both["what"]["reply_mode"] == "both")
     default_alias_pairs = {(entry.alias, entry.official) for entry in cfg.overrides.aliases}
     check("W0j2 [overrides.aliases] 默认包含三条猫猫球内置译名",
           {("圣夜菈露", "菈露(圣夜)"), ("埃利诺", "埃莉诺"), ("圣夜小禾", "小禾(圣夜)")} <= default_alias_pairs,
@@ -4401,7 +4406,7 @@ async def section_declaration(runtime: FakeRuntime) -> None:
                ("春科", "科洛妮丝（新春）")} <= migrated_pairs,
           f"{sorted(migrated_pairs)}")
     new_cfg = {
-        "plugin": {"config_version": "1.6.4"},
+        "plugin": {"config_version": "1.6.5"},
         "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
     }
     normalized_new, _ = plug.StellaSoraPlugin().normalize_plugin_config(new_cfg)
@@ -4608,6 +4613,7 @@ async def section_states(runtime: FakeRuntime) -> None:
     p, ctx = new_plugin(runtime, what_enabled=True)
     await p.on_load()
     _stop_bg(p)
+    p.config.what.reply_mode = "both"
     kwargs = {"group_id": "g1", "stream_id": "stream_w4", "platform": "qq"}
     p._session_identity_cache["stream_w4"] = ("g1", "")
     p._session_platform_cache["stream_w4"] = "qq"
@@ -4843,6 +4849,7 @@ async def section_what_delivery(runtime: FakeRuntime) -> None:
     p, ctx = new_plugin(runtime, what_enabled=True)
     await p.on_load()
     _stop_bg(p)
+    p.config.what.reply_mode = "both"
     chat = {"session_id": "w4_delivery", "stream_id": "w4_delivery", "platform": "qq", "group_id": "g1"}
     session = chat["session_id"]
     p._session_identity_cache[session] = ("g1", "")
@@ -5442,39 +5449,8 @@ async def section_update(runtime: FakeRuntime) -> None:
         plug.gamekee_probe_updates = orig_probe_updates
 
 
-async def section_contract_smoke(runtime: FakeRuntime) -> None:
-    print("--- W7 真实模块契约与解耦冒烟 ---")
-    real_lib = _load_real_module("what_library")
-    if real_lib is not None:
-        check("W7a what_library 暴露 WhatLibrary(open_current/租约流水线) 与两类异常",
-              hasattr(real_lib, "WhatLibrary") and hasattr(real_lib, "WhatLibraryError")
-              and hasattr(real_lib, "WhatLibraryUnavailable")
-              and all(
-                  hasattr(real_lib.WhatLibrary, name)
-                  for name in (
-                      "open_current",
-                      "acquire_write_lease",
-                      "prepare_staging_with_lease",
-                      "commit_prepared_with_lease",
-                      "release_write_lease",
-                  )
-              ))
-        gen = real_lib.Generation(name="kb-x.sqlite3", db_path=Path("/tmp/kb-x.sqlite3"))
-        check("W7b Generation 提供 v2 代元信息（as_meta/is_stale/schema_version/faiss_path）",
-              gen.as_meta().get("generation") == "kb-x.sqlite3"
-              and gen.schema_version >= 2
-              and gen.mode == "lexical_only"
-              and gen.faiss_path is None
-              and isinstance(gen.embed_fingerprint, dict)
-              and isinstance(gen.source_verified, dict)
-              and hasattr(gen, "is_stale") and hasattr(gen, "last_verified"))
-        unavailable = real_lib.WhatLibraryUnavailable("pending", "还没发布", reason="staging_only")
-        check("W7c WhatLibraryUnavailable(kind,detail,reason=) 与插件分流一致",
-              unavailable.kind == "pending" and unavailable.reason == "staging_only"
-              and isinstance(unavailable.detail, str))
-    else:
-        print("W7a-what_library 尚未落地 -> SKIP（接线用替身覆盖）")
-
+async def section_plugin_decoupling() -> None:
+    print("--- W7 插件解耦冒烟 ---")
     plugin_src = (ROOT / "plugin.py").read_text(encoding="utf-8")
     handle_what_src = inspect.getsource(plug.StellaSoraPlugin.handle_what)
     check("W7d plugin.py 解耦 what_delivery/run_query 且 handle_what 零停轮/零发送",
@@ -5482,158 +5458,6 @@ async def section_contract_smoke(runtime: FakeRuntime) -> None:
           and "what_query.run_query" not in plugin_src
           and "stop_after_execution" not in handle_what_src
           and "ctx.send" not in handle_what_src)
-
-    # 真实 v2 快照：字段/等级抽取 → what_query.run_query 的确定性结果
-    snap_dir = ROOT / ".zcode" / "what-research" / "20261125-full"
-    real_db_mod = _load_real_module("what_db")
-    real_offline_mod = _load_real_module("what_offline")
-    real_query_mod = _load_real_module("what_query")
-    if (
-        (snap_dir / "manifest.json").exists()
-        and real_db_mod is not None
-        and real_offline_mod is not None
-        and real_query_mod is not None
-    ):
-        tmp = tempfile.TemporaryDirectory()
-        snap_db = Path(tmp.name) / "what_v2.sqlite3"
-        articles, entries, build_report = real_offline_mod.parse_snapshot(snap_dir)
-        real_db_mod.build_from_articles(
-            snap_db,
-            articles,
-            entries=entries,
-            cdks=[],
-            meta={"schema": "what-2", "built_at": "2026-11-25T21:40:00+08:00"},
-            last_checked_at="2026-11-25T21:40:00+08:00",
-        )
-        conn = real_db_mod.open_db(str(snap_db), readonly=True)
-        try:
-            atk_fields, atk_levels = what_rag._extract_fields_and_levels("优叶90级攻击")
-            dmg_fields, dmg_levels = what_rag._extract_fields_and_levels("优叶90级暴击伤害")
-            atk_res = real_query_mod.run_query(
-                conn,
-                {"mode": "field", "subject": {"name": "优叶"}, "fields": atk_fields, "levels": atk_levels},
-            )
-            dmg_res = real_query_mod.run_query(
-                conn,
-                {"mode": "field", "subject": {"name": "优叶"}, "fields": dmg_fields, "levels": dmg_levels},
-            )
-            check("W7e 真实 v2 快照：优叶90级攻击=7484 且暴击伤害=150%（不串暴击率5%）",
-                  any(c.value == "7484" and c.field_key == "stat.attack" for c in atk_res.candidates)
-                  and any(c.value == "150%" and c.field_key == "stat.crit_dmg" for c in dmg_res.candidates)
-                  and not any(c.field_key == "stat.crit_rate" for c in dmg_res.candidates),
-                  f"atk={[(c.field_key, c.value) for c in atk_res.candidates]} "
-                  f"dmg={[(c.field_key, c.value) for c in dmg_res.candidates]}")
-
-            # 真实快照：查编队-<码> 与 未登记对象/<码>的90级攻击（field not_found）均不向 content 泄码
-            probe_code = "AAAAiwAAAIIAAACgzbADAAbNgAAMADAGweYG"
-            for label_c, cq in (
-                ("article_not_found", f"查编队-{probe_code}"),
-                ("field_not_found", f"未登记对象/{probe_code}的90级攻击"),
-            ):
-                fields_c, levels_c = what_rag._extract_fields_and_levels(cq)
-                intent_c: Dict[str, Any] = {"mode": "article", "query": cq}
-                if fields_c:
-                    intent_c = {
-                        "mode": "field",
-                        "subject": {"name": cq},
-                        "fields": fields_c,
-                        "levels": levels_c,
-                    }
-                cr = real_query_mod.run_query(conn, intent_c)
-                cc = what_rag.sanitize_content_text(
-                    what_rag._format_report(
-                        status=cr.status,
-                        subject="",
-                        facts_lines=[str(cr.message)],
-                        urls=[],
-                        excerpts=[],
-                        notes=[],
-                        last_verified="2026-11-25 21:40",
-                        search_mode="lexical_only",
-                    )
-                )
-                check(f"W7f 真实快照({label_c})：不向 content 回显原始编码",
-                      probe_code not in cc
-                      and what_rag._sanitize_line(probe_code) == ""
-                      and cr.status in ("not_found", "clarify"),
-                      cc[:160])
-        finally:
-            conn.close()
-            tmp.cleanup()
-    else:
-        print("W7e-真实快照未出现 -> SKIP")
-
-    real_embed = _load_real_module("what_embed")
-    check("W7g what_embed 模块契约可用（5 元指纹/建索引/查询检索/清缓存）",
-          real_embed is not None
-          and hasattr(real_embed, "EmbedFingerprint")
-          and hasattr(real_embed, "build_faiss_for_staging")
-          and hasattr(real_embed, "search_faiss_for_query")
-          and hasattr(real_embed, "clear_faiss_cache"))
-
-    check("W7h what_rag 共享清洗契约（url/contains/sanitize/clear）",
-          all(
-              hasattr(what_rag, name)
-              for name in (
-                  "url_contains_team_code",
-                  "contains_team_code",
-                  "sanitize_content_text",
-                  "is_non_request_exclamation",
-                  "clear_runtime_caches",
-                  "needs_semantic_search",
-                  "query_text",
-                  "prepare_query",
-              )
-          ))
-
-    real_policy = _load_real_module("what_source_policy")
-    real_cards = _load_real_module("what_cards")
-    conn_cfg = real_cards.load_connections(ROOT / "assets" / "what_connections.json") if real_cards else {}
-    topic_ids = {t.get("topic_id") for t in (conn_cfg.get("topic_collections") or [])}
-    check("W7i 1.6.1 第二轮契约齐备（C3 策略/C5 预处理与心钥心链主题/C6 礼物与潜能筛选）",
-          real_policy is not None
-          and getattr(real_policy, "SOURCE_POLICY", None) == "gk-sigil_xw-3000-3004/v1"
-          and getattr(real_policy, "ACTIVE_WIKI_NAMESPACES", None) == frozenset({3000, 3004})
-          and {"heart_key", "heart_link"} <= topic_ids
-          and real_query_mod is not None
-          and hasattr(real_query_mod, "resolve_gift_request")
-          and hasattr(real_query_mod, "select_potential_rows")
-          and hasattr(real_query_mod, "normalize_query_fields")
-          and hasattr(real_query_mod, "lookup_sigil"))
-
-
-_SMOKE_MODULE_NAMES: List[str] = []
-
-
-def _clear_smoke_modules() -> None:
-    """清理按文件加载的 _smoke_* 真实模块，避免残留 sys.modules。"""
-    for mod_name in _SMOKE_MODULE_NAMES:
-        sys.modules.pop(mod_name, None)
-    _SMOKE_MODULE_NAMES.clear()
-
-
-def _load_real_module(name: str):
-    """按文件加载 tools/ 下的真实模块（绕过 sys.modules 里的替身）。
-
-    先登记 sys.modules：`from __future__ import annotations` + dataclass 的模块级
-    类型解析要靠 `cls.__module__` 回查模块字典，否则 frozen dataclass 直接报错。
-    """
-    path = ROOT / "tools" / f"{name}.py"
-    if not path.exists():
-        return None
-    spec = importlib.util.spec_from_file_location(f"_smoke_{name}", path)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    _SMOKE_MODULE_NAMES.append(spec.name)
-    try:
-        spec.loader.exec_module(module)
-    except Exception as exc:  # 依赖缺失时按未落地处理
-        print(f"[warn] 加载真实 {name} 失败: {exc}")
-        sys.modules.pop(spec.name, None)
-        return None
-    return module
 
 
 async def section_embedding_switch_and_status(runtime: FakeRuntime) -> None:
@@ -6034,10 +5858,7 @@ async def run_what_runtime() -> None:
         await section_what_delivery(runtime)
         await section_offload(runtime)
         await section_update(runtime)
-        try:
-            await section_contract_smoke(runtime)
-        finally:
-            _clear_smoke_modules()
+        await section_plugin_decoupling()
         await section_embedding_switch_and_status(runtime)
     finally:
         runtime.uninstall()

@@ -114,7 +114,7 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 ```toml
 [plugin]
 enabled = true
-config_version = "1.6.4"
+config_version = "1.6.5"
 
 [access_control]
 mode = "off"          # 可选: "off" / "whitelist" / "blacklist"
@@ -155,7 +155,7 @@ source = "gamekee"    # 可选: "gamekee" / "bili" / "all"
 
 [what]
 enabled = false          # 是否向模型暴露 stellasora_what 工具
-reply_mode = "both"      # 可选: "planner" / "both" / "direct"
+reply_mode = "planner"   # 可选: "planner" / "both" / "direct"
 stale_warn_hours = 168   # 资料库超过该小时数后仅在答复中提示「资料可能过时」
 embedding_enabled = true # 是否启用向量混合检索
 ```
@@ -213,9 +213,10 @@ GameKee 提供秘纹资料，星塔旅人 WIKI（xtlrwiki）补充旅人和道�
 
 在 WebUI 里选自己想要的回复方式（`[what] reply_mode`）：
 
-- **`planner`**：只把查到的资料交给规划器，由宿主正常回复。
-- **`both`（默认）**：规划器拿到资料和一次性引用。发起回复时带上有效引用，回复器也能拿到同一份资料。宿主开启「超长工具结果整理」时，规划器可能看到摘要。引用没转交或失效时，插件不会自动补发。
+- **`planner`（默认）**：只把查到的资料交给规划器，由宿主正常回复。
+- **`both`**：规划器拿到资料和一次性引用。发起回复时带上有效引用，回复器也能拿到同一份资料。宿主开启「超长工具结果整理」时，规划器可能看到摘要。引用没转交或失效时，插件不会自动补发。
 - **`direct`**：想看原文就选这个。插件把资料和出处直接合并转发，长文按顺序分开发送，不交给模型改写，也不自动重发。
+- **升级提示**：旧版配置中的 `both` 会自动切为 `planner`；仍想同时交给回复器可手动改回 `both`。
 - **消息边界与外部调用**：WHAT 在任何情况下都不会发送图片、附带队伍码或回显问句原文与调试信息（提示：若开启 `embedding_enabled`，向量检索仍会调用宿主配置的 `llm.embed` 模型）。
 - **查榜和查材料**：「多少分进榜」请用排行榜。资料库不收录具体养成材料用量，可以去 GameKee 看总表；如果问「后台旧帽是什么」这类具名道具，仍然可以直接查说明。
 - **心钥和心链**：
@@ -309,20 +310,20 @@ python tools/bili_update.py --dry-run
 python -X utf8 -B -m pytest -p no:cacheprovider -q
 
 # 单独运行插件集成（含向量发布、/st_update、/st_status、取消与租约）
-python -X utf8 -B tests/test_all.py
+python -X utf8 -B tests/test_plugin.py
 
 # 定向运行 WHAT 端到端、组合问法和发布闸门测试
 python -X utf8 -B -m pytest -p no:cacheprovider -v tests/test_what.py -k 'e2e or clauses or staging'
 
 # 按节快速回归（可用节：A B G I J K R S E T U V W）
-python -X utf8 -B tests/test_all.py G S E U V W
+python -X utf8 -B tests/test_plugin.py G S E U V W
 
 # 单独运行 WHAT 内核与 Wiki 采集/解析/合库/查询测试
 python -X utf8 -B tests/test_what.py
 ```
 
 - `tests/test_what.py` 集中覆盖 WHAT 内核、来源策略、FTS 数据一致性、分批向量缓存、组合问句及 Q01–Q27 合成端到端回归。
-- `tests/test_all.py` 覆盖插件接线、刷新与状态回执、向量流水线、取消及写租约。
+- `tests/test_plugin.py` 覆盖插件接线、刷新与状态回执、WHAT 工具接线与生命周期、取消及写租约。
 > - 依赖本地离线研究快照（`.zcode/what-research/20261125-full/` 与 `.zcode/what-research/20261125-offline-eval/gold.json`）的全量真实语料回归用例，在干净仓库中缺少该快照时会自动跳过（`SKIP`），其余测试均正常执行。
 
 ---

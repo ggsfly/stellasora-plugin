@@ -9,6 +9,8 @@
 - **攻略源探查（GameKee）**：队伍码支持 104 位新格式并与既有 36 位格式并存，修复风属性页新增 104 位编队码导致六页整批解析失败、`/st_update` 报“队伍码格式异常”且每日探查计时未重置的问题；其他长度仍严格拒绝。
 - **资料查询（WHAT）**：同步扩展 `what_parse` / `what_rag` 的编成码识别与清洗规则，覆盖 36 位与 104 位两种格式，继续剥离含码正文与 URL 参数/片段。
 - **别名映射**：原猫猫球清单内置 `role_aliases` 迁入 `[overrides.aliases]` 默认配置（`圣夜菈露 → 菈露(圣夜)`、`埃利诺 → 埃莉诺`），并新增默认别名 `圣夜小禾 → 小禾(圣夜)`；查询与后台增量收录共用同一配置映射，旧配置升级时自动补齐这些默认值。
+- **资料交付（WHAT）**：`[what] reply_mode` 默认由 `both` 改为 `planner`；旧配置中的 `both` 升级时自动改为 `planner`，新配置仍可手动选择 `both` / `direct`，旧 `replyer` 继续迁移为 `both`。
+- **测试**：`tests/test_all.py` 更名为 `tests/test_plugin.py`；移除其中与 `test_what.py` 重复的 WHAT 内核契约检查，WHAT 内核与模块契约统一由 `test_what.py` 覆盖。
 - **适配声明**：MaiBot Host 兼容上限 `1.4.99` → `1.5.99`，SDK 兼容上限 `2.23.99` → `2.24.99`（已按 Host 1.5.0 / SDK 2.24.0 实测）。
 - **插件信息**：移除 Manifest 中失效的 `stelladb.pages.dev` 主页链接，保留仓库、文档与 Issues 地址。
 
