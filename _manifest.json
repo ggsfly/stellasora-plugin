@@ -10,7 +10,6 @@
   "license": "GPL-3.0-or-later",
   "urls": {
     "repository": "https://github.com/ggsfly/stellasora-plugin",
-    "homepage": "https://stelladb.pages.dev/",
     "documentation": "https://github.com/ggsfly/stellasora-plugin#readme",
     "issues": "https://github.com/ggsfly/stellasora-plugin/issues"
   },
