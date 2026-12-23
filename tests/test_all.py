@@ -378,15 +378,16 @@ def run_section_b() -> None:
     def hits_of(q, aliases=None):
         return bgmod.match_guides(manifest, q, aliases=aliases or {})
 
+    default_aliases = {entry.alias: entry.official for entry in plug.StellaSoraConfig().overrides.aliases}
     h, _ = hits_of("艾蕾攻略")
     check("B3 角色严格命中", len(h) == 1 and h[0]["role"] == "艾蕾", f"{[g['role'] for g in h]}")
     # 全角/半角括号归一：问句用全角、清单存官方半角
     h, _ = hits_of("薇洛（盛夏）攻略")
     check("B3b 全角括号问句命中官方半角名", len(h) == 1 and h[0]["role"] == "薇洛(盛夏)", str(h))
-    h, _ = hits_of("埃利诺攻略")
-    check("B3c 清单别名（B站旧写法→官方名）", len(h) == 1 and h[0]["role"] == "埃莉诺", str(h))
-    h, _ = hits_of("圣夜菈露攻略")
-    check("B3d 词序不同的 B 站叫法经 alias 归一", len(h) == 1 and h[0]["role"] == "菈露(圣夜)", str(h))
+    h, _ = hits_of("埃利诺攻略", aliases=default_aliases)
+    check("B3c 配置默认别名（B站旧写法→官方名）", len(h) == 1 and h[0]["role"] == "埃莉诺", str(h))
+    h, _ = hits_of("圣夜菈露攻略", aliases=default_aliases)
+    check("B3d 词序不同的 B 站叫法经配置 alias 归一", len(h) == 1 and h[0]["role"] == "菈露(圣夜)", str(h))
     h, _ = hits_of("春科攻略", aliases={"春科": "科洛妮丝"})
     check("B3e 用户配置别名（春科）命中", len(h) == 1 and h[0]["role"] == "科洛妮丝(新春)", str(h))
     h, _ = hits_of("冬香攻略")
@@ -1622,7 +1623,7 @@ async def run_manual_update() -> None:
     orig_bili_scan = plug.sync_discoveries
     bili_scan_paths = []
 
-    def fake_bili_scan(plugin_dir, data_dir, should_stop):
+    def fake_bili_scan(plugin_dir, data_dir, should_stop, aliases):
         bili_scan_paths.append(data_dir)
         return 1
 
@@ -4381,9 +4382,32 @@ async def section_declaration(runtime: FakeRuntime) -> None:
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
           and cfg.what.embedding_enabled is True)
     check("W0j 配置版本升级，默认 both，旧 replyer 转为 both",
-          cfg.plugin.config_version == "1.6.3" and cfg.what.reply_mode == "both"
+          cfg.plugin.config_version == "1.6.4" and cfg.what.reply_mode == "both"
           and plug.StellaSoraConfig.model_validate({"what": {"reply_mode": "replyer"}}).what.reply_mode == "both",
           cfg.plugin.config_version)
+    default_alias_pairs = {(entry.alias, entry.official) for entry in cfg.overrides.aliases}
+    check("W0j2 [overrides.aliases] 默认包含两条原猫猫球内置译名",
+          {("圣夜菈露", "菈露(圣夜)"), ("埃利诺", "埃莉诺")} <= default_alias_pairs,
+          f"{sorted(default_alias_pairs)}")
+    old_cfg = {
+        "plugin": {"config_version": "1.6.3"},
+        "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
+    }
+    migrated, migrated_changed = plug.StellaSoraPlugin().normalize_plugin_config(old_cfg)
+    migrated_pairs = {(entry["alias"], entry["official"]) for entry in migrated["overrides"]["aliases"]}
+    check("W0j3 旧配置升级补齐内置猫猫球译名且保留已有别名",
+          migrated_changed
+          and {("圣夜菈露", "菈露(圣夜)"), ("埃利诺", "埃莉诺"), ("春科", "科洛妮丝（新春）")} <= migrated_pairs,
+          f"{sorted(migrated_pairs)}")
+    new_cfg = {
+        "plugin": {"config_version": "1.6.4"},
+        "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
+    }
+    normalized_new, _ = plug.StellaSoraPlugin().normalize_plugin_config(new_cfg)
+    new_pairs = {(entry["alias"], entry["official"]) for entry in normalized_new["overrides"]["aliases"]}
+    check("W0j4 新版本配置不再强行补回已删除的内置别名",
+          ("圣夜菈露", "菈露(圣夜)") not in new_pairs,
+          f"{sorted(new_pairs)}")
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
@@ -7101,6 +7125,52 @@ def test_bili_discovery_validates_detail_author() -> None:
         bgmod.parse_opus_detail(detail, opus, expected_author_uid="12716510")
 
 
+def test_bili_sync_uses_config_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bili_sync
+    import bili_update
+
+    anchor = "1270198910947688484"
+    new_opus = "1284601761690026040"
+    wiki = object()
+    roster = {"小禾(圣夜)": (568, "旅人详情:小禾(圣夜)")}
+
+    def feed(page, offset):
+        return {
+            "items": [{"opus_id": new_opus, "content": ""}, {"opus_id": anchor, "content": ""}],
+            "has_more": False,
+            "offset": "",
+        }
+
+    def detail(opus_id, *, expected_author_uid):
+        assert expected_author_uid == "12716510"
+        return {"title": "圣夜小禾一图流", "image_urls": ["x"]}
+
+    monkeypatch.setattr(bili_update, "_fetch_feed_page", feed)
+    monkeypatch.setattr(bili_sync, "fetch_opus_detail", detail)
+    monkeypatch.setattr(bili_sync, "_traveler_catalog", lambda check_active: (set(), wiki, roster))
+    monkeypatch.setattr(bili_sync, "read_namespace_json", lambda *args: {"name": "小禾(圣夜)", "element": "风"})
+
+    assert bili_sync.sync_discoveries(ROOT, tmp_path) == 0
+    state = json.loads((tmp_path / "discovery.json").read_text(encoding="utf8"))
+    assert state["pending"] == {new_opus: "圣夜小禾一图流"}
+
+    assert bili_sync.sync_discoveries(ROOT, tmp_path, aliases={"圣夜小禾": "小禾(圣夜)"}) == 1
+    state = json.loads((tmp_path / "discovery.json").read_text(encoding="utf8"))
+    assert state["pending"] == {}
+    assert state["guides"][new_opus] == {
+        "opus_id": new_opus,
+        "title": "圣夜小禾一图流",
+        "role": "小禾(圣夜)",
+        "element": "wind",
+    }
+    manifest = bili_sync.load_discovered_manifest(ROOT, tmp_path)
+    hits, reason = bgmod.match_guides(manifest, "圣夜小禾攻略", aliases={"圣夜小禾": "小禾(圣夜)"})
+    assert [g["opus_id"] for g in hits] == [new_opus] and reason == ""
+    hits2, reason2 = bgmod.match_guides(manifest, "小禾（圣夜）攻略")
+    assert [g["opus_id"] for g in hits2] == [new_opus] and reason2 == ""
+    assert bili_update._guess_role("圣夜小禾一图流", manifest, aliases={"圣夜小禾": "小禾(圣夜)"}) == "小禾(圣夜)"
+
+
 @pytest.mark.asyncio
 async def test_bili_schedule_shares_worker_and_unload_drains(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     p, _ctx = _make_plugin(tmp_path, what_enabled=False)
@@ -7109,7 +7179,7 @@ async def test_bili_schedule_shares_worker_and_unload_drains(tmp_path: Path, mon
     release = threading.Event()
     calls = []
 
-    def worker(plugin_dir, data_dir, should_stop):
+    def worker(plugin_dir, data_dir, should_stop, aliases):
         calls.append(data_dir)
         entered.set()
         if not release.wait(5):

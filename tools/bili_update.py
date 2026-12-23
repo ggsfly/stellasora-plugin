@@ -31,13 +31,16 @@ import argparse
 import json
 import sys
 import time
+import tomllib
 
 from bili_guides import (  # noqa: E402
+    DEFAULT_ROLE_ALIASES,
     BiliGuideError,
     _UA,
     _normalize_role,
     fetch_opus_detail,
     load_manifest,
+    normalize_role_aliases,
 )
 from net_common import HttpBytesError as _HttpBytesError, read_http_bytes as _read_http_bytes  # noqa: E402
 
@@ -109,17 +112,18 @@ def _item_to_candidate(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {"opus_id": opus_id, "content": str(item.get("content") or "").strip()}
 
 
-def _guess_role(title: str, manifest: Dict[str, Any]) -> str:
+def _guess_role(
+    title: str,
+    manifest: Dict[str, Any],
+    aliases: Optional[Dict[str, str]] = None,
+) -> str:
     """按标题猜角色名（仅用于报告，人工确认时参考）。猜不出返回空串。
 
-    命中 role_aliases 的 B 站叫法会归一到我方规范名（否则贴进清单会与 roles
-    快照对不上）。
+    命中 [overrides.aliases] 的 B 站叫法会归一到我方规范名（否则贴进清单会与
+    roles 快照对不上）。
     """
     canonical = {_normalize_role(str(r["name"])): str(r["name"]) for r in manifest.get("roles") or []}
-    alias_map = {
-        _normalize_role(str(k)): _normalize_role(str(v))
-        for k, v in (manifest.get("role_aliases") or {}).items()
-    }
+    alias_map = normalize_role_aliases(aliases if aliases is not None else DEFAULT_ROLE_ALIASES)
     known = set(canonical) | set(alias_map)
     norm_title = _normalize_role(title)
     # 长名优先，避免"科洛妮丝"抢占"科洛妮丝(新春)"
@@ -128,6 +132,29 @@ def _guess_role(title: str, manifest: Dict[str, Any]) -> str:
             resolved = alias_map.get(name, name)
             return canonical.get(resolved, resolved)
     return ""
+
+
+def load_config_aliases(plugin_dir: Path) -> Dict[str, str]:
+    """读取运行时 config.toml 的 [overrides.aliases]；缺省时使用内置默认译名。"""
+    aliases = dict(DEFAULT_ROLE_ALIASES)
+    config_path = plugin_dir / "config.toml"
+    if not config_path.is_file():
+        return aliases
+    try:
+        with config_path.open("rb") as file_obj:
+            config_data = tomllib.load(file_obj)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise BiliGuideError(f"插件配置读取失败: {config_path}: {exc}") from exc
+    overrides = config_data.get("overrides")
+    entries = overrides.get("aliases") if isinstance(overrides, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict):
+                alias = str(entry.get("alias") or "").strip()
+                official = str(entry.get("official") or "").strip()
+                if alias and official:
+                    aliases[alias] = official
+    return normalize_role_aliases(aliases)
 
 
 def _is_suspicious(title: str, role: str) -> bool:
@@ -277,7 +304,12 @@ def scan_new_ids(
     raise BiliGuideError("未确认猫猫球增量扫描边界，未推进锚点")
 
 
-def verify_ids(ids: List[str], manifest: Dict[str, Any], proxy_url: Optional[str] = None) -> int:
+def verify_ids(
+    ids: List[str],
+    manifest: Dict[str, Any],
+    proxy_url: Optional[str] = None,
+    aliases: Optional[Dict[str, str]] = None,
+) -> int:
     """按 opus_id 逐条核验（走详情接口），输出可粘贴的清单片段。"""
     ok = 0
     lines: List[str] = []
@@ -288,7 +320,7 @@ def verify_ids(ids: List[str], manifest: Dict[str, Any], proxy_url: Optional[str
             print(f"[FAIL] opus_id={opus_id}: {exc}")
             continue
         title = detail["title"]
-        role = _guess_role(title, manifest)
+        role = _guess_role(title, manifest, aliases)
         element = ""
         for entry in manifest.get("roles") or []:
             if _normalize_role(str(entry.get("name"))) == _normalize_role(role):
@@ -323,9 +355,10 @@ def main() -> int:
     args = parser.parse_args()
 
     manifest = load_manifest(ROOT)
+    config_aliases = load_config_aliases(ROOT)
     if args.ids:
         ids = [x.strip() for x in args.ids.split(",") if x.strip()]
-        return verify_ids(ids, manifest, proxy_url=args.proxy)
+        return verify_ids(ids, manifest, proxy_url=args.proxy, aliases=config_aliases)
 
     known_ids = {str(g["opus_id"]) for g in manifest.get("guides") or []}
 

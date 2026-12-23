@@ -6,7 +6,14 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple
 import json
 import re
 
-from bili_guides import BiliGuideError, BiliNoImages, _apply_role_aliases, _normalize_role, fetch_opus_detail, load_manifest
+from bili_guides import (
+    BiliGuideError,
+    BiliNoImages,
+    _normalize_role,
+    fetch_opus_detail,
+    load_manifest,
+    normalize_role_aliases,
+)
 from bili_update import AUTHOR_UID, scan_new_ids
 from gamekee import ELEMENT_CN, GameKeeError, fetch_traveler_names
 from net_common import atomic_write
@@ -123,9 +130,12 @@ def _fetch_guide_title(opus_id: str) -> str:
 
 def sync_discoveries(
     plugin_dir: Path, data_dir: Path, should_stop: Optional[Callable[[], bool]] = None,
-    *, max_pages: int = _MAX_FEED_PAGES,
+    aliases: Optional[Dict[str, str]] = None, *, max_pages: int = _MAX_FEED_PAGES,
 ) -> int:
-    """一次同步：锚点、待确认项与已收录项在同一个原子提交内推进。"""
+    """一次同步：锚点、待确认项与已收录项在同一个原子提交内推进。
+
+    ``aliases`` 来自插件配置 [overrides.aliases]，用于确认标题中的 B 站叫法。
+    """
     def check_active() -> None:
         if should_stop is not None and should_stop():
             raise BiliGuideError("猫猫球扫描已停止，未提交清单")
@@ -152,7 +162,7 @@ def sync_discoveries(
 
     added = 0
     if pending:
-        aliases = _apply_role_aliases(manifest)
+        role_aliases = normalize_role_aliases(aliases)
         try:
             check_active()
             gamekee, wiki, wiki_index = _traveler_catalog(check_active)
@@ -162,8 +172,8 @@ def sync_discoveries(
                     title = checked_titles[opus_id]
                 else:
                     name = _role_from_title(previous_title)
-                    canonical = aliases.get(name, name)
-                    if not any(aliases.get(label, label) == canonical for label in gamekee | wiki_index.keys()):
+                    canonical = role_aliases.get(name, name)
+                    if not any(role_aliases.get(label, label) == canonical for label in gamekee | wiki_index.keys()):
                         continue
                     title = _fetch_guide_title(opus_id)
                     if not title:
@@ -171,7 +181,7 @@ def sync_discoveries(
                         continue
                     pending[opus_id] = title
                 name = _role_from_title(title)
-                identity = _confirm_traveler(name, aliases, gamekee, wiki, wiki_index)
+                identity = _confirm_traveler(name, role_aliases, gamekee, wiki, wiki_index)
                 if identity is None:
                     continue
                 del pending[opus_id]

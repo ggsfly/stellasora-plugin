@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Dict, FrozenSet, List, Literal, Mapping, Optional, Sequence, Set, Tuple, cast
 from urllib.parse import urlsplit
 import asyncio
 import base64
@@ -64,6 +64,17 @@ _ALBUM_HINT_TEXT = "左右滑动可以查看下一张图！！"
 # 同步钉在 2.23.0）；llm.embed 的 task_name 契约同为该版本能力。
 _TOOL_RPC_TIMEOUT_MS = 90000
 
+
+def _normalize_role_name(name: str) -> str:
+    """角色名归一：全角括号 → 半角括号，供配置迁移查重。"""
+    return name.strip().replace("（", "(").replace("）", ")")
+
+
+def _config_version_tuple(version: str) -> Tuple[int, ...]:
+    """把插件配置版本号解析成整数元组，供内置别名迁移判定。"""
+    return tuple(int(part) for part in version.split("."))
+
+
 # 让插件可以导入 tools/ 下的模块（what_* 模块按需在方法内导入：
 # what_embed 依赖可选的 numpy/faiss，加载期不引入可选的重量级依赖）
 _TOOLS_DIR = Path(__file__).resolve().parent / "tools"
@@ -72,6 +83,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from access import check_permission  # noqa: E402
 from bili_guides import (  # noqa: E402
+    DEFAULT_ROLE_ALIASES,
     BiliGuideError,
     fetch_guide_images as bili_fetch_guide_images,
     match_guides as bili_match_guides,
@@ -222,8 +234,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.6.3",
-        description="配置版本（1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
+        default="1.6.4",
+        description="配置版本（1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
@@ -367,8 +379,9 @@ class OverridesConfig(PluginConfigBase):
         default_factory=lambda: [
             AliasEntry(alias="春科", official="科洛妮丝（新春）"),
             AliasEntry(alias="土", official="地"),
+            *[AliasEntry(alias=alias, official=official) for alias, official in DEFAULT_ROLE_ALIASES.items()],
         ],
-        description="中文别名/俗称→官方中文名映射。用户在群里用简称提问时自动解析到官方角色/术语名。",
+        description="中文别名/俗称→官方中文名映射。查询与猫猫球增量收录共用；配置后在群里用简称提问会自动解析到官方角色/术语名。",
     )
 
 
@@ -398,6 +411,37 @@ class StellaSoraPlugin(MaiBotPlugin):
         overrides 等分区字段；纯静态 cast，运行时行为与基类一致。
         """
         return cast(StellaSoraConfig, super().config)
+
+    def normalize_plugin_config(
+        self, config_data: Optional[Mapping[str, Any]]
+    ) -> Tuple[Dict[str, Any], bool]:
+        """升级旧版配置：把原内置猫猫球译名并入 [overrides.aliases]。"""
+        normalized, changed = super().normalize_plugin_config(config_data)
+        if not isinstance(config_data, Mapping):
+            return normalized, changed
+        plugin_section = config_data.get("plugin")
+        if not isinstance(plugin_section, Mapping):
+            return normalized, changed
+        raw_version = str(plugin_section.get("config_version") or "").strip()
+        if not raw_version or _config_version_tuple(raw_version) >= (1, 6, 4):
+            return normalized, changed
+        overrides = normalized.get("overrides")
+        if not isinstance(overrides, dict):
+            return normalized, changed
+        aliases = overrides.get("aliases")
+        if not isinstance(aliases, list):
+            return normalized, changed
+        existing = {
+            (str(entry.get("alias") or "").strip(), _normalize_role_name(str(entry.get("official") or "")))
+            for entry in aliases
+            if isinstance(entry, Mapping)
+        }
+        added = False
+        for alias, official in DEFAULT_ROLE_ALIASES.items():
+            if (alias, _normalize_role_name(official)) not in existing:
+                aliases.append({"alias": alias, "official": official})
+                added = True
+        return normalized, changed or added
 
     def __init__(self) -> None:
         super().__init__()
@@ -598,7 +642,12 @@ class StellaSoraPlugin(MaiBotPlugin):
         if future is None or future.done():
             # Runner 卸载会直接取消各入口 Task；保留 executor Future 才能确实等到工作线程。
             future = self._bili_sync_future = asyncio.get_running_loop().run_in_executor(
-                None, sync_discoveries, Path(__file__).resolve().parent, self._bili_data_dir(), self._bili_stop.is_set,
+                None,
+                sync_discoveries,
+                Path(__file__).resolve().parent,
+                self._bili_data_dir(),
+                self._bili_stop.is_set,
+                self._resolve_guide_aliases(),
             )
             future.add_done_callback(self._bili_scan_finished)
         return await asyncio.shield(future)

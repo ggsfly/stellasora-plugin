@@ -48,6 +48,13 @@ logger = logging.getLogger("stellasora.bili_guides")
 
 MANIFEST_SCHEMA_VERSION = 1
 
+# 原清单 role_aliases 的内置译名，现作为 [overrides.aliases] 的默认项；
+# 运行时以配置映射为准，配置迁移和独立维护脚本复用这份默认值。
+DEFAULT_ROLE_ALIASES: Dict[str, str] = {
+    "圣夜菈露": "菈露(圣夜)",
+    "埃利诺": "埃莉诺",
+}
+
 _OPUS_DETAIL_HOST = "api.bilibili.com"
 _OPUS_DETAIL_API = f"https://{_OPUS_DETAIL_HOST}/x/polymer/web-dynamic/v1/opus/detail"
 _OPUS_REFERER = "https://www.bilibili.com/opus/"
@@ -160,16 +167,11 @@ def _normalize_role(name: str) -> str:
     return (name or "").strip().replace("（", "(").replace("）", ")")
 
 
-def _apply_role_aliases(manifest: Dict[str, Any]) -> Dict[str, str]:
-    """清单 role_aliases → {B站叫法: 我方规范名}（归一后）。
-
-    B 站与 GameKee 的官方译名有分歧（实机核对：B 站「埃莉诺」= GameKee
-    「埃利诺」；B 站「圣夜菈露」= GameKee「菈露（圣夜）」）。清单显式记录映射，
-    不在代码里硬编码译名差异。
-    """
+def normalize_role_aliases(aliases: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """把别名映射归一为 {B站叫法: 我方规范名}（全角括号→半角）。"""
     return {
         _normalize_role(str(k)): _normalize_role(str(v))
-        for k, v in (manifest.get("role_aliases") or {}).items()
+        for k, v in (aliases or {}).items()
         if k and v
     }
 
@@ -185,7 +187,7 @@ def match_guides(
     """按用户问题匹配清单内的攻略条目。
 
     返回 (命中的 guide 列表, miss_reason)。匹配口径与 GameKee 源保持一致：
-    1. 别名归一（config alias→official，再叠清单 role_aliases 的 B 站译名映射）；
+    1. 别名归一（config [overrides.aliases] 的 alias→official）；
     2. 角色命中优先于属性：清单 role 出现在问句中，或问句角色词与 role 互
        为前缀（"科洛妮丝" ↔ "科洛妮丝新春"）；分篇按 `·分篇` 后缀处理——
        问句点名某篇时，条目自身必须带 `·` 分篇标记且分篇名被点名（无 `·` 的
@@ -205,9 +207,6 @@ def match_guides(
     for alias, official in alias_map.items():
         if alias in q_norm:
             q_norm = q_norm.replace(alias, official)
-    for alias, official in _apply_role_aliases(manifest).items():
-        if alias in _normalize_role(q_norm):
-            q_norm = _normalize_role(q_norm).replace(alias, official)
 
     candidates = [
         g for g in (manifest.get("guides") or [])

@@ -55,10 +55,6 @@
     {"name": "埃莉诺", "element": "wind"},
     {"name": "艾蕾", "element": "water"}
   ],
-  "role_aliases": {
-    "圣夜菈露": "菈露(圣夜)",
-    "埃利诺": "埃莉诺"
-  },
   "guides": [
     {"opus_id": "1270198910947688484", "title": "优叶一图流", "role": "优叶", "element": "earth"},
     {"opus_id": "1261231689288384521", "title": "尘沙（源初）一图流", "role": "尘沙(源初)", "element": "light"},
