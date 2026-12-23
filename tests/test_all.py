@@ -4382,7 +4382,7 @@ async def section_declaration(runtime: FakeRuntime) -> None:
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
           and cfg.what.embedding_enabled is True)
     check("W0j 配置版本升级，默认 both，旧 replyer 转为 both",
-          cfg.plugin.config_version == "1.6.5" and cfg.what.reply_mode == "both"
+          cfg.plugin.config_version == "1.6.4" and cfg.what.reply_mode == "both"
           and plug.StellaSoraConfig.model_validate({"what": {"reply_mode": "replyer"}}).what.reply_mode == "both",
           cfg.plugin.config_version)
     default_alias_pairs = {(entry.alias, entry.official) for entry in cfg.overrides.aliases}
@@ -4401,7 +4401,7 @@ async def section_declaration(runtime: FakeRuntime) -> None:
                ("春科", "科洛妮丝（新春）")} <= migrated_pairs,
           f"{sorted(migrated_pairs)}")
     new_cfg = {
-        "plugin": {"config_version": "1.6.5"},
+        "plugin": {"config_version": "1.6.4"},
         "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
     }
     normalized_new, _ = plug.StellaSoraPlugin().normalize_plugin_config(new_cfg)
@@ -4409,15 +4409,6 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     check("W0j4 新版本配置不再强行补回已删除的内置别名",
           ("圣夜菈露", "菈露(圣夜)") not in new_pairs and ("圣夜小禾", "小禾(圣夜)") not in new_pairs,
           f"{sorted(new_pairs)}")
-    prev_cfg = {
-        "plugin": {"config_version": "1.6.4"},
-        "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
-    }
-    migrated_prev, _ = plug.StellaSoraPlugin().normalize_plugin_config(prev_cfg)
-    prev_pairs = {(entry["alias"], entry["official"]) for entry in migrated_prev["overrides"]["aliases"]}
-    check("W0j5 1.6.4 旧配置升级补入圣夜小禾默认别名",
-          ("圣夜小禾", "小禾(圣夜)") in prev_pairs,
-          f"{sorted(prev_pairs)}")
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])

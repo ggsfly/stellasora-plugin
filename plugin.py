@@ -65,11 +65,6 @@ _ALBUM_HINT_TEXT = "左右滑动可以查看下一张图！！"
 _TOOL_RPC_TIMEOUT_MS = 90000
 
 
-def _normalize_role_name(name: str) -> str:
-    """角色名归一：全角括号 → 半角括号，供配置迁移查重。"""
-    return name.strip().replace("（", "(").replace("）", ")")
-
-
 def _config_version_tuple(version: str) -> Tuple[int, ...]:
     """把插件配置版本号解析成整数元组，供内置别名迁移判定。"""
     return tuple(int(part) for part in version.split("."))
@@ -83,10 +78,11 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from access import check_permission  # noqa: E402
 from bili_guides import (  # noqa: E402
-    DEFAULT_ROLE_ALIASES,
     BiliGuideError,
+    DEFAULT_ROLE_ALIASES,
     fetch_guide_images as bili_fetch_guide_images,
     match_guides as bili_match_guides,
+    normalize_role_aliases,
 )
 from bili_sync import load_discovered_manifest, sync_discoveries  # noqa: E402
 from gamekee import (  # noqa: E402
@@ -234,8 +230,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.6.5",
-        description="配置版本（1.6.5=默认别名新增圣夜小禾；1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
+        default="1.6.4",
+        description="配置版本（1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
@@ -423,22 +419,20 @@ class StellaSoraPlugin(MaiBotPlugin):
         if not isinstance(plugin_section, Mapping):
             return normalized, changed
         raw_version = str(plugin_section.get("config_version") or "").strip()
-        if not raw_version or _config_version_tuple(raw_version) >= (1, 6, 5):
+        if not raw_version or _config_version_tuple(raw_version) >= (1, 6, 4):
             return normalized, changed
         overrides = normalized.get("overrides")
-        if not isinstance(overrides, dict):
-            return normalized, changed
-        aliases = overrides.get("aliases")
+        aliases = overrides.get("aliases") if isinstance(overrides, dict) else None
         if not isinstance(aliases, list):
             return normalized, changed
-        existing = {
-            (str(entry.get("alias") or "").strip(), _normalize_role_name(str(entry.get("official") or "")))
+        existing = normalize_role_aliases({
+            str(entry.get("alias") or ""): str(entry.get("official") or "")
             for entry in aliases
             if isinstance(entry, Mapping)
-        }
+        })
         added = False
         for alias, official in DEFAULT_ROLE_ALIASES.items():
-            if (alias, _normalize_role_name(official)) not in existing:
+            if alias not in existing:
                 aliases.append({"alias": alias, "official": official})
                 added = True
         return normalized, changed or added
