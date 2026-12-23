@@ -4382,12 +4382,12 @@ async def section_declaration(runtime: FakeRuntime) -> None:
           cfg.what.enabled is False and cfg.what.stale_warn_hours == 168
           and cfg.what.embedding_enabled is True)
     check("W0j 配置版本升级，默认 both，旧 replyer 转为 both",
-          cfg.plugin.config_version == "1.6.4" and cfg.what.reply_mode == "both"
+          cfg.plugin.config_version == "1.6.5" and cfg.what.reply_mode == "both"
           and plug.StellaSoraConfig.model_validate({"what": {"reply_mode": "replyer"}}).what.reply_mode == "both",
           cfg.plugin.config_version)
     default_alias_pairs = {(entry.alias, entry.official) for entry in cfg.overrides.aliases}
-    check("W0j2 [overrides.aliases] 默认包含两条原猫猫球内置译名",
-          {("圣夜菈露", "菈露(圣夜)"), ("埃利诺", "埃莉诺")} <= default_alias_pairs,
+    check("W0j2 [overrides.aliases] 默认包含三条猫猫球内置译名",
+          {("圣夜菈露", "菈露(圣夜)"), ("埃利诺", "埃莉诺"), ("圣夜小禾", "小禾(圣夜)")} <= default_alias_pairs,
           f"{sorted(default_alias_pairs)}")
     old_cfg = {
         "plugin": {"config_version": "1.6.3"},
@@ -4397,17 +4397,27 @@ async def section_declaration(runtime: FakeRuntime) -> None:
     migrated_pairs = {(entry["alias"], entry["official"]) for entry in migrated["overrides"]["aliases"]}
     check("W0j3 旧配置升级补齐内置猫猫球译名且保留已有别名",
           migrated_changed
-          and {("圣夜菈露", "菈露(圣夜)"), ("埃利诺", "埃莉诺"), ("春科", "科洛妮丝（新春）")} <= migrated_pairs,
+          and {("圣夜菈露", "菈露(圣夜)"), ("埃利诺", "埃莉诺"), ("圣夜小禾", "小禾(圣夜)"),
+               ("春科", "科洛妮丝（新春）")} <= migrated_pairs,
           f"{sorted(migrated_pairs)}")
     new_cfg = {
-        "plugin": {"config_version": "1.6.4"},
+        "plugin": {"config_version": "1.6.5"},
         "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
     }
     normalized_new, _ = plug.StellaSoraPlugin().normalize_plugin_config(new_cfg)
     new_pairs = {(entry["alias"], entry["official"]) for entry in normalized_new["overrides"]["aliases"]}
     check("W0j4 新版本配置不再强行补回已删除的内置别名",
-          ("圣夜菈露", "菈露(圣夜)") not in new_pairs,
+          ("圣夜菈露", "菈露(圣夜)") not in new_pairs and ("圣夜小禾", "小禾(圣夜)") not in new_pairs,
           f"{sorted(new_pairs)}")
+    prev_cfg = {
+        "plugin": {"config_version": "1.6.4"},
+        "overrides": {"aliases": [{"alias": "春科", "official": "科洛妮丝（新春）"}]},
+    }
+    migrated_prev, _ = plug.StellaSoraPlugin().normalize_plugin_config(prev_cfg)
+    prev_pairs = {(entry["alias"], entry["official"]) for entry in migrated_prev["overrides"]["aliases"]}
+    check("W0j5 1.6.4 旧配置升级补入圣夜小禾默认别名",
+          ("圣夜小禾", "小禾(圣夜)") in prev_pairs,
+          f"{sorted(prev_pairs)}")
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
@@ -7154,7 +7164,9 @@ def test_bili_sync_uses_config_aliases(tmp_path: Path, monkeypatch: pytest.Monke
     state = json.loads((tmp_path / "discovery.json").read_text(encoding="utf8"))
     assert state["pending"] == {new_opus: "圣夜小禾一图流"}
 
-    assert bili_sync.sync_discoveries(ROOT, tmp_path, aliases={"圣夜小禾": "小禾(圣夜)"}) == 1
+    default_aliases = {entry.alias: entry.official for entry in plug.StellaSoraConfig().overrides.aliases}
+    assert default_aliases["圣夜小禾"] == "小禾(圣夜)"
+    assert bili_sync.sync_discoveries(ROOT, tmp_path, aliases=default_aliases) == 1
     state = json.loads((tmp_path / "discovery.json").read_text(encoding="utf8"))
     assert state["pending"] == {}
     assert state["guides"][new_opus] == {
@@ -7164,11 +7176,11 @@ def test_bili_sync_uses_config_aliases(tmp_path: Path, monkeypatch: pytest.Monke
         "element": "wind",
     }
     manifest = bili_sync.load_discovered_manifest(ROOT, tmp_path)
-    hits, reason = bgmod.match_guides(manifest, "圣夜小禾攻略", aliases={"圣夜小禾": "小禾(圣夜)"})
+    hits, reason = bgmod.match_guides(manifest, "圣夜小禾攻略", aliases=default_aliases)
     assert [g["opus_id"] for g in hits] == [new_opus] and reason == ""
     hits2, reason2 = bgmod.match_guides(manifest, "小禾（圣夜）攻略")
     assert [g["opus_id"] for g in hits2] == [new_opus] and reason2 == ""
-    assert bili_update._guess_role("圣夜小禾一图流", manifest, aliases={"圣夜小禾": "小禾(圣夜)"}) == "小禾(圣夜)"
+    assert bili_update._guess_role("圣夜小禾一图流", manifest) == "小禾(圣夜)"
 
 
 @pytest.mark.asyncio

@@ -114,7 +114,7 @@ git clone https://github.com/ggsfly/stellasora-plugin.git ggsfly_stellasora-plug
 ```toml
 [plugin]
 enabled = true
-config_version = "1.6.4"
+config_version = "1.6.5"
 
 [access_control]
 mode = "off"          # 可选: "off" / "whitelist" / "blacklist"
@@ -136,6 +136,10 @@ official = "菈露(圣夜)"
 [[overrides.aliases]]
 alias = "埃利诺"
 official = "埃莉诺"
+
+[[overrides.aliases]]
+alias = "圣夜小禾"
+official = "小禾(圣夜)"
 
 [leaderboard]
 ttl_minutes = 10      # 榜单正文缓存有效期（分钟）；0 表示每次非去重调用均刷新
@@ -164,7 +168,7 @@ embedding_enabled = true # 是否启用向量混合检索
 | `[how] source` | `"gamekee"` | 攻略来源：`gamekee` 含队伍码、`bili` 为猫猫球 B 站图、`all` 双源同时查询 |
 | `[leaderboard] ttl_minutes` | `10` | 榜单正文缓存时长；同一聊天流同一榜在确认送达后约 10 秒内会自动去重 |
 | `[what] enabled` | `false` | 启用后仅开放工具能力，不会自动联网建库，仍需操作员执行 `/st_update` |
-| `[[overrides.aliases]]` | `春科`、`土`、`圣夜菈露`、`埃利诺` | 玩家常用俗称到官方译名的映射，查询与猫猫球增量收录共用；支持自由追加，如 `圣夜小禾 → 小禾(圣夜)` |
+| `[[overrides.aliases]]` | `春科`、`土`、`圣夜菈露`、`埃利诺`、`圣夜小禾` | 玩家常用俗称到官方译名的映射，查询与猫猫球增量收录共用；支持自由追加 |
 
 > **代理隔离提醒**：`[leaderboard] proxy` 仅用于排行榜数据源（`ssleaderboard`），**留空即强制直连，不会读取系统的 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量**。若你的部署环境需要代理才能访问排行榜接口，请在此项显式填写代理地址；`xtlrwiki`、GameKee 与 B 站攻略源仍正常遵循系统环境变量代理（无则直连）。
 

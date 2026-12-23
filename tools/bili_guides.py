@@ -53,6 +53,7 @@ MANIFEST_SCHEMA_VERSION = 1
 DEFAULT_ROLE_ALIASES: Dict[str, str] = {
     "圣夜菈露": "菈露(圣夜)",
     "埃利诺": "埃莉诺",
+    "圣夜小禾": "小禾(圣夜)",
 }
 
 _OPUS_DETAIL_HOST = "api.bilibili.com"

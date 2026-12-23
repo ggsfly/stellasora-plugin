@@ -234,8 +234,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(default=True, description="是否启用插件")
     config_version: str = Field(
-        default="1.6.4",
-        description="配置版本（1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
+        default="1.6.5",
+        description="配置版本（1.6.5=默认别名新增圣夜小禾；1.6.4=内置猫猫球译名迁入 [overrides.aliases]；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
         "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
         "1.4.1=新增 [leaderboard] render_images 开关）",
@@ -423,7 +423,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         if not isinstance(plugin_section, Mapping):
             return normalized, changed
         raw_version = str(plugin_section.get("config_version") or "").strip()
-        if not raw_version or _config_version_tuple(raw_version) >= (1, 6, 4):
+        if not raw_version or _config_version_tuple(raw_version) >= (1, 6, 5):
             return normalized, changed
         overrides = normalized.get("overrides")
         if not isinstance(overrides, dict):
