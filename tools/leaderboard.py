@@ -2,19 +2,17 @@
 """当期排行榜数据层（自 tools/service.py 与 tools/fetcher_stelladb.py 原样迁出）。
 
 1.5.0 重写：榜单的赛季指针、BB meta 降级、FE 未开榜判定、TTL 瘦身缓存、
-下载与瘦身落盘全部集中到本模块，语义零变化。渲染层（1.4.x 的文本转发节点）
-留在 tools/service.py 直到步骤 5 切换，届时本模块只提供数据。
+下载与瘦身落盘、跨服汇总与文字榜组装全部集中在本模块。
 
 上游：AutumnVN/ssleaderboard（GitHub raw）。缓存目录由调用方显式传入，
 1.5.0 起活动榜单缓存位于 <data_dir>/leaderboard/（旧 offline/ssleaderboard/
-不再读写）。渲染层在 tools/leaderboard_render.py（本模块纯数据）。
+不再读写）。
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-import hashlib
 import json
 import logging
 import re
@@ -88,37 +86,13 @@ def region_hint() -> str:
 
 
 def format_fetch_time(fetched_at: float) -> str:
-    """抓取时刻 → 时间文本（图片榜 meta 与文字榜表头共用，`MM-DD HH:MM`，24 小时制）。
+    """抓取时刻 → 时间文本（文字榜表头用，`MM-DD HH:MM`，24 小时制）。
 
-    相对时间每分钟都在变：同一份缓存数据在 TTL 内会渲染出逐分钟不同的图，既
-    浪费渲染也让"同数据同图"不成立。只显示到分钟则数据不变文本不变，渲染输入
-    随之完全一致。始终带日期：跨午夜后仍能看出数据是哪天抓的（当天折叠成
-    HH:MM 会让昨天的榜单看起来像刚抓的）。
+    相对时间每分钟都在变：同一份缓存数据在 TTL 内会生成逐分钟不同的表头。
+    只显示到分钟则数据不变文本不变。始终带日期：跨午夜后仍能看出数据是哪天
+    抓的（当天折叠成 HH:MM 会让昨天的榜单看起来像刚抓的）。
     """
     return time.strftime("%m-%d %H:%M", time.localtime(fetched_at))
-
-
-def board_fingerprint(cn_data: Dict[str, Any]) -> str:
-    """国服榜单数据指纹（total + 每名 rank/id/name/score）。
-
-    用于判断"这份数据是否与上次渲染时完全相同"：配合精确时间戳（同数据 →
-    同 HTML → 同图），指纹相同即可直接复用上次的渲染结果。昵称必须入指纹：
-    上游同一分钟内改名时 rank/id/score 全同，缺昵称会复用出旧昵称的图。
-
-    序列化用 JSON 数组而非 `|` 拼接：昵称是自由文本，任何分隔符都可能出现在
-    昵称里，拼接会产生"不同数据同指纹"的切分歧义（JSON 会正确转义）。
-    """
-    top = cn_data.get("top") or []
-    payload = [
-        int(cn_data.get("total") or 0),
-        [
-            [e.get("rank"), e.get("id"), e.get("name"), e.get("score")]
-            for e in top
-        ],
-    ]
-    return hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
 
 
 def load_top(
@@ -153,7 +127,7 @@ def load_top(
 def extract_board_top(raw: Any) -> Optional[Dict[str, Any]]:
     """从赛季原始 JSON 提取玩家榜瘦身结构。
 
-    只保留渲染所需字段（各服 total / last_refresh / top 的 rank/id/name/score），
+    只保留文字榜展示所需字段（各服 total / last_refresh / top 的 rank/id/name/score），
     丢弃 Potentials/Notes/队伍明细等大体积字段与 Usage* 预聚合。
     结构不符（缺 region 或全空）返回 None。
     """
@@ -193,7 +167,8 @@ def build_all_region(regions: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     上游 {sid}.json 只给单服分区，不再提供 all；这里把所有非 all 分区的
     top 合并后按 score 降序排列。同分并列同一名次，下一名次取排序后的
     序号（1、1、3 口径）；总人数为各区 total 之和，更新时间取各区
-    last_refresh 的最大值。没有任何可合并条目时返回 None。
+    last_refresh 的最大值。每个合并条目保留来源区服 `region`，供展示标注。
+    没有任何可合并条目时返回 None。
     """
     rows: List[Dict[str, Any]] = []
     total = 0
@@ -206,7 +181,7 @@ def build_all_region(regions: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         for entry in region_data.get("top") or []:
             if not isinstance(entry, dict):
                 continue
-            rows.append(dict(entry))
+            rows.append({**entry, "region": key})
     if not rows:
         return None
 
@@ -416,7 +391,7 @@ def fetch_leaderboard_board(
     return slim, "ok"
 
 
-# ===== 渲染层（1.4.x 文本节点；步骤 5 切换图片渲染后本段被 leaderboard_render 取代）=====
+# ===== 文字榜组装（合并转发文本节点）=====
 
 
 def resolve_current_board(
@@ -465,7 +440,7 @@ def _fetch_board_snapshot(
     返回两种形态：
     - {"error": 用户可见文案}：指针缺失以外的一切终态失败，调用方直接抛出；
     - {"data", "fetched_at", "stale"}：数据 + **绝对抓取时刻** + 本次是否降级。
-    fetched_at 是绝对时间而非 age：同一份快照被多个区服消费时，各服渲染出的
+    fetched_at 是绝对时间而非 age：同一份快照被多个区服消费时，各服表头给出的
     "更新于"必须指向同一个时刻，用 age 会在跨分钟时各自漂移。
     磁盘路径的 fetched_at 直接用落盘时间戳（不再减时钟）：陈旧降级时既不能把
     刷新失败的等待算进抓取时刻，也不能因读盘与比较相隔而偏几秒。
@@ -512,7 +487,7 @@ def load_board_for_render(
     header 只含模式与赛季，服务器标识由排版层按 region 决定（国服保持原样）。
 
     第三项返回的是 **绝对抓取时刻**（`time.time()` 量纲）而不是"距今秒数"：
-    调用方要把它带过 `await to_thread` 与渲染，用 age 反推会在交接/渲染期间
+    调用方要把它带过 `await to_thread` 与文字榜组装，用 age 反推会在交接/组装期间
     漂移，同一份共享快照会被多个区服显示成不同的"更新于"。
 
     `cache` 由调用方在一次请求内跨区服复用：命中时直接用其中的快照，
@@ -589,17 +564,17 @@ def render_text_board_nodes(
     *,
     region: str = DEFAULT_REGION,
 ) -> List[Dict[str, Any]]:
-    """指定区服榜单 → 文字合并转发节点（1.4.x 旧格式原样复刻，供 render_images=false）。
+    """指定区服榜单 → 文字合并转发节点（唯一输出形态；跨服总榜带来源区服标记）。
 
     表头节点 1 条写实际条数（赛季初上游 top 可能不足 100，写死 Top100 会失真）；
-    其后每 25 名一节点，首行"第 X–Y 名"，每行 `{score:,} ｜ #{rank} {name}`。
+    其后每 25 名一节点，首行"第 X–Y 名"，每行 `{score:,} ｜ #{rank} {name}`；
+    跨服总榜的合并条目带来源区服，显示为 `（CN）` 等区服代码。
     排名不补零、分数完整千分位（用户红线：禁"万"缩写）。
     数据行"分数先行"：QQ 纯文本非等宽字体下三列无法对齐，分数固定行首让
     长短昵称不影响分数位置，扫读以分数锚点。
-    表头"更新于"与图片版同口径（精确到分，format_fetch_time）——相对时间
-    会让同一份缓存在不同时刻渲染出不同标题，两版口径统一后互相比对一致。
-    fetched_at 是**绝对抓取时刻**（不是距今秒数）：多服共用同一快照时各服表头
-    必须指向同一时刻，用 age 会在渲染跨分钟时漂移。
+    表头"更新于"精确到分（format_fetch_time）——相对时间会让同一份缓存在
+    不同时刻生成不同标题。fetched_at 是**绝对抓取时刻**（不是距今秒数）：
+    多服共用同一快照时各服表头必须指向同一时刻，用 age 会跨分钟漂移。
     国服表头保持 1.4.x 原样（既有截图与断言不变），其它区服把"国服"换成区服名。
     """
     top = region_data.get("top") or []
@@ -617,6 +592,10 @@ def render_text_board_nodes(
             rank = entry.get("rank")
             # 昵称里的换行/制表符折成行内空格：一行一人，防止拆成多行破坏"第 X–Y 名"块结构
             name = re.sub(r"[\r\n\t]+", " ", str(entry.get("name") or "?")).strip() or "?"
+            # 跨服总榜合并条目带来源区服；单服榜条目没有 region，不追加标记。
+            region_code = str(entry.get("region") or "").strip().upper()
+            if region_code:
+                name = f"{name}（{region_code}）"
             score = int(entry.get("score") or 0)
             lines.append(f"{score:,} ｜ #{rank} {name}")
         nodes.append(_lb_text_node("\n".join(lines)))

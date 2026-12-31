@@ -1,10 +1,10 @@
 """星塔旅人（Stella Sora）攻略与排行榜插件
 
-攻略源 GameKee（一图流攻略原图直发）/ 猫猫球（B站），资料查询为 GameKee + xtlrwiki 双源，榜单经 ssleaderboard 图片化：
+攻略源 GameKee（一图流攻略原图直发）/ 猫猫球（B站），资料查询为 GameKee + xtlrwiki 双源，榜单经 ssleaderboard 文字化：
   - stellasora_how  Tool  一图流攻略查询（六属性 24 角色小节，合并转发）
   - stellasora_what Tool  客观资料查询（GameKee + xtlrwiki 双源，按事实来源标注出处；默认关闭，回复器整理或原文合并转发）
   - stellasora_leaderboard Tool 自然语言查榜（当期整榜直发，可指定区服）
-  - /st_bb・/st_fe   Command  当期整榜图片（国服默认，可加区服参数如 `/st_bb 日服`）
+  - /st_bb・/st_fe   Command  当期整榜文字（国服默认，可加区服参数如 `/st_bb 日服`）
   - /st_update      Command  强刷两榜 + 探查攻略源（操作员；what 开启时另起一路建库）
   - /st_status      Command  查看插件版本、配置、攻略/榜单缓存及检索模式状态（操作员）
 
@@ -97,8 +97,6 @@ from leaderboard import (  # noqa: E402
     DEFAULT_REGION,
     LB_REGION_CN,
     BoardUnavailable,
-    board_fingerprint,
-    format_fetch_time,
     load_board_for_render,
     normalize_region,
     refresh_board_for_update,
@@ -107,7 +105,6 @@ from leaderboard import (  # noqa: E402
     render_text_board_nodes,
     resolve_current_board,
 )
-from leaderboard_render import build_board_pages, render_board_pages  # noqa: E402
 
 logger = logging.getLogger("stellasora.plugin")
 
@@ -142,8 +139,8 @@ class _LbDelivery:
     """一次榜单投递的最终结果（命令/工具/去重等待者共享同一份）。
 
     - ok=True 仅表示榜单或查询提示已被宿主确认发出（或命中已确认发出的去重）；
-    - kind：board 整榜 / notice 未开榜等查询提示 / render_notice 渲染失败提示 /
-      dedup 同流近期已处理 / error 其余失败。
+     - kind：board 整榜 / notice 未开榜等查询提示 / dedup 同流近期已处理 /
+       error 其余失败。
     """
 
     ok: bool
@@ -233,8 +230,7 @@ class PluginSectionConfig(PluginConfigBase):
         default="1.6.4",
         description="配置版本（1.6.4=内置猫猫球译名迁入 [overrides.aliases]、资料回复模式默认改为 planner；1.6.3=移除仅回复器模式；1.6.2=扩展资料回复模式；1.6.1=新增资料回复模式；1.6.0=新增 [what] embedding_enabled 开关；"
         "1.5.0=新增 [what] 资料查询开关与 stale_warn_hours；"
-        "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy；"
-        "1.4.1=新增 [leaderboard] render_images 开关）",
+        "1.4.2=新增 [how] 攻略来源开关与 [leaderboard] proxy）",
     )
 
 
@@ -271,11 +267,6 @@ class LeaderboardConfig(PluginConfigBase):
         description="排行榜正文瘦身缓存有效期（分钟），对 /st_bb・/st_fe 与 stellasora_leaderboard 工具通用："
         "有效期内直读本地缓存，不重复拉榜单正文（赛季指针通常仍会向上游查询）；"
         "上游约每 5 分钟滚动更新一次，0=每次非去重调用都强制刷新榜单正文",
-    )
-    render_images: bool = Field(
-        default=True,
-        description="/st_bb・/st_fe 与 stellasora_leaderboard 工具共用的发送形态：开启=渲染图片榜单（合并转发）；"
-        "关闭=纯文字榜单（合并转发，每 25 名一节点）",
     )
     proxy: str = Field(
         default="",
@@ -467,12 +458,9 @@ class StellaSoraPlugin(MaiBotPlugin):
         self._gamekee_waiter_phase: str = ""  # waiter 阶段标记（boot=可接管 / normal=保持排程）
         self._gamekee_commit_lock = threading.Lock()  # 提交与卸载互斥（晚写守卫，P2）
         self._gamekee_probe_generation = 0  # 卸载/重载代际标记：旧线程结果不得发布
-        # 榜单渲染复用：key=(sid, 数据指纹) → 分页 PNG base64 列表。精确时间戳让
-        # 同数据渲染出同图，TTL 内重复 /st_bb 直接复用上次结果。只留最近一次。
-        self._lb_render_cache: Optional[Tuple[str, List[str]]] = None
         # 榜单投递去重（命令与工具共用，键 = (真实 stream_id, mode, region)，不含用户 ID）：
         # 在飞任务让并发请求等同一笔最终发送结果；确认发出后写 monotonic 截止，
-        # 窗口内的重复请求零取数/零渲染/零发送。键带 region：同一句话里问日服和国服
+        # 窗口内的重复请求零取数/零发送。键带 region：同一句话里问日服和国服
         # 是两件不同的事，按两元组去重会让后者被当成重复吃掉。仅内存，卸载即清。
         self._lb_inflight: Dict[Tuple[str, str, str], asyncio.Task[_LbDelivery]] = {}
         self._lb_recent: Dict[Tuple[str, str, str], float] = {}
@@ -722,7 +710,6 @@ class StellaSoraPlugin(MaiBotPlugin):
         self._what_evidence_refs.clear()
         self._what_rag_epoch += 1
         self._what_last_rag_status = None
-        self._lb_render_cache = None
         # 在飞的榜单投递随卸载取消并等待收敛，防止卸载后继续取数/发送
         lb_tasks = [t for t in self._lb_inflight.values() if not t.done()]
         for lb_task in lb_tasks:
@@ -2847,7 +2834,7 @@ class StellaSoraPlugin(MaiBotPlugin):
 
     # 榜单工具（stellasora_leaderboard）与 /st_bb・/st_fe 共用 _deliver_lb_board：用户问到哪个榜，
     # 就把整榜直发到当前聊天，回执不带名次文本；因此 planner 只需单独调用、无需另行回复。
-    # 冷路径含赛季指针 + 约 20MB 榜单正文 + 渲染 + 发送，宿主默认 60s 工具预算偏紧，
+    # 冷路径含赛季指针 + 约 20MB 榜单正文 + 拼文字节点 + 发送，宿主默认 60s 工具预算偏紧，
     # 故与 how/what 一致显式上报 _TOOL_RPC_TIMEOUT_MS。这只是上报的预算、不是端到端
     # 保证：宿主侧超时后本次调用失败，已在飞的那笔投递不受取消影响仍会跑完，
     # 同流重复调用会等同一笔结果而不是再拉一次。
@@ -2886,7 +2873,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         """榜单自然语言入口：先鉴权，再校验 mode/servers 与发送流，最后走命令同款投递体。
 
         校验顺序决定副作用边界：平台/名单/参数/流任一不满足都发生在去重状态与
-        榜单取数之前，未授权聊天即使命中去重也只会收到拒绝，不会取数、渲染或发送；
+        榜单取数之前，未授权聊天即使命中去重也只会收到拒绝，不会取数或发送；
         平台未知时可能先发一次会话反查（与其它入口同口径）。mode/servers 只接受
         枚举值，不从自然语言猜；失败不带 stop_after_execution，由 planner 告知用户。
 
@@ -2914,7 +2901,7 @@ class StellaSoraPlugin(MaiBotPlugin):
 
         board_mode = mode.strip().lower()
         # 按投递结果分三类汇报，不把不同失败原因压成一句"没榜"：
-        # sent=确实发出整榜；noted=发了提示但没出榜（未开榜/无数据/渲染失败各自原因
+        # sent=确实发出整榜；noted=发了提示但没出榜（未开榜/无数据/数据异常各自原因
         # 已作为提示发到群里）；dup=本流近期刚处理过。unfailed=投递失败。
         sent: List[str] = []
         noted: List[str] = []
@@ -3031,7 +3018,7 @@ class StellaSoraPlugin(MaiBotPlugin):
         raw_args = matched_groups.get("args") if matched_groups is not None else None
         region, problem = self._parse_lb_region_arg(raw_args)
         if problem is not None:
-            # 解析失败发生在取数/渲染/写去重之前，只发一条提示
+            # 解析失败发生在取数/写去重之前，只发一条提示
             failure = await self._send_lb_text(problem, effective_stream_id, "排行榜参数提示")
             if failure is not None:
                 return False, f"星塔旅人排行榜参数提示发送失败: {failure}", 1
@@ -3174,11 +3161,10 @@ class StellaSoraPlugin(MaiBotPlugin):
         shared: Optional["_LbBoardRequest"] = None,
         multi: bool = False,
     ) -> _LbDelivery:
-        """取指定区服的数据 → 按 render_images 开关分流输出 → 发送，返回最终结果。
+        """取指定区服的数据 → 文字榜单合并转发 → 发送，返回最终结果。
 
-        数据层异常（指针缺失/未开榜/该服无数据/拉取失败）走短文本。开关只切换
-        输出形态（render_images=True 图片榜 / False 文字榜），不切换取数与错误
-        处理；渲染失败提示失败不回退文字榜（错误完整暴露，不滥兜底）。
+        数据层异常（指针缺失/未开榜/该服无数据/拉取失败）走短文本；文字榜
+        生成异常同样只发短提示（错误完整暴露，不滥兜底）。
 
         失败文案是固定的用户可见短句：原始异常只进插件日志。返回值同时供命令
         执行摘要与 planner 工具回执使用，异常细节不该出现在其中。
@@ -3188,7 +3174,6 @@ class StellaSoraPlugin(MaiBotPlugin):
         重下约 20MB；共享后一次请求只解一次指针、只取一次数据。
         """
         ttl = int(self.config.leaderboard.ttl_minutes)
-        render_images = bool(self.config.leaderboard.render_images)
         # 榜单代理只作用于 ssleaderboard 上游（空串=强制直连，不读环境变量）
         board_proxy = self.config.leaderboard.proxy
         lb_dir = self._lb_data_dir()
@@ -3214,63 +3199,23 @@ class StellaSoraPlugin(MaiBotPlugin):
             self.ctx.logger.exception("排行榜查询异常: %s", exc)
             return _LbDelivery(False, "星塔旅人排行榜查询失败", 1, "error")
 
-        # 2. 按 render_images 开关组节点：图片榜（HTML 渲染）或文字榜（1.4.x 格式）。
-        # 指纹计算与文字榜组节点同样会读上游字段（如分数被写成非数字），
-        # 与渲染共用同一失败边界：提示发送失败如实上报，成功则只留日志。
+        # 2. 组文字合并转发节点（排行榜唯一输出形态）。
+        # 组节点会读上游字段（如分数被写成非数字），异常统一走短提示。
         try:
-            if render_images:
-                # 复用的依据是"渲染输入完全相同"：sid + 区服 + 精确时间文本 + 数据指纹。
-                # 时间文本必须入键——TTL 过期重拉时抓取时刻会变（即便上游数据没变），
-                # 图上的"更新于"就得跟着更新，否则显示的是上一次的旧时刻。
-                # 区服必须入键：各区榜单的首尾条目与人数可能完全相同，指纹（内容哈希）
-                # 随之相同，但图上标题的区服徽标不同，只按内容复用会复用出别区的图。
-                # 时间文本直接用数据层给的绝对抓取时刻，不再 time.time()-age 反推：
-                # 反推会把"取数到渲染之间"的耗时算进抓取时刻，多服时同一份快照
-                # 会被显示成不同的"更新于"。
-                time_text = format_fetch_time(fetched_at)
-                cache_key = (
-                    f"{prefix}:{sid}:{region}:{time_text}:{board_fingerprint(region_data)}"
-                )
-                cached = self._lb_render_cache
-                if cached is not None and cached[0] == cache_key:
-                    images = cached[1]
-                    self.ctx.logger.info("排行榜渲染复用（渲染输入未变）: %s", cache_key)
-                else:
-                    # 同步 CPU 重活进线程池；渲染本身是宿主 async 能力
-                    pages = await asyncio.to_thread(
-                        build_board_pages, prefix, sid, region_data, time_text, region=region
-                    )
-                    images = await render_board_pages(self, pages)
-                    self._lb_render_cache = (cache_key, images)
-                # 节点只含图片段：赛季标题/总人数/更新时间/页码全部渲染进图本身
-                # （leaderboard_render 的 title + meta + footer），再挂一段文字是重复。
-                # 国服文件名保持旧格式（历史会话/日志按它检索），其它区服带区服码以免混淆。
-                name_suffix = "" if region == DEFAULT_REGION else f"_{region}"
-                nodes = [
-                    {
-                        "nickname": _FORWARD_NICKNAME,
-                        "segments": [
-                            {"type": "image", "content": image_b64,
-                             "filename": f"{prefix}_{sid}{name_suffix}_p{i + 1}.png"},
-                        ],
-                    }
-                    for i, image_b64 in enumerate(images)
-                ]
-            else:
-                nodes = await asyncio.to_thread(
-                    render_text_board_nodes, region_data, header, fetched_at, region=region
-                )
+            nodes = await asyncio.to_thread(
+                render_text_board_nodes, region_data, header, fetched_at, region=region
+            )
         except Exception as exc:
-            self.ctx.logger.exception("排行榜渲染失败: %s", exc)
+            self.ctx.logger.exception("排行榜文字榜生成失败: %s", exc)
             failure = await self._send_lb_text(
-                self._label_lb_notice("排行榜图片渲染失败，请稍后再试。", region, multi),
-                stream_id, "排行榜渲染提示",
+                self._label_lb_notice("排行榜数据处理失败，请稍后再试。", region, multi),
+                stream_id, "排行榜提示",
             )
             if failure is not None:
                 return _LbDelivery(
-                    False, f"星塔旅人排行榜渲染失败提示发送失败: {failure}", 1, "error"
+                    False, f"星塔旅人排行榜提示发送失败: {failure}", 1, "error"
                 )
-            return _LbDelivery(True, "星塔旅人排行榜渲染失败提示已发送", 2, "render_notice")
+            return _LbDelivery(True, "星塔旅人排行榜提示已发送", 2, "notice")
 
         # 3. 统一合并转发（单页/多页都走 forward）
         try:
@@ -3321,7 +3266,6 @@ class StellaSoraPlugin(MaiBotPlugin):
             "ac_text": ac_text,
             "how_source": cfg.how.source,
             "gamekee_enabled": self._gamekee_enabled(),
-            "lb_render": bool(cfg.leaderboard.render_images),
             "lb_ttl": int(cfg.leaderboard.ttl_minutes),
             "lb_proxy": cfg.leaderboard.proxy,
             "what_on": self._what_enabled(),
@@ -3609,8 +3553,7 @@ class StellaSoraPlugin(MaiBotPlugin):
             f"· 权限：{snapshot['ac_text']}｜平台：仅 QQ",
             f"· 攻略（how）：source={snapshot['how_source']}｜GameKee {gk_idx_str}｜后台探查={gk_probe_str}",
             f"  猫猫球清单={bili_total_str}（本地缓存 {bili_cached_str}）",
-            f"· 榜单：形态={'图片' if snapshot['lb_render'] else '文字'}｜"
-            f"TTL={snapshot['lb_ttl']} 分钟｜代理={self._mask_proxy_display(snapshot['lb_proxy'])}",
+            f"· 榜单：TTL={snapshot['lb_ttl']} 分钟｜代理={self._mask_proxy_display(snapshot['lb_proxy'])}",
             f"  本地缓存：{lb_cache_str}",
             f"· 资料（what）：开关={'已开启' if what_on else '已关闭'}（组件态={comp_str}）｜"
             f"向量嵌入={'开启' if embed_on else '关闭'}｜过时阈值={int(stale_hours)}h",
