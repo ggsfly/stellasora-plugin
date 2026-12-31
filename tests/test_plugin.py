@@ -1799,6 +1799,45 @@ def run_section_r() -> None:
           lbmod.extract_board_top({"no": 1}) is None and lbmod.extract_board_top(None) is None
           and lbmod.extract_board_top({"region": {}}) is None)
 
+    # R1e 跨服总榜：上游只给单服分区时，按 stelladb buildAllRegion 口径合并
+    all_slim = lbmod.build_all_region({
+        "cn": {"total": 10, "last_refresh": "100", "top": [
+            {"rank": 1, "id": "c1", "name": "甲", "score": 100},
+            {"rank": 2, "id": "c2", "name": "乙", "score": 50},
+        ]},
+        "jp": {"total": 20, "last_refresh": "200", "top": [
+            {"rank": 1, "id": "j1", "name": "丙", "score": 100},
+            {"rank": 2, "id": "j2", "name": "丁", "score": 75},
+        ]},
+    })
+    check("R1e 跨服总榜按 score 降序、同分并列（1,1,3 口径）",
+          all_slim is not None
+          and [(e["name"], e["rank"]) for e in all_slim["top"]]
+          == [("甲", 1), ("丙", 1), ("丁", 3), ("乙", 4)],
+          str(all_slim and [(e["name"], e["rank"]) for e in all_slim["top"]]))
+    check("R1f 跨服总榜人数为各区 total 之和、更新时间取最大值",
+          all_slim is not None and all_slim["total"] == 30 and all_slim["last_refresh"] == "200",
+          str(all_slim and {k: all_slim[k] for k in ("total", "last_refresh")}))
+    check("R1g 无可合并单服条目时返回 None",
+          lbmod.build_all_region({"all": {"total": 1, "last_refresh": "1", "top": [{"rank": 1}]}}) is None
+          and lbmod.build_all_region({}) is None)
+
+    five_regions = {
+        key: {"total": 100, "last_refresh": "1", "top": [
+            {"rank": i, "id": f"{key}-{i}", "name": f"{key}{i}",
+             "score": 10000 - i * 10 - idx}
+            for i in range(1, 101)
+        ]}
+        for idx, key in enumerate(("cn", "jp", "en", "kr", "tw"))
+    }
+    five_all = lbmod.build_all_region(five_regions)
+    check("R1h 五服各 Top100 合并为 500 条且重排名 1–500",
+          five_all is not None and len(five_all["top"]) == 500
+          and five_all["top"][0]["name"] == "cn1"
+          and five_all["top"][-1]["name"] == "tw100"
+          and [e["rank"] for e in five_all["top"]] == list(range(1, 501)),
+          str(five_all and (len(five_all["top"]), five_all["top"][0]["name"], five_all["top"][-1]["name"])))
+
     with tempfile.TemporaryDirectory(prefix="stellasora_lb_") as td:
         lb_dir = Path(td) / "leaderboard"
         lb_dir.mkdir(parents=True)
@@ -1864,9 +1903,8 @@ def run_section_r() -> None:
             check("R4 拉取失败降级陈旧缓存（抓取于 2h 前）",
                   time.time() - at4 > 7000, f"age={time.time() - at4:.0f}")
 
-            # R4b 六区各自可取：同一份瘦身缓存里选不同 region，不产生额外网络
-            # （R4 的 fake_board_err 还挂着，这里换成"上游成功返回完整六区"的桩并计数，
-            #  否则读到的仍是 R4 的 2h 旧缓存、且无法证明没有重复下载）
+            # R4b 五单服 + 由单服汇总的跨服总榜：同一份瘦身缓存里选不同 region，
+            # 不产生额外网络（上游 bb12 只有五个单服分区，没有 all）
             full_regions = lb_dir / "bb12_top.json"
             original_payload = json.loads(full_regions.read_text(encoding="utf-8"))
             payload = json.loads(json.dumps(original_payload))
@@ -1878,11 +1916,6 @@ def run_section_r() -> None:
                     "last_refresh": "1",
                     "top": [dict(cn_top[0], name=f"{key}玩家{i}") for i in range(3)],
                 }
-            regions["all"] = {
-                "total": 99999,
-                "last_refresh": "1",
-                "top": [dict(cn_top[0], name=f"all玩家{i}") for i in range(500)],
-            }
             fresh_payload = {"regions": json.loads(json.dumps(regions))}
             orig_load_top2 = lbmod.load_top
             lbmod.load_top = lambda d, sid: (None, None)  # 强制走"上游"分支
@@ -1900,16 +1933,18 @@ def run_section_r() -> None:
                     data_k, _header_k, _age_k = lbmod.load_board_for_render(
                         "bb", "bb12", 10, lb_dir, region=key, cache=shared)
                     picked[key] = data_k
-                check("R4b 六个区服各自可取且互不串味",
+                check("R4b 五个单服各自可取，缺 all 时由五服合并出跨服总榜",
                       picked["jp"]["top"][0]["name"].startswith("jp")
                       and picked["en"]["top"][0]["name"].startswith("en")
                       and picked["kr"]["top"][0]["name"].startswith("kr")
                       and picked["tw"]["top"][0]["name"].startswith("tw")
-                      and len(picked["all"]["top"]) == 500
-                      and picked["all"]["total"] == 99999
+                      and len(picked["all"]["top"]) == 14
+                      and picked["all"]["total"] == 5242
+                      and picked["all"]["top"][0]["name"] == cn_top[0]["name"]
+                      and picked["all"]["top"][-1]["name"] == "Beta"
                       and picked["cn"]["top"][0]["name"] == cn_top[0]["name"],
                       str({k: picked[k]["top"][0]["name"] for k in picked}))
-                check("R4b2 共享快照时六区只下载一次正文",
+                check("R4b2 共享快照时五单服 + 汇总总榜只下载一次正文",
                       counter["n"] == 1, f"fetch={counter['n']}")
 
                 counter["n"] = 0
@@ -1920,20 +1955,20 @@ def run_section_r() -> None:
 
                 empty = json.loads(json.dumps(fresh_payload))
                 empty["regions"]["tw"] = {"total": 0, "last_refresh": "1", "top": []}
-                del empty["regions"]["all"]
                 del empty["regions"]["kr"]
                 lbmod.fetch_leaderboard_board = (
                     lambda d, sid, proxy_url=None, force_update=False:
                         (json.loads(json.dumps(empty)), "ok"))
-                for key, expect in (
-                    ("all", "上游未提供全球总榜数据"),
-                    ("kr", "上游未提供韩服数据"),
-                ):
-                    try:
-                        lbmod.load_board_for_render("bb", "bb12", 10, lb_dir, region=key)
-                        check(f"R4c 缺少 {key} 区服时报上游未提供", False)
-                    except lbmod.BoardUnavailable as exc:
-                        check(f"R4c 缺少 {key} 区服时报上游未提供", expect in str(exc), str(exc))
+                try:
+                    lbmod.load_board_for_render("bb", "bb12", 10, lb_dir, region="kr")
+                    check("R4c 缺少 kr 区服时报上游未提供", False)
+                except lbmod.BoardUnavailable as exc:
+                    check("R4c 缺少 kr 区服时报上游未提供", "上游未提供韩服数据" in str(exc), str(exc))
+                partial_all, _, _ = lbmod.load_board_for_render(
+                    "bb", "bb12", 10, lb_dir, region="all")
+                check("R4c2 缺少单服时仍按现有单服汇总全球总榜",
+                      len(partial_all["top"]) == 8 and partial_all["total"] == 3238,
+                      f"rows={len(partial_all['top'])} total={partial_all['total']}")
                 try:
                     lbmod.load_board_for_render("bb", "bb12", 10, lb_dir, region="tw")
                     check("R4d 区服无条目时报“暂无榜单数据”", False)
@@ -1953,11 +1988,16 @@ def run_section_r() -> None:
                 lbmod.fetch_leaderboard_board = (
                     lambda d, sid, proxy_url=None, force_update=False: (None, "error"))
                 try:
-                    lbmod.load_board_for_render("bb", "bb99", 10, stale_dir, region="all")
+                    lbmod.load_board_for_render("bb", "bb99", 10, stale_dir, region="kr")
                     check("R4e 陈旧缓存缺该区服且刷新失败报拉取失败", False)
                 except lbmod.BoardUnavailable as exc:
                     check("R4e 陈旧缓存缺该区服且刷新失败报拉取失败",
                           "拉取失败" in str(exc) and "上游未提供" not in str(exc), str(exc))
+                stale_all, _, _ = lbmod.load_board_for_render(
+                    "bb", "bb99", 10, stale_dir, region="all")
+                check("R4e2 陈旧缓存缺 all 时仍由现有单服汇总",
+                      stale_all["top"][0]["name"] == "旧" and stale_all["total"] == 1,
+                      str(stale_all))
                 # 对照：陈旧缓存里同区有有效数据时可降级复用
                 data_stale, _, at_stale = lbmod.load_board_for_render(
                     "bb", "bb99", 10, stale_dir, region="cn")
@@ -4417,8 +4457,8 @@ async def section_declaration(runtime: FakeRuntime) -> None:
 
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     caps = set(manifest.get("capabilities") or [])
-    check("W0k manifest 版本 1.6.2 且声明组件热切换与嵌入两项能力",
-          manifest.get("version") == "1.6.2"
+    check("W0k manifest 版本 1.6.3 且声明组件热切换与嵌入两项能力",
+          manifest.get("version") == "1.6.3"
           and {"component.enable", "component.disable", "llm.embed"} <= caps,
           f"version={manifest.get('version')} caps={sorted(caps)}")
     check("W0l 兼容范围收敛（host 1.4.4–1.5.99 / sdk 2.23.0–2.24.99）",
@@ -6929,6 +6969,23 @@ def test_bili_increment_pending_and_anchor(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(bili_sync, "fetch_opus_detail", detail)
     assert bili_sync.sync_discoveries(ROOT, tmp_path) == 0
     assert json.loads(state_path.read_text(encoding="utf8"))["anchor"] == newest
+
+
+def test_bili_single_char_role_accepts_compound_suffixes() -> None:
+    manifest = {"guides": [{"opus_id": "1", "role": "枫", "element": "fire"}]}
+    for query in (
+        "枫攻略",
+        "枫 一图流",
+        "枫 一图流攻略",
+        "枫攻略 一图流",
+        "发一下枫一图流攻略",
+        "枫的攻略 一图流",
+    ):
+        hits, reason = bgmod.match_guides(manifest, query)
+        assert [g["opus_id"] for g in hits] == ["1"] and reason == "", query
+    for query in ("枫叶攻略", "枫叶 一图流攻略", "枫 一图流攻略 枫叶"):
+        hits, reason = bgmod.match_guides(manifest, query)
+        assert hits == [] and reason != "", query
 
 
 def test_bili_discovery_validates_detail_author() -> None:

@@ -32,8 +32,8 @@ _SS_LB_BASE = "https://raw.githubusercontent.com/AutumnVN/ssleaderboard/refs/hea
 # 赛季前缀 → 中文模式名（与 ssleaderboard 仓库 sid 约定一致）
 LB_MODE_CN = {"bb": "联合讨伐", "fe": "终焉绝响"}
 
-# 上游 {sid}.json 的 region 固定六键：五个国家服各取 Top100，"all" 是跨服总榜（Top500）。
-# 键序即用户可见的列举顺序（国服在前，总榜在后）。
+# 上游 {sid}.json 的 region 只有五个单服分区（各 Top100）；"all" 跨服总榜（Top500）
+# 由 build_all_region 从五服合并而来，不是上游字段。键序即用户可见的列举顺序。
 LB_REGION_CN: Dict[str, str] = {
     "cn": "国服",
     "jp": "日服",
@@ -43,7 +43,7 @@ LB_REGION_CN: Dict[str, str] = {
     "all": "全球总榜",
 }
 
-# 区服输入别名 → region key。中文按社区/官方站点的常见叫法，英文只认上游六码本身
+# 区服输入别名 → region key。中文按社区/官方站点的常见叫法，英文只认区服代码本身
 # （en 同时被称作"美服"与"国际服"，两个都收；"全部/全球"指跨服总榜而非五个单服）。
 LB_REGION_ALIASES: Dict[str, str] = {
     "国服": "cn", "cn": "cn", "國服": "cn",
@@ -185,6 +185,41 @@ def extract_board_top(raw: Any) -> Optional[Dict[str, Any]]:
             "top": top,
         }
     return {"regions": slim_regions} if slim_regions else None
+
+
+def build_all_region(regions: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """五个单服榜合并为跨服总榜（口径与 stelladb 的 buildAllRegion 一致）。
+
+    上游 {sid}.json 只给单服分区，不再提供 all；这里把所有非 all 分区的
+    top 合并后按 score 降序排列。同分并列同一名次，下一名次取排序后的
+    序号（1、1、3 口径）；总人数为各区 total 之和，更新时间取各区
+    last_refresh 的最大值。没有任何可合并条目时返回 None。
+    """
+    rows: List[Dict[str, Any]] = []
+    total = 0
+    last_refresh = 0
+    for key, region_data in regions.items():
+        if key == "all" or not isinstance(region_data, dict):
+            continue
+        total += int(region_data.get("total") or 0)
+        last_refresh = max(last_refresh, int(region_data.get("last_refresh") or 0))
+        for entry in region_data.get("top") or []:
+            if not isinstance(entry, dict):
+                continue
+            rows.append(dict(entry))
+    if not rows:
+        return None
+
+    rows.sort(key=lambda entry: int(entry.get("score") or 0), reverse=True)
+    last_score: Optional[int] = None
+    rank = 0
+    for index, entry in enumerate(rows):
+        score = int(entry.get("score") or 0)
+        if index == 0 or score != last_score:
+            rank = index + 1
+            last_score = score
+        entry["rank"] = rank
+    return {"total": total, "last_refresh": str(last_refresh), "top": rows}
 
 
 def fetch_json_from_url(url: str, proxy_url: Optional[str] = None, retries: int = 1) -> Optional[Dict[str, Any]]:
@@ -473,7 +508,7 @@ def load_board_for_render(
       （notice 文案作为异常消息，调用方走短文本）；
     - 拉取失败但有历史缓存 → 降级返回陈旧数据（"更新于"自明）。
     region_data 为 regions[region] dict（total/top），ttl 内直读本地瘦身缓存零网络：
-    六区同存一份 {sid}_top.json，选哪个服只影响取值，不产生额外网络请求。
+    五单服同存一份 {sid}_top.json，all 由五服汇总；选哪个服只影响取值，不产生额外网络请求。
     header 只含模式与赛季，服务器标识由排版层按 region 决定（国服保持原样）。
 
     第三项返回的是 **绝对抓取时刻**（`time.time()` 量纲）而不是"距今秒数"：
@@ -481,7 +516,7 @@ def load_board_for_render(
     漂移，同一份共享快照会被多个区服显示成不同的"更新于"。
 
     `cache` 由调用方在一次请求内跨区服复用：命中时直接用其中的快照，
-    不再读盘/联网（同一请求里问六区不该重下六次 20MB）。该 cache 不跨请求。
+    不再读盘/联网（同一请求里问五服与 all 不该重下五次 20MB）。该 cache 不跨请求。
     """
     mode_cn = LB_MODE_CN.get(prefix, prefix.upper())
     if not sid:
@@ -514,6 +549,11 @@ def load_board_for_render(
     regions = (data or {}).get("regions")
     if not isinstance(regions, dict):
         raise BoardUnavailable(f"{header} 榜单数据结构异常，请稍后再试。")
+    if region == "all" and "all" not in regions:
+        # 上游只给五个单服分区：跨服总榜按单服 Top100 现场合并（不写回缓存）。
+        aggregated = build_all_region(regions)
+        if aggregated is not None:
+            return aggregated, header, fetched_at
     if region not in regions:
         if stale_fetch_failed:
             raise BoardUnavailable(f"{header} 榜单拉取失败，请稍后再试。")
